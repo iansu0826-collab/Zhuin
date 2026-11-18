@@ -22,39 +22,10 @@ Check 'COM server registered (32-bit)' (Test-Path "HKLM:\SOFTWARE\WOW6432Node\Cl
 $tip = "HKLM:\SOFTWARE\Microsoft\CTF\TIP\$clsid\LanguageProfile\0x00000404\$profile"
 Check 'TSF language profile registered' (Test-Path $tip)
 
-Write-Host '--- engine DLL via P/Invoke'
-Add-Type -TypeDefinition @"
-using System;
-using System.Runtime.InteropServices;
-public static class Zhuin {
-  const string Dll = @"C:\Program Files\Zhuin\x64\zhuin_ffi.dll";
-  [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern uint zhuin_abi_version();
-  [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_open([MarshalAs(UnmanagedType.LPUTF8Str)] string dir, [MarshalAs(UnmanagedType.LPUTF8Str)] string user);
-  [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_new(IntPtr engine);
-  [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern int zhuin_session_key(IntPtr s, uint key, int shift);
-  [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_preedit(IntPtr s);
-  [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_commit(IntPtr s);
-  [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void zhuin_session_free(IntPtr s);
-  [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern void zhuin_close(IntPtr e);
-  public static string Str(IntPtr p) { return p == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(p); }
-}
-"@
-Check 'engine ABI version = 2' ([Zhuin]::zhuin_abi_version() -eq 2)
-$user = Join-Path $env:RUNNER_TEMP 'zhuin-user.tsv'
-$e = [Zhuin]::zhuin_open("$dest\model", $user)
-Check 'engine opens the installed model' ($e -ne [IntPtr]::Zero)
-if ($e -ne [IntPtr]::Zero) {
-  $s = [Zhuin]::zhuin_session_new($e)
-  foreach ($c in 's','u','3','c','l','3') { [void][Zhuin]::zhuin_session_key($s, [uint32][char]$c, 0) }
-  $pre = [Zhuin]::Str([Zhuin]::zhuin_session_preedit($s))
-  Write-Host "preedit after typing ㄋㄧˇㄏㄠˇ: $pre"
-  Check 'typing su3cl3 gives 你好' ($pre -eq '你好')
-  [void][Zhuin]::zhuin_session_key($s, 0x100, 0)   # Enter
-  $out = [Zhuin]::Str([Zhuin]::zhuin_session_commit($s))
-  Check 'Enter commits 你好' ($out -eq '你好')
-  [Zhuin]::zhuin_session_free($s)
-  [Zhuin]::zhuin_close($e)
-}
+Write-Host '--- engine DLL via P/Invoke (separate process, so the DLL is released before uninstall)'
+$engineOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'engine-check.ps1') -Dest $dest -UserFile (Join-Path $env:RUNNER_TEMP 'zhuin-user.tsv') 2>&1
+$engineOut | ForEach-Object { Write-Host $_ }
+Check 'engine checks (child process exit code)' ($LASTEXITCODE -eq 0)
 
 Write-Host '--- uninstall'
 $p = Start-Process msiexec.exe -ArgumentList '/x', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$env:RUNNER_TEMP\zhuin-uninstall.log`"" -Wait -PassThru
