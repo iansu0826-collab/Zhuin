@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   Zhuin MSI for wixl (msitools, runs on Linux). Same product/upgrade code and layout as Zhuin.wxs (WiX v4),
-  so either installer upgrades the other. wixl 0.103 crashes on non-ASCII Product/Feature/Shortcut
-  names, so those are in English here (descriptions and messages may be Chinese). Build with installer/build-msi-linux.sh.
+  so either installer upgrades the other. All strings are ASCII on purpose: wixl 0.103 crashes on
+  non-ASCII names, and Windows Installer cannot open databases with the UTF-8 codepage (error 1620). Build with installer/build-msi-linux.sh.
   Preprocessor variables: Version, DistDir (contains x64/ x86/), ModelDir (contains model.bin), SrcDir (this folder).
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Product Id="*" Name="Zhuin Bopomofo IME" Manufacturer="Zhuin" Version="$(var.Version)"
-           UpgradeCode="6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10" Language="1028" Codepage="65001">
-    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Description="Zhuin 注音輸入法" />
-    <MajorUpgrade DowngradeErrorMessage="已安裝較新版本的 Zhuin，無法安裝舊版。" />
+           UpgradeCode="6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10" Language="1033">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Description="Zhuin Bopomofo input method" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Zhuin is already installed." />
     <Media Id="1" Cabinet="zhuin.cab" EmbedCab="yes" />
 
     <Icon Id="ZhuinIcon" SourceFile="$(var.SrcDir)/../res/zhuin.ico" />
