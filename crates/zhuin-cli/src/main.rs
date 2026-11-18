@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
@@ -66,12 +66,12 @@ fn main() -> std::io::Result<()> {
             eprintln!("lexicon: {} lines, {} entries", n, lex.num_entries());
             // Chain all corpus files into one reader.
             let min_tri = flag(rest, "--trigram-min").and_then(|s| s.parse().ok()).unwrap_or(2.0);
-            let mut buf = Vec::new();
+            // Stream all corpus files in order without loading them into memory.
+            let mut reader: Box<dyn Read> = Box::new(std::io::empty());
             for p in &corpora {
-                buf.extend(fs::read(p)?);
-                buf.push(b'\n');
+                reader = Box::new(reader.chain(File::open(p)?).chain(&b"\n"[..]));
             }
-            let lm = train::train_with(&mut lex, buf.as_slice(), min_tri)?;
+            let lm = train::train_with(&mut lex, BufReader::with_capacity(1 << 20, reader), min_tri)?;
             fs::create_dir_all(&out)?;
             lex.write_tsv(BufWriter::new(File::create(out.join("lexicon.tsv"))?))?;
             zhuin_core::model::write_bin(&lex, &lm, BufWriter::new(File::create(out.join("model.bin"))?))?;

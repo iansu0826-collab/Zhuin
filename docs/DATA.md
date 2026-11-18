@@ -26,6 +26,9 @@ python3 tools/build_lexicon_moe.py data/raw/dict-revised.json > data/build/lexic
 # 2. 語料前處理，並切出 held-out（每 200 行取 1 行）
 python3 tools/prepare_corpus.py --s2t --heldout-every 200 --heldout-out data/build/heldout.txt \
     data/raw/zhwiki.txt data/raw/news.txt > data/build/corpus.txt
+# 2b. （全量）其餘維基分檔 2–6：下載、抽取、轉繁體，4 平行約 10 分鐘，輸出 data/build/wiki_part_*.txt
+tools/build_wiki_parts.sh 4
+cat data/build/corpus.txt data/build/wiki_part_*.txt > data/build/corpus_full.txt
 # 3. 以 held-out 產生評測集（pypinyin 讀音有雜訊，建議抽查）
 python3 tools/make_testset.py data/build/heldout.txt > data/build/test_all.tsv
 shuf -n 3000 data/build/test_all.tsv > data/build/test.tsv
@@ -33,9 +36,9 @@ shuf -n 3000 data/build/test_all.tsv > data/build/test.tsv
 curl -o data/raw/dict.txt.big https://raw.githubusercontent.com/fxsjy/jieba/master/extra_dict/dict.txt.big
 pip install jieba   # 若 setup.py 建置失敗，可下載 sdist 解壓後用 PYTHONPATH 指向（純 Python）
 python3 tools/segment_corpus.py --dict data/raw/dict.txt.big --lexicon data/build/lexicon.tsv \
-    data/build/corpus.txt > data/build/corpus_seg.txt
-# 4. 訓練與評測（--corpus 可換成斷詞後的 corpus_seg.txt）
-target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus_seg.txt --out model --trigram-min 2   # 1=不剪除(模型較大、略準)
+    data/build/corpus_full.txt > data/build/corpus_full_seg.txt   # 若只用第 1 分檔，輸入換成 corpus.txt
+# 4. 訓練與評測
+target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus_full_seg.txt --out model --trigram-min 2   # 1=不剪除(模型較大、略準)
 target/release/zhuin eval  --model model --test data/build/test.tsv --verbose
 target/release/zhuin eval  --model model --test data/build/test.tsv --order 2   # bigram 對照
 ```
