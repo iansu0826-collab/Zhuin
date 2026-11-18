@@ -4,3 +4,5 @@
 /model*/
 *.user.tsv
 __pycache__/
+/dist_model/
+/zhuin-model.zip
