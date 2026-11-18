@@ -14,7 +14,7 @@
 //! # Layout of the LM section (little endian, no alignment required)
 //!
 //! ```text
-//! header (128 B): "ZHL3" | n_words u32 | d3 d2c d2r cont1_total vocab (f64 x5)
+//! header (128 B): "ZHL4" | n_words u32 | d3 d2c d2r cont1_total vocab (f64 x5)
 //!                 | n_bi u64 | n_ctx3 u64 | n_tri u64 | six u64 section offsets
 //! ctx2   [n_words]    x 12 B : raw_tot f32, cont_tot f32, types f32
 //! cont1  [n_words]    x  4 B : f32
@@ -22,6 +22,8 @@
 //! bi     [n_bi]       x 12 B : w u32, c f32, cont f32   (sorted by (v, w))
 //! ctx3   [n_ctx3+1]   x 20 B : (u<<32|v) u64, tot f32, types f32, tri_off u32
 //! tri    [n_tri]      x  8 B : w u32, c f32             (sorted by ((u,v), w))
+//! prior1 [n_words]    x  4 B : f32  prior mass for the unigram level (word-frequency prior,
+//!                                    scaled to continuation-count units); sum stored at header byte 120
 //! ```
 //!
 //! The model is immutable once built; user learning lives in a small
@@ -32,7 +34,7 @@ use crate::lexicon::{Lexicon, BOS};
 use memmap2::Mmap;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 4] = b"ZHL3";
+const MAGIC: &[u8; 4] = b"ZHL4";
 const HEADER: usize = 128;
 
 /// Owned bytes or a memory-mapped file.
@@ -113,6 +115,8 @@ pub struct Lm {
     d2r: f64,
     cont1_total: f64,
     vocab: f64,
+    prior_total: f64,
+    prior_off: usize,
     n_bi: usize,
     n_ctx3: usize,
     n_tri: usize,
@@ -159,6 +163,8 @@ impl Lm {
             d2r: f64_at(s, 24),
             cont1_total: f64_at(s, 32),
             vocab: f64_at(s, 40),
+            prior_total: f64_at(s, 120),
+            prior_off: 0,
             n_bi: u64_at(s, 48) as usize,
             n_ctx3: u64_at(s, 56) as usize,
             n_tri: u64_at(s, 64) as usize,
@@ -168,7 +174,9 @@ impl Lm {
             len,
             ov: Overlay::default(),
         };
-        let need = lm.off[5] + 8 * lm.n_tri;
+        let mut lm = lm;
+        lm.prior_off = lm.off[5] + 8 * lm.n_tri;
+        let need = lm.prior_off + 4 * lm.n_words;
         if need > len {
             return Err(bad("LM section shorter than its header claims"));
         }
@@ -299,9 +307,17 @@ impl Lm {
         c + self.ov.tri.get(&(u, v, w)).copied().unwrap_or(0.0)
     }
 
+    fn prior1(&self, w: u32) -> f64 {
+        if (w as usize) < self.n_words {
+            f32_at(self.s(), self.prior_off + 4 * w as usize) as f64
+        } else {
+            0.0
+        }
+    }
+
     fn p1(&self, w: u32) -> f64 {
-        let c = self.cont1(w) + self.ov.boost.get(&w).copied().unwrap_or(0.0);
-        (c + self.alpha) / (self.cont1_total + self.ov.cont1_total + self.alpha * self.vocab)
+        let c = self.cont1(w) + self.prior1(w) + self.ov.boost.get(&w).copied().unwrap_or(0.0);
+        (c + self.alpha) / (self.cont1_total + self.prior_total + self.ov.cont1_total + self.alpha * self.vocab)
     }
 
     fn p2_cont(&self, v: u32, w: u32) -> f64 {
@@ -389,6 +405,8 @@ impl Lm {
 #[derive(Default)]
 pub struct LmBuilder {
     tri: FastMap<(u32, u32, u32), f32>,
+    prior: Vec<f64>,
+    prior_weight: f64,
 }
 
 fn discount(n1: f64, n2: f64) -> f64 {
@@ -414,6 +432,14 @@ impl LmBuilder {
             u = v;
             v = w;
         }
+    }
+
+    /// Word-frequency prior, indexed by word id (e.g. from a large general-purpose
+    /// frequency list). `weight` is the fraction of unigram probability mass given to
+    /// the prior (0.5 = as much mass as the corpus-derived continuation counts).
+    pub fn set_prior(&mut self, freq_by_word_id: Vec<f64>, weight: f64) {
+        self.prior = freq_by_word_id;
+        self.prior_weight = weight;
     }
 
     pub fn num_trigrams(&self) -> usize {
@@ -472,6 +498,19 @@ impl LmBuilder {
         let d2c = discount(n1c, n2c);
         let d2r = discount(n1r, n2r);
         let cont1_total: f64 = cont1.iter().map(|&c| c as f64).sum();
+        // Prior mass per word, in continuation-count units.
+        let mut prior1 = vec![0f32; n_words];
+        let mut prior_total = 0f64;
+        let psum: f64 = self.prior.iter().take(n_words).filter(|&&f| f > 0.0).sum();
+        if psum > 0.0 && self.prior_weight > 0.0 {
+            for (w, &f) in self.prior.iter().take(n_words).enumerate() {
+                if f > 0.0 {
+                    let v = self.prior_weight * cont1_total * f / psum;
+                    prior1[w] = v as f32;
+                    prior_total += v as f32 as f64;
+                }
+            }
+        }
 
         // Kept entries, sorted.
         let mut bis: Vec<(u32, u32, f32, f32)> = bi
@@ -551,6 +590,9 @@ impl LmBuilder {
             out.extend_from_slice(&w.to_le_bytes());
             out.extend_from_slice(&c.to_le_bytes());
         }
+        for p in &prior1 {
+            out.extend_from_slice(&p.to_le_bytes());
+        }
 
         // Header.
         out[0..4].copy_from_slice(MAGIC);
@@ -558,6 +600,7 @@ impl LmBuilder {
         for (i, d) in [d3, d2c, d2r, cont1_total, vocab].iter().enumerate() {
             out[8 + 8 * i..16 + 8 * i].copy_from_slice(&d.to_le_bytes());
         }
+        out[120..128].copy_from_slice(&prior_total.to_le_bytes());
         out[48..56].copy_from_slice(&(bis.len() as u64).to_le_bytes());
         out[56..64].copy_from_slice(&(ctxs.len() as u64).to_le_bytes());
         out[64..72].copy_from_slice(&(tris.len() as u64).to_le_bytes());
