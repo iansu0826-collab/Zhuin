@@ -57,6 +57,8 @@ void zhuin_session_set_options(ZhuinSession*, const char* select_keys, uint32_t 
  * ' ' for space), or a ZHUIN_KEY_*. Returns 1 if consumed. If 0, first insert any text from
  * zhuin_session_commit() and then let the application handle the key. */
 int32_t zhuin_session_key(ZhuinSession*, uint32_t key, int32_t shift);
+/* Would zhuin_session_key consume this key now? No side effects (use in key *tests*). */
+int32_t zhuin_session_would_handle(ZhuinSession*, uint32_t key, int32_t shift);
 void zhuin_session_flush(ZhuinSession*);  /* commit the buffer (e.g. focus loss) */
 void zhuin_session_reset(ZhuinSession*);  /* discard the buffer */
 

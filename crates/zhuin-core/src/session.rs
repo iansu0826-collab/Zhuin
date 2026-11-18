@@ -225,6 +225,22 @@ impl Session {
         }
     }
 
+    /// Would [`Session::handle_key`] consume this key right now? (No side effects.)
+    /// While composing every key is taken; when idle only keys that start
+    /// Bopomofo input or type Chinese punctuation are.
+    pub fn would_handle(&self, key: Key, shift: bool) -> bool {
+        if self.is_composing() || self.choosing.is_some() {
+            return true;
+        }
+        match key {
+            Key::Char(' ') => false,
+            Key::Char(c) => {
+                (!shift && dachen_key(c).is_some()) || (self.opts.chinese_punct && punct_for(c, shift).is_some())
+            }
+            _ => false,
+        }
+    }
+
     /// Process a key. Returns true if the key was consumed; if false the
     /// application should handle it (any text in [`Session::take_commit`]
     /// must be inserted first).

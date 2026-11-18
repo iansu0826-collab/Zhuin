@@ -331,6 +331,18 @@ pub unsafe extern "C" fn zhuin_session_key(s: *mut ZhuinSession, key: u32, shift
     })
 }
 
+/// Would `zhuin_session_key` consume this key now? (No side effects; for key *tests*.)
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_would_handle(s: *mut ZhuinSession, key: u32, shift: i32) -> i32 {
+    guard(0, || {
+        let Some(s) = sess(s) else { return 0 };
+        to_key(key).map_or(0, |k| s.session.would_handle(k, shift != 0) as i32)
+    })
+}
+
 /// Commit everything in the buffer (e.g. on focus loss). Fetch the text with `zhuin_session_commit`.
 ///
 /// # Safety
@@ -479,7 +491,9 @@ mod tests {
         let mut lex = zhuin_core::Lexicon::new();
         lex.load_tsv(BufReader::new(File::open(base.join("lexicon.tsv")).unwrap())).unwrap();
         let lm = zhuin_core::train::train(&mut lex, BufReader::new(File::open(base.join("corpus.txt")).unwrap())).unwrap();
-        let dir = std::env::temp_dir().join(format!("zhuin-ffi-test-{}", std::process::id()));
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("zhuin-ffi-test-{}-{}", std::process::id(), n));
         std::fs::create_dir_all(&dir).unwrap();
         zhuin_core::model::write_bin(&lex, &lm, File::create(dir.join("model.bin")).unwrap()).unwrap();
         CString::new(dir.to_str().unwrap()).unwrap()
@@ -573,6 +587,9 @@ mod tests {
             assert!(std::fs::read_to_string(&user).unwrap().contains("你"));
 
             // Idle space is not consumed; Shift+, is Chinese punctuation.
+            assert_eq!(zhuin_session_would_handle(s, ' ' as u32, 0), 0);
+            assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 0), 1);
+            assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 1), 0);
             assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 0);
             assert_eq!(zhuin_session_key(s, ',' as u32, 1), 1);
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "，");
