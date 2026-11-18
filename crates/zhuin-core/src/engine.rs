@@ -27,7 +27,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { beam: 64, per_state: 2, unk_penalty: 15.0, user_weight: 5.0, prior_gamma: 0.0, prior_gamma_short: 0.0, short_len: 2 }
+        Options { beam: 64, per_state: 2, unk_penalty: 15.0, user_weight: 5.0, prior_gamma: 0.0, prior_gamma_short: 0.8, short_len: 2 }
     }
 }
 
