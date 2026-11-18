@@ -181,7 +181,7 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    3
+    4
 }
 
 // ---------------------------------------------------------------- sessions
@@ -219,6 +219,18 @@ impl ZhuinSession {
         self.cands = page.iter().map(|(_, t)| CString::new(*t).unwrap_or_default()).collect();
         self.labels = page.iter().map(|(k, _)| CString::new(k.to_string()).unwrap_or_default()).collect();
         self.title = CString::new(self.session.title().replace('\0', "")).unwrap_or_default();
+    }
+}
+
+fn persist(eng: &mut ZhuinEngine) {
+    let lines = eng.engine.take_unsaved_user_lines();
+    if let (Some(p), false) = (&eng.user_file, lines.is_empty()) {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+            let _ = f.write_all(lines.as_bytes());
+        }
     }
 }
 
@@ -376,6 +388,23 @@ pub unsafe extern "C" fn zhuin_session_ctrl_key(s: *mut ZhuinSession, key: u32, 
         let handled = s.session.ctrl_key(&mut eng.engine, c, shift != 0);
         s.sync();
         handled as i32
+    })
+}
+
+/// Mouse click on row `row` (0-based) of the current page of the candidate list or symbol menu.
+/// Returns 1 if a list was open. Then fetch `zhuin_session_commit` / preedit as after a key.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_select_row(s: *mut ZhuinSession, row: u32) -> i32 {
+    guard(0, || {
+        let Some(s) = sess(s) else { return 0 };
+        let eng = &mut (*s.engine);
+        let r = s.session.select_row(&mut eng.engine, row as usize);
+        persist(eng);
+        s.sync();
+        r as i32
     })
 }
 
@@ -659,8 +688,10 @@ mod tests {
             assert!(CStr::from_ptr(zhuin_session_title(s)).to_str().unwrap().starts_with("常用標點"));
             zhuin_session_key(s, ZHUIN_KEY_TAB, 0);
             assert!(CStr::from_ptr(zhuin_session_title(s)).to_str().unwrap().starts_with("括號"));
-            zhuin_session_key(s, ZHUIN_KEY_ESC, 0);
+            assert_eq!(zhuin_session_select_row(s, 0), 1); // mouse click on 「
             assert_eq!(zhuin_session_choosing(s), 0);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "「");
+            assert_eq!(zhuin_session_select_row(s, 0), 0); // nothing open any more
 
             // User word from user_words.tsv is active.
             type_keys(s, "94w96");

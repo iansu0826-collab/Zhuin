@@ -107,6 +107,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   settingsStamp_ = FileStamp(SettingsPath());
   chinese_ = settings_.startChinese;
   window_.SetFontSize(settings_.fontSize);
+  window_.SetOnPick([this](int row) { OnPick(row); });
 
   ITfKeystrokeMgr* keyMgr = nullptr;
   if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&keyMgr)))) {
@@ -406,6 +407,32 @@ void TextService::InsertText(ITfContext* ctx, const std::wstring& text) {
   Run(ctx, [this, ctx, text](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &text); });
 }
 
+ITfContext* TextService::FocusContext() {
+  if (composingCtx_) {
+    composingCtx_->AddRef();
+    return composingCtx_;
+  }
+  if (!threadMgr_) return nullptr;
+  ITfDocumentMgr* dim = nullptr;
+  ITfContext* ctx = nullptr;
+  if (SUCCEEDED(threadMgr_->GetFocus(&dim)) && dim) {
+    dim->GetTop(&ctx);
+    dim->Release();
+  }
+  return ctx;
+}
+
+void TextService::OnPick(int row) {
+  ITfContext* ctx = FocusContext();
+  if (!ctx) return;
+  engine_.SelectRow(static_cast<unsigned>(row));
+  // We are in a window message, not a key event: the document is not locked, so edits are async.
+  asyncEdit_ = true;
+  ApplyResult(ctx);
+  asyncEdit_ = false;
+  ctx->Release();
+}
+
 void TextService::AbortAndReset() {
   // Focus moved or the IME is going away: keep what the user typed.
   engine_.Flush();
@@ -434,10 +461,21 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie, ITfComposition*)
 
 HRESULT TextService::Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn) {
   if (!ctx) return E_INVALIDARG;
+  DWORD flags = TF_ES_SYNC | TF_ES_READWRITE;
+  if (asyncEdit_) {
+    // Runs later (or now if possible): keep the context alive until then.
+    flags = TF_ES_ASYNCDONTCARE | TF_ES_READWRITE;
+    ctx->AddRef();
+    fn = [inner = std::move(fn), ctx](TfEditCookie ec) {
+      HRESULT r = inner(ec);
+      ctx->Release();
+      return r;
+    };
+  }
   auto* session = new (std::nothrow) EditSession(std::move(fn));
   if (!session) return E_OUTOFMEMORY;
   HRESULT sessionHr = E_FAIL;
-  HRESULT hr = ctx->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READWRITE, &sessionHr);
+  HRESULT hr = ctx->RequestEditSession(clientId_, session, flags, &sessionHr);
   session->Release();
   return SUCCEEDED(hr) ? sessionHr : hr;
 }

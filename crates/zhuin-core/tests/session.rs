@@ -417,3 +417,37 @@ fn tone_sandhi_of_bu_and_yi_is_accepted_both_ways() {
         assert_eq!(s.preedit(), "一個", "keys {keys}");
     }
 }
+
+#[test]
+fn mouse_click_picks_a_symbol_row() {
+    let (mut e, mut s) = (engine(), Session::new());
+    assert!(!s.select_row(&mut e, 0)); // nothing open
+    s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::Tab, false); // brackets: 「 」 『 ...
+    assert!(s.select_row(&mut e, 1));
+    assert!(!s.is_choosing());
+    assert_eq!(s.take_commit(), "」");
+}
+
+#[test]
+fn mouse_click_on_a_later_page_and_out_of_range_rows() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::Right, false); // page 2 of 常用標點
+    let want = s.page_candidates()[0].1.to_string();
+    assert!(s.select_row(&mut e, 99)); // ignored, list stays open
+    assert!(s.is_choosing());
+    assert!(s.select_row(&mut e, 0));
+    assert_eq!(s.take_commit(), want);
+}
+
+#[test]
+fn mouse_click_picks_a_word_candidate() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "g4");
+    s.handle_key(&mut e, Key::Down, false);
+    let cands: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.to_string()).collect();
+    assert!(s.select_row(&mut e, 2));
+    assert!(!s.is_choosing());
+    assert_eq!(s.preedit(), cands[2]);
+}

@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 3
+#define ZHUIN_ABI_VERSION 4
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -79,6 +79,8 @@ uint32_t zhuin_session_candidate_count(ZhuinSession*);  /* rows on this page */
 const char* zhuin_session_candidate_text(ZhuinSession*, uint32_t i);
 const char* zhuin_session_candidate_label(ZhuinSession*, uint32_t i);
 uint32_t zhuin_session_candidate_selected(ZhuinSession*);
+/* Mouse click on row `row` of the current page. Returns 1 if a list was open; then read commit/preedit. */
+int32_t zhuin_session_select_row(ZhuinSession*, uint32_t row);
 uint32_t zhuin_session_page(ZhuinSession*);
 uint32_t zhuin_session_page_count(ZhuinSession*);
 

@@ -5,7 +5,42 @@
 
 namespace {
 
-enum MenuId : UINT { kMenuChinese = 1, kMenuPunct, kMenuWidth, kMenuSettings, kMenuUserWords };
+enum MenuId : UINT { kMenuChinese = 1, kMenuEnglish, kMenuPunct, kMenuWidth, kMenuSettings, kMenuUserWords };
+
+// GUID_LBI_INPUTMODE: a TIP's button with this item GUID is shown by Windows 8+ in the taskbar
+// input indicator. Defined here because not every SDK header set declares it.
+const GUID kGuidLbiInputMode = {0x2C77A81E, 0x41CC, 0x4178, {0xA3, 0xA7, 0x5F, 0x8A, 0x98, 0x75, 0x68, 0xE6}};
+
+// Menu entries shared by the right-click popup and ITfMenu (TSF-drawn menus).
+struct MenuEntry {
+  UINT id;
+  const wchar_t* text;  // nullptr = separator
+};
+const MenuEntry kMenu[] = {
+    {kMenuChinese, L"中文輸入"},
+    {kMenuEnglish, L"英文輸入"},
+    {0, nullptr},
+    {kMenuPunct, L"中文標點"},
+    {kMenuWidth, L"全形 (Shift+空白)"},
+    {0, nullptr},
+    {kMenuUserWords, L"編輯自訂詞彙…"},
+    {kMenuSettings, L"設定…（即將推出）"},  // placeholder until the detailed settings exist
+};
+
+// Hidden window that owns the popup menu (TrackPopupMenu needs a window on this thread).
+HWND MenuOwner() {
+  static HWND hwnd = nullptr;
+  if (hwnd && IsWindow(hwnd)) return hwnd;
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = DefWindowProcW;
+  wc.hInstance = g_hInst;
+  wc.lpszClassName = L"ZhuinMenuOwner";
+  RegisterClassExW(&wc);  // fails harmlessly if already registered
+  hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, g_hInst,
+                         nullptr);
+  return hwnd;
+}
 
 HICON MakeIcon(const wchar_t* ch, COLORREF bg) {
   int cx = GetSystemMetrics(SM_CXSMICON), cy = GetSystemMetrics(SM_CYSMICON);
@@ -88,8 +123,8 @@ STDMETHODIMP_(ULONG) LangBarButton::Release() {
 STDMETHODIMP LangBarButton::GetInfo(TF_LANGBARITEMINFO* pInfo) {
   if (!pInfo) return E_INVALIDARG;
   pInfo->clsidService = c_clsidZhuin;
-  pInfo->guidItem = c_guidLangBarItem;
-  pInfo->dwStyle = TF_LBI_STYLE_BTN_MENU | TF_LBI_STYLE_SHOWNINTRAY;
+  pInfo->guidItem = kGuidLbiInputMode;  // => shown in the taskbar input indicator
+  pInfo->dwStyle = TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY;
   pInfo->ulSort = 0;
   wcsncpy_s(pInfo->szDescription, ARRAYSIZE(pInfo->szDescription), L"Zhuin", _TRUNCATE);
   return S_OK;
@@ -118,29 +153,70 @@ STDMETHODIMP LangBarButton::GetIcon(HICON* phIcon) {
   return *phIcon ? S_OK : E_FAIL;
 }
 
-STDMETHODIMP LangBarButton::OnClick(TfLBIClick, POINT, const RECT*) { return S_OK; }
+STDMETHODIMP LangBarButton::OnClick(TfLBIClick click, POINT pt, const RECT*) {
+  if (!owner_) return S_OK;
+  if (click == TF_LBI_CLK_LEFT) {
+    owner_->ToggleChinese();
+  } else if (click == TF_LBI_CLK_RIGHT) {
+    ShowContextMenu(pt);
+  }
+  return S_OK;
+}
+
+void LangBarButton::ShowContextMenu(POINT pt) {
+  if (!owner_) return;
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+  for (const MenuEntry& m : kMenu) {
+    if (!m.text) {
+      AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+      continue;
+    }
+    UINT flags = MF_STRING;
+    if ((m.id == kMenuChinese && owner_->IsChinese()) || (m.id == kMenuEnglish && !owner_->IsChinese()) ||
+        (m.id == kMenuPunct && owner_->IsChinesePunct()) || (m.id == kMenuWidth && owner_->IsFullWidth()))
+      flags |= MF_CHECKED;
+    if (m.id == kMenuSettings) flags |= MF_GRAYED;
+    AppendMenuW(menu, flags, m.id, m.text);
+  }
+  HWND owner = MenuOwner();
+  SetForegroundWindow(owner);  // so the menu closes when the user clicks elsewhere
+  UINT cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+                                                pt.x, pt.y, owner, nullptr));
+  PostMessageW(owner, WM_NULL, 0, 0);
+  DestroyMenu(menu);
+  if (cmd) OnMenuSelect(cmd);
+}
 
 STDMETHODIMP LangBarButton::InitMenu(ITfMenu* menu) {
   if (!menu || !owner_) return E_INVALIDARG;
-  auto add = [&](UINT id, DWORD flags, const wchar_t* text) {
-    menu->AddMenuItem(id, flags, nullptr, nullptr, text, static_cast<ULONG>(wcslen(text)), nullptr);
-  };
-  add(kMenuChinese, owner_->IsChinese() ? TF_LBMENUF_CHECKED : 0, L"中文模式 (Shift)");
-  add(kMenuPunct, owner_->IsChinesePunct() ? TF_LBMENUF_CHECKED : 0, L"中文標點");
-  add(kMenuWidth, owner_->IsFullWidth() ? TF_LBMENUF_CHECKED : 0, L"全形 (Shift+空白)");
-  add(0, TF_LBMENUF_SEPARATOR, L"");
-  add(kMenuSettings, 0, L"設定…");
-  add(kMenuUserWords, 0, L"編輯自訂詞彙…");
+  for (const MenuEntry& m : kMenu) {
+    if (!m.text) {
+      menu->AddMenuItem(0, TF_LBMENUF_SEPARATOR, nullptr, nullptr, L"", 0, nullptr);
+      continue;
+    }
+    DWORD flags = 0;
+    if ((m.id == kMenuChinese && owner_->IsChinese()) || (m.id == kMenuEnglish && !owner_->IsChinese()) ||
+        (m.id == kMenuPunct && owner_->IsChinesePunct()) || (m.id == kMenuWidth && owner_->IsFullWidth()))
+      flags |= TF_LBMENUF_CHECKED;
+    if (m.id == kMenuSettings) flags |= TF_LBMENUF_GRAYED;
+    menu->AddMenuItem(m.id, flags, nullptr, nullptr, m.text, static_cast<ULONG>(wcslen(m.text)), nullptr);
+  }
   return S_OK;
 }
 
 STDMETHODIMP LangBarButton::OnMenuSelect(UINT id) {
   if (!owner_) return S_OK;
   switch (id) {
-    case kMenuChinese: owner_->ToggleChinese(); break;
+    case kMenuChinese:
+      if (!owner_->IsChinese()) owner_->ToggleChinese();
+      break;
+    case kMenuEnglish:
+      if (owner_->IsChinese()) owner_->ToggleChinese();
+      break;
     case kMenuPunct: owner_->TogglePunct(); break;
     case kMenuWidth: owner_->ToggleFullWidth(); break;
-    case kMenuSettings: owner_->OpenSettings(); break;
+    case kMenuSettings: break;  // detailed settings: not implemented yet
     case kMenuUserWords: owner_->OpenUserWords(); break;
   }
   return S_OK;

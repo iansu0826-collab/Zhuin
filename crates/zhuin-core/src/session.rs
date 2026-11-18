@@ -279,6 +279,37 @@ impl Session {
         self.choosing.as_ref().map_or(0, |c| (c.cands.len() + pp - 1) / pp)
     }
 
+    /// Pick row `row` of the current page with the mouse (candidate list or symbol menu).
+    /// Returns true if a list was open.
+    pub fn select_row(&mut self, eng: &mut Engine, row: usize) -> bool {
+        let pp = self.per_page();
+        if row >= pp {
+            return self.is_choosing();
+        }
+        if let Some(m) = &self.symbols {
+            let idx = m.page * pp + row;
+            let sym = {
+                let cats = self.symbol_categories();
+                cats[m.cat].1.get(idx).map(|s| s.to_string())
+            };
+            if let Some(sym) = sym {
+                self.symbols = None;
+                self.punct(eng, &sym);
+            }
+            self.refresh(eng);
+            return true;
+        }
+        if let Some(ch) = &self.choosing {
+            let idx = ch.page * pp + row;
+            if idx < ch.cands.len() {
+                self.select(idx);
+            }
+            self.refresh(eng);
+            return true;
+        }
+        false
+    }
+
     /// Discard everything (Esc, or when the focus moves and nothing should be kept).
     pub fn reset(&mut self) {
         self.items.clear();
