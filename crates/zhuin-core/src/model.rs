@@ -1,42 +1,60 @@
-//! Compact binary model (`model.bin`): lexicon + bigrams in one file.
+//! Model file (`model.bin`): lexicon + memory-mappable language model.
 //!
-//! Layout (little endian): magic `ZHN2`, then
-//! `u32 n_strings` + (`u32 len`, utf8)*, `u32 n_entries` + (`u32 word`, `f64 count`,
-//! `u8 n_syl`, `u16`*)*, then the language model (see `Lm::write_to`).
-//! String ids 0/1 are the reserved `<s>`/`<unk>`.
+//! Layout (little endian): magic `ZHN3`, `u64 lexicon_len`, lexicon block,
+//! zero padding to a multiple of 8 bytes, then the LM section (see
+//! [`crate::lm`]) up to end of file.
+//!
+//! Lexicon block: `u32 n_strings` + (`u32 len`, utf8)*, `u32 n_entries` +
+//! (`u32 word`, `f64 count`, `u8 n_syl`, `u16`*)*. String ids 0/1 are the
+//! reserved `<s>`/`<unk>`.
+//!
+//! Opening a model maps the file and only rebuilds the (small) lexicon, so
+//! start-up cost is independent of the size of the language model.
 
 use crate::bopomofo::Syllable;
 use crate::lexicon::Lexicon;
-use crate::lm::Lm;
-#[cfg(test)]
-use crate::lm::LmBuilder;
+use crate::lm::{Backing, Lm};
+use memmap2::Mmap;
+use std::fs::File;
 use std::io::{self, Read, Write};
+use std::path::Path;
+use std::sync::Arc;
 
-const MAGIC: &[u8; 4] = b"ZHN2";
+const MAGIC: &[u8; 4] = b"ZHN3";
 
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-pub fn write_bin<W: Write>(lex: &Lexicon, lm: &Lm, mut w: W) -> io::Result<()> {
-    w.write_all(MAGIC)?;
-    w.write_all(&(lex.num_words() as u32).to_le_bytes())?;
+fn lexicon_bytes(lex: &Lexicon) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&(lex.num_words() as u32).to_le_bytes());
     for i in 0..lex.num_words() {
         let s = lex.word_str(i as u32).as_bytes();
-        w.write_all(&(s.len() as u32).to_le_bytes())?;
-        w.write_all(s)?;
+        b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        b.extend_from_slice(s);
     }
-    w.write_all(&(lex.num_entries() as u32).to_le_bytes())?;
+    b.extend_from_slice(&(lex.num_entries() as u32).to_le_bytes());
     for e in lex.entries() {
-        w.write_all(&e.word.to_le_bytes())?;
-        w.write_all(&e.count.to_le_bytes())?;
-        w.write_all(&[e.reading.len() as u8])?;
+        b.extend_from_slice(&e.word.to_le_bytes());
+        b.extend_from_slice(&e.count.to_le_bytes());
+        b.push(e.reading.len() as u8);
         for s in &e.reading {
-            w.write_all(&s.raw().to_le_bytes())?;
+            b.extend_from_slice(&s.raw().to_le_bytes());
         }
     }
-    lm.write_to(&mut w)?;
-    Ok(())
+    b
+}
+
+/// Write a model file. Only the stored LM is written (not user overlay).
+pub fn write_bin<W: Write>(lex: &Lexicon, lm: &Lm, mut w: W) -> io::Result<()> {
+    let lb = lexicon_bytes(lex);
+    w.write_all(MAGIC)?;
+    w.write_all(&(lb.len() as u64).to_le_bytes())?;
+    w.write_all(&lb)?;
+    let used = 12 + lb.len();
+    w.write_all(&vec![0u8; (8 - used % 8) % 8])?;
+    w.write_all(lm.base_bytes())
 }
 
 fn u32_<R: Read>(r: &mut R) -> io::Result<u32> {
@@ -50,24 +68,22 @@ fn f64_<R: Read>(r: &mut R) -> io::Result<f64> {
     Ok(f64::from_le_bytes(b))
 }
 
-pub fn read_bin<R: Read>(mut r: R) -> io::Result<(Lexicon, Lm)> {
-    let mut magic = [0; 4];
-    r.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Err(bad("not a zhuin model.bin"));
-    }
+fn read_lexicon(mut r: &[u8]) -> io::Result<Lexicon> {
     let mut lex = Lexicon::new();
     let n = u32_(&mut r)?;
     let mut strings = Vec::with_capacity(n as usize);
     for i in 0..n {
         let len = u32_(&mut r)? as usize;
-        let mut buf = vec![0; len];
-        r.read_exact(&mut buf)?;
-        let s = String::from_utf8(buf).map_err(|_| bad("bad utf8"))?;
-        if lex.intern(&s) != i {
+        if len > r.len() {
+            return Err(bad("truncated lexicon"));
+        }
+        let (head, tail) = r.split_at(len);
+        r = tail;
+        let s = std::str::from_utf8(head).map_err(|_| bad("bad utf8"))?;
+        if lex.intern(s) != i {
             return Err(bad("duplicate string in model"));
         }
-        strings.push(s);
+        strings.push(s.to_string());
     }
     let n = u32_(&mut r)?;
     for _ in 0..n {
@@ -79,24 +95,53 @@ pub fn read_bin<R: Read>(mut r: R) -> io::Result<(Lexicon, Lm)> {
         for _ in 0..l[0] {
             let mut b = [0; 2];
             r.read_exact(&mut b)?;
-            reading.push(syllable_from_raw(u16::from_le_bytes(b)));
+            reading.push(Syllable::from_raw(u16::from_le_bytes(b)));
         }
         let w = strings.get(word).ok_or_else(|| bad("bad word id"))?;
         lex.add(w, reading, count);
     }
     lex.finalize();
-    let lm = Lm::read_from(&mut r, &lex)?;
+    Ok(lex)
+}
+
+fn open_backing(backing: Backing) -> io::Result<(Lexicon, Lm)> {
+    let backing = Arc::new(backing);
+    let all = backing.bytes();
+    if all.len() < 12 || &all[0..4] != MAGIC {
+        return Err(bad("not a zhuin model.bin (rebuild with `zhuin train`)"));
+    }
+    let lex_len = u64::from_le_bytes(all[4..12].try_into().unwrap()) as usize;
+    let lex_end = 12 + lex_len;
+    if lex_end > all.len() {
+        return Err(bad("truncated model"));
+    }
+    let lex = read_lexicon(&all[12..lex_end])?;
+    let start = lex_end + (8 - lex_end % 8) % 8;
+    let len = all.len().saturating_sub(start);
+    let lm = Lm::open(backing.clone(), start, len)?;
     Ok((lex, lm))
 }
 
-fn syllable_from_raw(v: u16) -> Syllable {
-    Syllable::from_parts(((v >> 9) & 0x1f) as u8, ((v >> 7) & 3) as u8, ((v >> 3) & 0xf) as u8, (v & 7) as u8)
+/// Memory-map a model file. Start-up cost does not depend on LM size.
+pub fn open_model(path: &Path) -> io::Result<(Lexicon, Lm)> {
+    let f = File::open(path)?;
+    // SAFETY: the file is opened read-only; callers must not truncate it
+    // while the model is in use (standard memory-map caveat).
+    let map = unsafe { Mmap::map(&f)? };
+    open_backing(Backing::Mapped(map))
+}
+
+/// Parse a model from bytes already in memory (tests, embedded models).
+pub fn open_bytes(bytes: Vec<u8>) -> io::Result<(Lexicon, Lm)> {
+    open_backing(Backing::Owned(bytes))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bopomofo::parse_reading;
+    use crate::lexicon::BOS;
+    use crate::lm::{LmBuilder, Prune};
 
     #[test]
     fn roundtrip() {
@@ -108,15 +153,32 @@ mod tests {
         let mut builder = LmBuilder::new();
         builder.add_clause(&[a, b]);
         builder.add_clause(&[a, b, a]);
-        let lm = builder.build(&lex, 1.0);
+        let lm = builder.build(&lex, Prune { min_tri: 1.0, min_bi: 1.0, min_ctx: 1.0 });
         let mut buf = Vec::new();
         write_bin(&lex, &lm, &mut buf).unwrap();
-        let (lex2, lm2) = read_bin(buf.as_slice()).unwrap();
+        let (lex2, lm2) = open_bytes(buf).unwrap();
         assert_eq!(lex2.num_entries(), 2);
         assert_eq!(lex2.word_id("你好"), Some(b));
         assert_eq!(lm2.num_trigrams(), lm.num_trigrams());
-        for (u, v, w) in [(0, 0, a), (0, a, b), (a, b, a), (b, a, b)] {
+        for (u, v, w) in [(0, 0, a), (0, a, b), (a, b, a), (b, a, b), (a, a, a)] {
             assert!((lm.log_prob(u, v, w) - lm2.log_prob(u, v, w)).abs() < 1e-12);
         }
     }
+
+    #[test]
+    fn unpruned_matches_hand_computation() {
+        // Single sentence "a b": trigrams (BOS,BOS,a), (BOS,a,b).
+        let mut lex = Lexicon::new();
+        lex.add("甲", parse_reading("ㄐㄧㄚˇ"), 1.0);
+        lex.add("乙", parse_reading("ㄧˇ"), 1.0);
+        lex.finalize();
+        let (a, b) = (lex.word_id("甲").unwrap(), lex.word_id("乙").unwrap());
+        let mut builder = LmBuilder::new();
+        builder.add_clause(&[a, b]);
+        let lm = builder.build(&lex, Prune { min_tri: 1.0, min_bi: 1.0, min_ctx: 1.0 });
+        // Seen continuation must beat an unseen one in the same context.
+        assert!(lm.log_prob(BOS, a, b) > lm.log_prob(BOS, a, a));
+        assert!(lm.log_prob(BOS, BOS, a) > lm.log_prob(BOS, BOS, b));
+    }
 }
+

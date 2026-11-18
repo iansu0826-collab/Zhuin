@@ -38,7 +38,7 @@ pip install jieba   # 若 setup.py 建置失敗，可下載 sdist 解壓後用 P
 python3 tools/segment_corpus.py --dict data/raw/dict.txt.big --lexicon data/build/lexicon.tsv \
     data/build/corpus_full.txt > data/build/corpus_full_seg.txt   # 若只用第 1 分檔，輸入換成 corpus.txt
 # 4. 訓練與評測
-target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus_full_seg.txt --out model --trigram-min 2   # 1=不剪除(模型較大、略準)
+target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus_full_seg.txt --out model   # 預設剪枝 --trigram-min 2 --bigram-min 2 --ctx-min 2；全設 1 最準但約 850 MB
 target/release/zhuin eval  --model model --test data/build/test.tsv --verbose
 target/release/zhuin eval  --model model --test data/build/test.tsv --order 2   # bigram 對照
 ```

@@ -5,3 +5,4 @@ edition = "2021"
 description = "Zhuyin (Bopomofo) sentence-conversion engine"
 
 [dependencies]
+memmap2 = "0.9"

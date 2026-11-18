@@ -1,24 +1,58 @@
 //! Word-level n-gram language model (orders 1–3) with interpolated
-//! Kneser–Ney smoothing.
+//! Kneser–Ney smoothing, stored in a compact, memory-mappable layout.
 //!
 //! * Order 3 (default): interpolated KN trigram, backing off to a KN
 //!   bigram (continuation counts) and finally a continuation unigram.
 //! * Order 2: interpolated absolute-discount bigram on raw counts.
 //! * Order 1: unigram (continuation counts).
 //!
-//! Sentences are padded with two `<s>` tokens. Trigrams below a count
-//! threshold can be pruned at build time; their probability mass is
-//! absorbed by the lower order, while context statistics stay exact.
+//! Sentences are padded with two `<s>` tokens. N-grams below a count
+//! threshold are pruned when the model is built; their probability mass
+//! is absorbed by the lower order because context statistics
+//! (totals / type counts) are computed *before* pruning and stored.
+//!
+//! # Layout of the LM section (little endian, no alignment required)
+//!
+//! ```text
+//! header (128 B): "ZHL3" | n_words u32 | d3 d2c d2r cont1_total vocab (f64 x5)
+//!                 | n_bi u64 | n_ctx3 u64 | n_tri u64 | six u64 section offsets
+//! ctx2   [n_words]    x 12 B : raw_tot f32, cont_tot f32, types f32
+//! cont1  [n_words]    x  4 B : f32
+//! bioff  [n_words+1]  x  4 B : u32 offsets into bi
+//! bi     [n_bi]       x 12 B : w u32, c f32, cont f32   (sorted by (v, w))
+//! ctx3   [n_ctx3+1]   x 20 B : (u<<32|v) u64, tot f32, types f32, tri_off u32
+//! tri    [n_tri]      x  8 B : w u32, c f32             (sorted by ((u,v), w))
+//! ```
+//!
+//! The model is immutable once built; user learning lives in a small
+//! in-memory overlay that is added on top of the stored counts.
 
 use crate::fxhash::FastMap;
 use crate::lexicon::{Lexicon, BOS};
-use std::io::{self, Read, Write};
+use memmap2::Mmap;
+use std::sync::Arc;
+
+const MAGIC: &[u8; 4] = b"ZHL3";
+const HEADER: usize = 128;
+
+/// Owned bytes or a memory-mapped file.
+pub enum Backing {
+    Owned(Vec<u8>),
+    Mapped(Mmap),
+}
+
+impl Backing {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Backing::Owned(v) => v,
+            Backing::Mapped(m) => m,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct Bi {
-    /// raw count c(v,w)
     c: f32,
-    /// continuation count N1+(• v w)
     cont: f32,
 }
 
@@ -35,28 +69,328 @@ struct Ctx3 {
     types: f32,
 }
 
+/// User-learning deltas applied on top of the immutable base model.
+#[derive(Default)]
+struct Overlay {
+    tri: FastMap<(u32, u32, u32), f32>,
+    ctx3: FastMap<(u32, u32), (f32, f32)>,
+    bi: FastMap<(u32, u32), (f32, f32)>,
+    ctx2: FastMap<u32, (f32, f32, f32)>,
+    cont1: FastMap<u32, f32>,
+    cont1_total: f64,
+    boost: FastMap<u32, f64>,
+}
+
+/// Pruning thresholds applied when building a model.
+#[derive(Clone, Copy, Debug)]
+pub struct Prune {
+    /// Drop trigrams seen fewer than this many times.
+    pub min_tri: f32,
+    /// Drop bigrams (raw count) below this.
+    pub min_bi: f32,
+    /// Drop trigram contexts with total count below this (clamped to
+    /// `min_tri` so kept trigrams always keep their context).
+    pub min_ctx: f32,
+}
+
+impl Default for Prune {
+    fn default() -> Self {
+        Prune { min_tri: 2.0, min_bi: 2.0, min_ctx: 2.0 }
+    }
+}
+
 pub struct Lm {
     /// Highest n-gram order used at query time (1, 2 or 3).
     pub order: u8,
     /// Additive prior on the unigram level.
     pub alpha: f64,
+    backing: Arc<Backing>,
+    start: usize,
+    len: usize,
+    n_words: usize,
     d3: f64,
     d2c: f64,
     d2r: f64,
-    bi: FastMap<(u32, u32), Bi>,
-    tri: FastMap<(u32, u32, u32), f32>,
-    ctx2: FastMap<u32, Ctx2>,
-    ctx3: FastMap<(u32, u32), Ctx3>,
-    cont1: Vec<f32>,
     cont1_total: f64,
-    boost: FastMap<u32, f64>,
     vocab: f64,
+    n_bi: usize,
+    n_ctx3: usize,
+    n_tri: usize,
+    off: [usize; 6], // ctx2, cont1, bioff, bi, ctx3, tri
+    ov: Overlay,
+}
+
+#[inline]
+fn u32_at(s: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(s[o..o + 4].try_into().unwrap())
+}
+#[inline]
+fn f32_at(s: &[u8], o: usize) -> f32 {
+    f32::from_le_bytes(s[o..o + 4].try_into().unwrap())
+}
+#[inline]
+fn u64_at(s: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(s[o..o + 8].try_into().unwrap())
+}
+#[inline]
+fn f64_at(s: &[u8], o: usize) -> f64 {
+    f64::from_le_bytes(s[o..o + 8].try_into().unwrap())
+}
+
+impl Lm {
+    /// Open an LM section stored at `backing[start..start+len]`.
+    pub fn open(backing: Arc<Backing>, start: usize, len: usize) -> std::io::Result<Lm> {
+        let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
+        let all = backing.bytes();
+        if start + len > all.len() || len < HEADER {
+            return Err(bad("truncated LM section"));
+        }
+        let s = &all[start..start + len];
+        if &s[0..4] != MAGIC {
+            return Err(bad("bad LM magic"));
+        }
+        let off: [usize; 6] = std::array::from_fn(|i| u64_at(s, 72 + 8 * i) as usize);
+        let lm = Lm {
+            order: 3,
+            alpha: 0.1,
+            n_words: u32_at(s, 4) as usize,
+            d3: f64_at(s, 8),
+            d2c: f64_at(s, 16),
+            d2r: f64_at(s, 24),
+            cont1_total: f64_at(s, 32),
+            vocab: f64_at(s, 40),
+            n_bi: u64_at(s, 48) as usize,
+            n_ctx3: u64_at(s, 56) as usize,
+            n_tri: u64_at(s, 64) as usize,
+            off,
+            backing,
+            start,
+            len,
+            ov: Overlay::default(),
+        };
+        let need = lm.off[5] + 8 * lm.n_tri;
+        if need > len {
+            return Err(bad("LM section shorter than its header claims"));
+        }
+        Ok(lm)
+    }
+
+    /// An LM with no n-gram data (unigram prior only).
+    pub fn from_lexicon(lex: &Lexicon) -> Lm {
+        LmBuilder::new().build(lex, Prune::default())
+    }
+
+    /// The immutable stored model bytes (user overlay not included).
+    pub fn base_bytes(&self) -> &[u8] {
+        &self.backing.bytes()[self.start..self.start + self.len]
+    }
+
+    pub fn num_bigrams(&self) -> usize {
+        self.n_bi
+    }
+    pub fn num_trigrams(&self) -> usize {
+        self.n_tri
+    }
+    pub fn num_contexts(&self) -> usize {
+        self.n_ctx3
+    }
+
+    #[inline]
+    fn s(&self) -> &[u8] {
+        &self.backing.bytes()[self.start..self.start + self.len]
+    }
+
+    fn ctx2(&self, v: u32) -> Ctx2 {
+        let mut c = Ctx2::default();
+        if (v as usize) < self.n_words {
+            let o = self.off[0] + 12 * v as usize;
+            let s = self.s();
+            c = Ctx2 { raw_tot: f32_at(s, o), cont_tot: f32_at(s, o + 4), types: f32_at(s, o + 8) };
+        }
+        if let Some(&(a, b, t)) = self.ov.ctx2.get(&v) {
+            c.raw_tot += a;
+            c.cont_tot += b;
+            c.types += t;
+        }
+        c
+    }
+
+    fn cont1(&self, w: u32) -> f64 {
+        let mut c = 0.0;
+        if (w as usize) < self.n_words {
+            c = f32_at(self.s(), self.off[1] + 4 * w as usize) as f64;
+        }
+        c + self.ov.cont1.get(&w).copied().unwrap_or(0.0) as f64
+    }
+
+    fn bi(&self, v: u32, w: u32) -> Bi {
+        let mut b = Bi::default();
+        if (v as usize) < self.n_words {
+            let s = self.s();
+            let mut lo = u32_at(s, self.off[2] + 4 * v as usize) as usize;
+            let mut hi = u32_at(s, self.off[2] + 4 * (v as usize + 1)) as usize;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let o = self.off[3] + 12 * mid;
+                let k = u32_at(s, o);
+                if k < w {
+                    lo = mid + 1;
+                } else if k > w {
+                    hi = mid;
+                } else {
+                    b = Bi { c: f32_at(s, o + 4), cont: f32_at(s, o + 8) };
+                    break;
+                }
+            }
+        }
+        if let Some(&(c, cont)) = self.ov.bi.get(&(v, w)) {
+            b.c += c;
+            b.cont += cont;
+        }
+        b
+    }
+
+    /// Context stats plus the stored trigram range for `(u, v)`.
+    fn ctx3(&self, u: u32, v: u32) -> (Ctx3, usize, usize) {
+        let key = ((u as u64) << 32) | v as u64;
+        let s = self.s();
+        let (mut lo, mut hi) = (0usize, self.n_ctx3);
+        let mut c = Ctx3::default();
+        let (mut ts, mut te) = (0, 0);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let o = self.off[4] + 20 * mid;
+            let k = u64_at(s, o);
+            if k < key {
+                lo = mid + 1;
+            } else if k > key {
+                hi = mid;
+            } else {
+                c = Ctx3 { tot: f32_at(s, o + 8), types: f32_at(s, o + 12) };
+                ts = u32_at(s, o + 16) as usize;
+                te = u32_at(s, o + 20 + 16) as usize;
+                break;
+            }
+        }
+        if let Some(&(t, ty)) = self.ov.ctx3.get(&(u, v)) {
+            c.tot += t;
+            c.types += ty;
+        }
+        (c, ts, te)
+    }
+
+    fn tri_in(&self, ts: usize, te: usize, u: u32, v: u32, w: u32) -> f32 {
+        let s = self.s();
+        let (mut lo, mut hi) = (ts, te);
+        let mut c = 0.0;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let o = self.off[5] + 8 * mid;
+            let k = u32_at(s, o);
+            if k < w {
+                lo = mid + 1;
+            } else if k > w {
+                hi = mid;
+            } else {
+                c = f32_at(s, o + 4);
+                break;
+            }
+        }
+        c + self.ov.tri.get(&(u, v, w)).copied().unwrap_or(0.0)
+    }
+
+    fn p1(&self, w: u32) -> f64 {
+        let c = self.cont1(w) + self.ov.boost.get(&w).copied().unwrap_or(0.0);
+        (c + self.alpha) / (self.cont1_total + self.ov.cont1_total + self.alpha * self.vocab)
+    }
+
+    fn p2_cont(&self, v: u32, w: u32) -> f64 {
+        let p1 = self.p1(w);
+        let cx = self.ctx2(v);
+        if cx.cont_tot > 0.0 {
+            let cont = self.bi(v, w).cont as f64;
+            let d = self.d2c;
+            ((cont - d).max(0.0) + d * cx.types as f64 * p1) / cx.cont_tot as f64
+        } else {
+            p1
+        }
+    }
+
+    fn p2_raw(&self, v: u32, w: u32) -> f64 {
+        let p1 = self.p1(w);
+        let cx = self.ctx2(v);
+        if cx.raw_tot > 0.0 {
+            let c = self.bi(v, w).c as f64;
+            let d = self.d2r;
+            ((c - d).max(0.0) + d * cx.types as f64 * p1) / cx.raw_tot as f64
+        } else {
+            p1
+        }
+    }
+
+    fn p3(&self, u: u32, v: u32, w: u32) -> f64 {
+        let lower = self.p2_cont(v, w);
+        let (cx, ts, te) = self.ctx3(u, v);
+        if cx.tot > 0.0 {
+            let c = self.tri_in(ts, te, u, v, w) as f64;
+            let d = self.d3;
+            ((c - d).max(0.0) + d * cx.types as f64 * lower) / cx.tot as f64
+        } else {
+            lower
+        }
+    }
+
+    /// ln P(w | u, v) where `u`, `v` are the two preceding words
+    /// (`BOS` padded at sentence start).
+    pub fn log_prob(&self, u: u32, v: u32, w: u32) -> f64 {
+        match self.order {
+            1 => self.p1(w),
+            2 => self.p2_raw(v, w),
+            _ => self.p3(u, v, w),
+        }
+        .ln()
+    }
+
+    /// Record a user-committed word with its two-word history.
+    pub fn add_observation(&mut self, u: u32, v: u32, w: u32, weight: f64) {
+        let wt = weight as f32;
+        *self.ov.boost.entry(w).or_default() += weight;
+        let (_, ts, te) = self.ctx3(u, v);
+        let new_tri = self.tri_in(ts, te, u, v, w) <= 0.0;
+        *self.ov.tri.entry((u, v, w)).or_default() += wt;
+        let c3 = self.ov.ctx3.entry((u, v)).or_default();
+        c3.0 += wt;
+        if new_tri {
+            c3.1 += 1.0;
+        }
+        let new_bi = self.bi(v, w).cont <= 0.0;
+        let b = self.ov.bi.entry((v, w)).or_default();
+        b.0 += wt;
+        if new_bi {
+            b.1 += 1.0;
+        }
+        let c2 = self.ov.ctx2.entry(v).or_default();
+        c2.0 += wt;
+        if new_bi {
+            c2.1 += 1.0;
+            c2.2 += 1.0;
+            *self.ov.cont1.entry(w).or_default() += 1.0;
+            self.ov.cont1_total += 1.0;
+        }
+    }
 }
 
 /// Accumulates raw trigram counts from a corpus.
 #[derive(Default)]
 pub struct LmBuilder {
     tri: FastMap<(u32, u32, u32), f32>,
+}
+
+fn discount(n1: f64, n2: f64) -> f64 {
+    if n1 + n2 <= 0.0 {
+        return 0.75;
+    }
+    (n1 / (n1 + 2.0 * n2)).clamp(0.1, 0.95)
 }
 
 impl LmBuilder {
@@ -81,29 +415,38 @@ impl LmBuilder {
         self.tri.len()
     }
 
-    /// Compute smoothing statistics and prune trigrams with count < `min_tri`.
-    pub fn build(self, lex: &Lexicon, min_tri: f32) -> Lm {
-        let mut lm = Lm::empty(lex);
-        let (mut n1_3, mut n2_3) = (0f64, 0f64);
-        let mut cont_map: FastMap<(u32, u32), f32> = FastMap::default();
+    /// Compute smoothing statistics, prune, and emit the compact model.
+    pub fn build(self, lex: &Lexicon, prune: Prune) -> Lm {
+        let n_words = lex.num_words();
+        let vocab = lex.word_totals().iter().filter(|&&c| c > 0.0).count().max(1) as f64;
+        let min_ctx = prune.min_ctx.min(prune.min_tri);
 
+        // Full statistics (before pruning).
+        let mut ctx3: FastMap<(u32, u32), Ctx3> = FastMap::default();
+        let mut bi: FastMap<(u32, u32), Bi> = FastMap::default();
+        let mut cont_map: FastMap<(u32, u32), f32> = FastMap::default();
+        let (mut n1_3, mut n2_3) = (0f64, 0f64);
         for (&(u, v, w), &c) in &self.tri {
-            let cx = lm.ctx3.entry((u, v)).or_default();
+            let cx = ctx3.entry((u, v)).or_default();
             cx.tot += c;
             cx.types += 1.0;
             *cont_map.entry((v, w)).or_default() += 1.0;
-            lm.bi.entry((v, w)).or_default().c += c;
+            bi.entry((v, w)).or_default().c += c;
             if c == 1.0 {
                 n1_3 += 1.0;
             } else if c == 2.0 {
                 n2_3 += 1.0;
             }
         }
-        for (&(v, w), b) in lm.bi.iter_mut() {
+        for (&(v, w), b) in bi.iter_mut() {
             b.cont = if v == BOS { b.c } else { cont_map[&(v, w)] };
         }
+        drop(cont_map);
+
         let (mut n1c, mut n2c, mut n1r, mut n2r) = (0f64, 0f64, 0f64, 0f64);
-        for b in lm.bi.values() {
+        let mut ctx2 = vec![Ctx2::default(); n_words];
+        let mut cont1 = vec![0f32; n_words];
+        for (&(v, w), b) in &bi {
             match b.cont as u32 {
                 1 => n1c += 1.0,
                 2 => n2c += 1.0,
@@ -114,225 +457,109 @@ impl LmBuilder {
                 2 => n2r += 1.0,
                 _ => {}
             }
-        }
-        lm.d3 = discount(n1_3, n2_3);
-        lm.d2c = discount(n1c, n2c);
-        lm.d2r = discount(n1r, n2r);
-        lm.tri = self.tri.into_iter().filter(|&(_, c)| c >= min_tri).collect();
-        lm.rebuild_derived();
-        lm
-    }
-}
-
-fn discount(n1: f64, n2: f64) -> f64 {
-    if n1 + n2 <= 0.0 {
-        return 0.75;
-    }
-    (n1 / (n1 + 2.0 * n2)).clamp(0.1, 0.95)
-}
-
-impl Lm {
-    fn empty(lex: &Lexicon) -> Lm {
-        let vocab = lex.word_totals().iter().filter(|&&c| c > 0.0).count().max(1) as f64;
-        Lm {
-            order: 3,
-            alpha: 0.1,
-            d3: 0.75,
-            d2c: 0.75,
-            d2r: 0.75,
-            bi: FastMap::default(),
-            tri: FastMap::default(),
-            ctx2: FastMap::default(),
-            ctx3: FastMap::default(),
-            cont1: vec![0.0; lex.num_words()],
-            cont1_total: 0.0,
-            boost: FastMap::default(),
-            vocab,
-        }
-    }
-
-    /// A model with no n-gram data (unigram prior only).
-    pub fn from_lexicon(lex: &Lexicon) -> Lm {
-        let mut lm = Lm::empty(lex);
-        lm.rebuild_derived();
-        lm
-    }
-
-    /// Recompute `ctx2` and `cont1` from the bigram table.
-    fn rebuild_derived(&mut self) {
-        self.ctx2.clear();
-        for c in self.cont1.iter_mut() {
-            *c = 0.0;
-        }
-        for (&(v, w), b) in &self.bi {
-            let cx = self.ctx2.entry(v).or_default();
+            let cx = &mut ctx2[v as usize];
             cx.raw_tot += b.c;
             cx.cont_tot += b.cont;
             cx.types += 1.0;
-            let w = w as usize;
-            if w >= self.cont1.len() {
-                self.cont1.resize(w + 1, 0.0);
+            cont1[w as usize] += 1.0;
+        }
+        let d3 = discount(n1_3, n2_3);
+        let d2c = discount(n1c, n2c);
+        let d2r = discount(n1r, n2r);
+        let cont1_total: f64 = cont1.iter().map(|&c| c as f64).sum();
+
+        // Kept entries, sorted.
+        let mut bis: Vec<(u32, u32, f32, f32)> = bi
+            .iter()
+            .filter(|(_, b)| b.c >= prune.min_bi)
+            .map(|(&(v, w), b)| (v, w, b.c, b.cont))
+            .collect();
+        drop(bi);
+        bis.sort_unstable_by_key(|&(v, w, _, _)| (v, w));
+
+        let mut tris: Vec<(u64, u32, f32)> = self
+            .tri
+            .into_iter()
+            .filter(|&(_, c)| c >= prune.min_tri)
+            .map(|((u, v, w), c)| ((((u as u64) << 32) | v as u64), w, c))
+            .collect();
+        tris.sort_unstable_by_key(|&(k, w, _)| (k, w));
+        let mut ctxs: Vec<(u64, Ctx3)> = ctx3
+            .into_iter()
+            .filter(|(_, c)| c.tot >= min_ctx)
+            .map(|((u, v), c)| ((((u as u64) << 32) | v as u64), c))
+            .collect();
+        ctxs.sort_unstable_by_key(|&(k, _)| k);
+
+        // Serialise.
+        let mut out: Vec<u8> = vec![0; HEADER];
+        let mut off = [0usize; 6];
+        off[0] = out.len();
+        for c in &ctx2 {
+            out.extend_from_slice(&c.raw_tot.to_le_bytes());
+            out.extend_from_slice(&c.cont_tot.to_le_bytes());
+            out.extend_from_slice(&c.types.to_le_bytes());
+        }
+        off[1] = out.len();
+        for c in &cont1 {
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+        off[2] = out.len();
+        let mut bioff = vec![0u32; n_words + 1];
+        for &(v, _, _, _) in &bis {
+            bioff[v as usize + 1] += 1;
+        }
+        for i in 0..n_words {
+            bioff[i + 1] += bioff[i];
+        }
+        for o in &bioff {
+            out.extend_from_slice(&o.to_le_bytes());
+        }
+        off[3] = out.len();
+        for &(_, w, c, cont) in &bis {
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&c.to_le_bytes());
+            out.extend_from_slice(&cont.to_le_bytes());
+        }
+        // Trigram offsets per context (merge-join of two sorted lists).
+        off[4] = out.len();
+        let mut ti = 0usize;
+        for &(k, c) in &ctxs {
+            while ti < tris.len() && tris[ti].0 < k {
+                ti += 1; // trigram whose context was dropped (cannot happen when min_ctx<=min_tri)
             }
-            self.cont1[w] += 1.0;
-        }
-        self.cont1_total = self.cont1.iter().map(|&c| c as f64).sum();
-    }
-
-    pub fn num_bigrams(&self) -> usize {
-        self.bi.len()
-    }
-    pub fn num_trigrams(&self) -> usize {
-        self.tri.len()
-    }
-
-    fn p1(&self, w: u32) -> f64 {
-        let c = self.cont1.get(w as usize).copied().unwrap_or(0.0) as f64
-            + self.boost.get(&w).copied().unwrap_or(0.0);
-        (c + self.alpha) / (self.cont1_total + self.alpha * self.vocab)
-    }
-
-    fn p2_cont(&self, v: u32, w: u32) -> f64 {
-        let p1 = self.p1(w);
-        match self.ctx2.get(&v) {
-            Some(cx) if cx.cont_tot > 0.0 => {
-                let cont = self.bi.get(&(v, w)).map_or(0.0, |b| b.cont) as f64;
-                let d = self.d2c;
-                ((cont - d).max(0.0) + d * cx.types as f64 * p1) / cx.cont_tot as f64
+            out.extend_from_slice(&k.to_le_bytes());
+            out.extend_from_slice(&c.tot.to_le_bytes());
+            out.extend_from_slice(&c.types.to_le_bytes());
+            out.extend_from_slice(&(ti as u32).to_le_bytes());
+            while ti < tris.len() && tris[ti].0 == k {
+                ti += 1;
             }
-            _ => p1,
         }
+        // Sentinel.
+        out.extend_from_slice(&u64::MAX.to_le_bytes());
+        out.extend_from_slice(&0f32.to_le_bytes());
+        out.extend_from_slice(&0f32.to_le_bytes());
+        out.extend_from_slice(&(tris.len() as u32).to_le_bytes());
+        off[5] = out.len();
+        for &(_, w, c) in &tris {
+            out.extend_from_slice(&w.to_le_bytes());
+            out.extend_from_slice(&c.to_le_bytes());
+        }
+
+        // Header.
+        out[0..4].copy_from_slice(MAGIC);
+        out[4..8].copy_from_slice(&(n_words as u32).to_le_bytes());
+        for (i, d) in [d3, d2c, d2r, cont1_total, vocab].iter().enumerate() {
+            out[8 + 8 * i..16 + 8 * i].copy_from_slice(&d.to_le_bytes());
+        }
+        out[48..56].copy_from_slice(&(bis.len() as u64).to_le_bytes());
+        out[56..64].copy_from_slice(&(ctxs.len() as u64).to_le_bytes());
+        out[64..72].copy_from_slice(&(tris.len() as u64).to_le_bytes());
+        for (i, o) in off.iter().enumerate() {
+            out[72 + 8 * i..80 + 8 * i].copy_from_slice(&(*o as u64).to_le_bytes());
+        }
+        let len = out.len();
+        Lm::open(Arc::new(Backing::Owned(out)), 0, len).expect("freshly built LM is valid")
     }
-
-    fn p2_raw(&self, v: u32, w: u32) -> f64 {
-        let p1 = self.p1(w);
-        match self.ctx2.get(&v) {
-            Some(cx) if cx.raw_tot > 0.0 => {
-                let c = self.bi.get(&(v, w)).map_or(0.0, |b| b.c) as f64;
-                let d = self.d2r;
-                ((c - d).max(0.0) + d * cx.types as f64 * p1) / cx.raw_tot as f64
-            }
-            _ => p1,
-        }
-    }
-
-    fn p3(&self, u: u32, v: u32, w: u32) -> f64 {
-        let lower = self.p2_cont(v, w);
-        match self.ctx3.get(&(u, v)) {
-            Some(cx) if cx.tot > 0.0 => {
-                let c = self.tri.get(&(u, v, w)).copied().unwrap_or(0.0) as f64;
-                let d = self.d3;
-                ((c - d).max(0.0) + d * cx.types as f64 * lower) / cx.tot as f64
-            }
-            _ => lower,
-        }
-    }
-
-    /// ln P(w | u, v) where `u`, `v` are the two preceding words
-    /// (`BOS` padded at sentence start).
-    pub fn log_prob(&self, u: u32, v: u32, w: u32) -> f64 {
-        match self.order {
-            1 => self.p1(w),
-            2 => self.p2_raw(v, w),
-            _ => self.p3(u, v, w),
-        }
-        .ln()
-    }
-
-    /// Record a user-committed word with its two-word history.
-    pub fn add_observation(&mut self, u: u32, v: u32, w: u32, weight: f64) {
-        let wt = weight as f32;
-        *self.boost.entry(w).or_default() += weight;
-        let new_tri = !self.tri.contains_key(&(u, v, w));
-        *self.tri.entry((u, v, w)).or_default() += wt;
-        let c3 = self.ctx3.entry((u, v)).or_default();
-        c3.tot += wt;
-        if new_tri {
-            c3.types += 1.0;
-        }
-        let b = self.bi.entry((v, w)).or_default();
-        let new_bi = b.cont == 0.0;
-        b.c += wt;
-        if new_bi {
-            b.cont = 1.0;
-        }
-        let c2 = self.ctx2.entry(v).or_default();
-        c2.raw_tot += wt;
-        if new_bi {
-            c2.cont_tot += 1.0;
-            c2.types += 1.0;
-            let wi = w as usize;
-            if wi >= self.cont1.len() {
-                self.cont1.resize(wi + 1, 0.0);
-            }
-            self.cont1[wi] += 1.0;
-            self.cont1_total += 1.0;
-        }
-    }
-
-    // ---- binary (de)serialisation -------------------------------------
-
-    pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<()> {
-        for d in [self.d3, self.d2c, self.d2r] {
-            w.write_all(&d.to_le_bytes())?;
-        }
-        w.write_all(&(self.bi.len() as u32).to_le_bytes())?;
-        for (&(a, b), x) in &self.bi {
-            w.write_all(&a.to_le_bytes())?;
-            w.write_all(&b.to_le_bytes())?;
-            w.write_all(&x.c.to_le_bytes())?;
-            w.write_all(&x.cont.to_le_bytes())?;
-        }
-        w.write_all(&(self.tri.len() as u32).to_le_bytes())?;
-        for (&(a, b, c), x) in &self.tri {
-            for v in [a, b, c] {
-                w.write_all(&v.to_le_bytes())?;
-            }
-            w.write_all(&x.to_le_bytes())?;
-        }
-        w.write_all(&(self.ctx3.len() as u32).to_le_bytes())?;
-        for (&(a, b), x) in &self.ctx3 {
-            w.write_all(&a.to_le_bytes())?;
-            w.write_all(&b.to_le_bytes())?;
-            w.write_all(&x.tot.to_le_bytes())?;
-            w.write_all(&x.types.to_le_bytes())?;
-        }
-        Ok(())
-    }
-
-    pub fn read_from<R: Read>(mut r: R, lex: &Lexicon) -> io::Result<Lm> {
-        let mut lm = Lm::empty(lex);
-        lm.d3 = rd_f64(&mut r)?;
-        lm.d2c = rd_f64(&mut r)?;
-        lm.d2r = rd_f64(&mut r)?;
-        for _ in 0..rd_u32(&mut r)? {
-            let (a, b, c, cont) = (rd_u32(&mut r)?, rd_u32(&mut r)?, rd_f32(&mut r)?, rd_f32(&mut r)?);
-            lm.bi.insert((a, b), Bi { c, cont });
-        }
-        for _ in 0..rd_u32(&mut r)? {
-            let (a, b, c, x) = (rd_u32(&mut r)?, rd_u32(&mut r)?, rd_u32(&mut r)?, rd_f32(&mut r)?);
-            lm.tri.insert((a, b, c), x);
-        }
-        for _ in 0..rd_u32(&mut r)? {
-            let (a, b, tot, types) = (rd_u32(&mut r)?, rd_u32(&mut r)?, rd_f32(&mut r)?, rd_f32(&mut r)?);
-            lm.ctx3.insert((a, b), Ctx3 { tot, types });
-        }
-        lm.rebuild_derived();
-        Ok(lm)
-    }
-}
-
-fn rd_u32<R: Read>(r: &mut R) -> io::Result<u32> {
-    let mut b = [0; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-fn rd_f32<R: Read>(r: &mut R) -> io::Result<f32> {
-    let mut b = [0; 4];
-    r.read_exact(&mut b)?;
-    Ok(f32::from_le_bytes(b))
-}
-fn rd_f64<R: Read>(r: &mut R) -> io::Result<f64> {
-    let mut b = [0; 8];
-    r.read_exact(&mut b)?;
-    Ok(f64::from_le_bytes(b))
 }

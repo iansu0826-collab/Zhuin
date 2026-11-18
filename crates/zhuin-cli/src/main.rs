@@ -13,7 +13,7 @@ const USAGE: &str = "\
 zhuin - Zhuyin conversion engine tools
 
 USAGE:
-  zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N]
+  zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--nbest N] [--verbose]
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
 ";
@@ -65,17 +65,32 @@ fn main() -> std::io::Result<()> {
             let n = lex.load_tsv(BufReader::new(File::open(&lex_path)?))?;
             eprintln!("lexicon: {} lines, {} entries", n, lex.num_entries());
             // Chain all corpus files into one reader.
-            let min_tri = flag(rest, "--trigram-min").and_then(|s| s.parse().ok()).unwrap_or(2.0);
+            let mut prune = zhuin_core::Prune::default();
+            if let Some(v) = flag(rest, "--trigram-min").and_then(|s| s.parse().ok()) {
+                prune.min_tri = v;
+            }
+            if let Some(v) = flag(rest, "--bigram-min").and_then(|s| s.parse().ok()) {
+                prune.min_bi = v;
+            }
+            if let Some(v) = flag(rest, "--ctx-min").and_then(|s| s.parse().ok()) {
+                prune.min_ctx = v;
+            }
             // Stream all corpus files in order without loading them into memory.
             let mut reader: Box<dyn Read> = Box::new(std::io::empty());
             for p in &corpora {
                 reader = Box::new(reader.chain(File::open(p)?).chain(&b"\n"[..]));
             }
-            let lm = train::train_with(&mut lex, BufReader::with_capacity(1 << 20, reader), min_tri)?;
+            let lm = train::train_with(&mut lex, BufReader::with_capacity(1 << 20, reader), prune)?;
             fs::create_dir_all(&out)?;
             lex.write_tsv(BufWriter::new(File::create(out.join("lexicon.tsv"))?))?;
             zhuin_core::model::write_bin(&lex, &lm, BufWriter::new(File::create(out.join("model.bin"))?))?;
-            eprintln!("wrote model to {} ({} bigrams, {} trigrams)", out.display(), lm.num_bigrams(), lm.num_trigrams());
+            eprintln!(
+                "wrote model to {} ({} bigrams, {} trigram contexts, {} trigrams)",
+                out.display(),
+                lm.num_bigrams(),
+                lm.num_contexts(),
+                lm.num_trigrams()
+            );
         }
         "eval" => {
             let mut engine = load_model(Path::new(&req(rest, "--model")))?;
