@@ -4,24 +4,31 @@
 
 | 資料 | 用途 | 授權注意 |
 |---|---|---|
-| 教育部《重編國語辭典修訂本》 | 詞彙與讀音（詞庫骨架） | 官方以 CC BY-ND 3.0 台灣釋出；「禁止改作」是否涵蓋由辭典抽出詞表，建議先確認，或僅發布訓練腳本而不發布詞庫檔 |
+| 教育部《重編國語辭典修訂本》 | 詞彙與讀音（詞庫骨架） | 官方以 CC BY-ND 3.0 台灣釋出。g0v/moedict-data 的 README 引述教育部解釋：改作限制的標的是文字資料本身，不限制格式轉換及後續應用；本專案只取詞與讀音，仍建議自行確認後再散布詞庫檔 |
 | 維基百科繁中 dump | 語料（詞頻、bigram） | CC BY-SA 4.0，衍生模型需標示並以相同方式分享 |
 | 新聞語料 | 語料（偏新聞用語） | 依各來源條款；多數不可再散布全文，只發布統計後的 n-gram 較穩妥 |
 | libchewing 詞庫（可選） | 補充詞頻 | LGPL／GPL 系列；你已接受 GPL |
 
-本沙盒環境無法連外抓取以上資料，請在本機執行下列步驟。
+結果見 [BASELINE.md](BASELINE.md)。
 
 ## 步驟
 
 ```bash
 mkdir -p data/raw data/build
-# 1. 取得 data/raw/dict-revised.json（g0v/moedict-data 格式）、zhwiki 純文字、新聞文字
+# 1. 取得原始資料
+git clone --depth 1 https://github.com/g0v/moedict-data && xz -dc moedict-data/dict-revised.json.xz > data/raw/dict-revised.json
+curl -O --output-dir data/raw https://dumps.wikimedia.org/zhwiki/latest/zhwiki-latest-pages-articles1.xml-p1p187712.bz2
+curl -O --output-dir data/raw https://dumps.wikimedia.org/zhwikinews/latest/zhwikinews-latest-pages-articles.xml.bz2
+pip install opencc-python-reimplemented pypinyin
+python3 tools/extract_wiki.py data/raw/zhwiki-latest-pages-articles1.xml-p1p187712.bz2 > data/raw/zhwiki.txt
+python3 tools/extract_wiki.py data/raw/zhwikinews-latest-pages-articles.xml.bz2 > data/raw/news.txt
 python3 tools/build_lexicon_moe.py data/raw/dict-revised.json > data/build/lexicon.tsv
 # 2. 語料前處理，並切出 held-out（每 200 行取 1 行）
 python3 tools/prepare_corpus.py --s2t --heldout-every 200 --heldout-out data/build/heldout.txt \
     data/raw/zhwiki.txt data/raw/news.txt > data/build/corpus.txt
 # 3. 以 held-out 產生評測集（pypinyin 讀音有雜訊，建議抽查）
-python3 tools/make_testset.py data/build/heldout.txt > data/build/test.tsv
+python3 tools/make_testset.py data/build/heldout.txt > data/build/test_all.tsv
+shuf -n 3000 data/build/test_all.tsv > data/build/test.tsv
 # 4. 訓練與評測
 target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus.txt --out model
 target/release/zhuin eval  --model model --test data/build/test.tsv --verbose
