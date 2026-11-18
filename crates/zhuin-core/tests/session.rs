@@ -258,3 +258,22 @@ fn max_items_is_enforced() {
     typ(&mut s, &mut e, "g4g4g4g4g4");
     assert_eq!(s.preedit().chars().count(), 3);
 }
+
+#[test]
+fn space_after_a_light_tone_syllable_still_finds_the_word() {
+    // 嗎 is ˙ㄇㄚ in the lexicon; typing ㄇㄚ + Space (first tone) should still give 嗎.
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3cl3a8 "); // 你好 + ㄇㄚ(space)
+    assert_eq!(s.preedit(), "你好嗎");
+}
+
+#[test]
+fn exact_light_tone_beats_the_lenient_match() {
+    // ˙ㄇㄚ typed exactly must still produce 嗎 (and ㄇㄚ with a real first tone is not penalised away
+    // when it is the only choice).
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "7a8");
+    assert_eq!(s.preedit(), "˙ㄇㄚ"); // still being typed: shown as Bopomofo
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "嗎");
+}

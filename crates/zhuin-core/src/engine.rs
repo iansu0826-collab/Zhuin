@@ -57,6 +57,23 @@ struct Hyp {
 
 const NO_NODE: u32 = u32::MAX;
 
+/// Can a typed tone match a lexicon tone? `Some(penalty)` (ln-scale, <= 0) if so.
+///
+/// * typed tone `0` (not typed) matches anything;
+/// * an exact match costs nothing;
+/// * a light-tone entry (5) also matches a typed first tone (space), since many
+///   people end neutral-tone syllables like 的/了/嗎 with Space; this costs a little
+///   so exact matches still win.
+fn tone_match(typed: u8, entry: u8) -> Option<f64> {
+    if typed == 0 || typed == entry {
+        Some(0.0)
+    } else if entry == 5 && typed == 1 {
+        Some(-0.7)
+    } else {
+        None
+    }
+}
+
 pub struct Engine {
     pub lex: Lexicon,
     pub lm: Lm,
@@ -82,12 +99,22 @@ impl Engine {
                 key.push(input[s + len - 1].toneless().raw());
                 for &eid in self.lex.lookup(&key) {
                     let e = self.lex.entry(eid);
-                    let ok = (0..len).all(|j| {
-                        let t = input[s + j].tone();
-                        t == 0 || t == e.reading[j].tone()
+                    let mut penalty = 0.0;
+                    let ok = (0..len).all(|j| match tone_match(input[s + j].tone(), e.reading[j].tone()) {
+                        Some(p) => {
+                            penalty += p;
+                            true
+                        }
+                        None => false,
                     });
                     if ok {
-                        nodes.push(Node { start: s, end: s + len, word: e.word, emit: e.lp_reading, text: None });
+                        nodes.push(Node {
+                            start: s,
+                            end: s + len,
+                            word: e.word,
+                            emit: e.lp_reading + penalty,
+                            text: None,
+                        });
                     }
                 }
             }
@@ -213,12 +240,16 @@ impl Engine {
             key.push(input[start + len - 1].toneless().raw());
             for &eid in self.lex.lookup(&key) {
                 let e = self.lex.entry(eid);
-                let ok = (0..len).all(|j| {
-                    let t = input[start + j].tone();
-                    t == 0 || t == e.reading[j].tone()
+                let mut penalty = 0.0;
+                let ok = (0..len).all(|j| match tone_match(input[start + j].tone(), e.reading[j].tone()) {
+                    Some(p) => {
+                        penalty += p;
+                        true
+                    }
+                    None => false,
                 });
                 if ok {
-                    let score = self.lm.log_prob(ctx.0, ctx.1, e.word) + e.lp_reading;
+                    let score = self.lm.log_prob(ctx.0, ctx.1, e.word) + e.lp_reading + penalty;
                     out.push((len, self.lex.word_str(e.word).to_string(), score));
                 }
             }
