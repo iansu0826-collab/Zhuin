@@ -40,7 +40,8 @@ impl Lexicon {
         l
     }
 
-    fn intern(&mut self, s: &str) -> u32 {
+    /// Register a word string (ids are assigned in call order).
+    pub fn intern(&mut self, s: &str) -> u32 {
         if let Some(&id) = self.string_ids.get(s) {
             return id;
         }
@@ -59,6 +60,9 @@ impl Lexicon {
     }
     pub fn num_words(&self) -> usize {
         self.strings.len()
+    }
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
     }
     pub fn num_entries(&self) -> usize {
         self.entries.len()
