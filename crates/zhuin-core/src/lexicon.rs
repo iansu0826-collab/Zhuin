@@ -1,0 +1,197 @@
+//! Lexicon: words with Bopomofo readings and counts.
+//!
+//! TSV format (one entry per line, `#` starts a comment):
+//! `word<TAB>reading<TAB>count` — reading is space separated Bopomofo with the
+//! first tone unmarked (`ㄋㄧˇ ㄏㄠˇ`); `count` is optional (default 1).
+
+use crate::bopomofo::{format_reading, parse_reading, Syllable};
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+
+pub const BOS: u32 = 0;
+pub const UNK: u32 = 1;
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub word: u32,
+    pub reading: Vec<Syllable>,
+    pub count: f64,
+    /// log P(reading | word)
+    pub lp_reading: f64,
+}
+
+#[derive(Default)]
+pub struct Lexicon {
+    strings: Vec<String>,
+    string_ids: HashMap<String, u32>,
+    entries: Vec<Entry>,
+    /// toneless syllable sequence -> entry ids
+    index: HashMap<Vec<u16>, Vec<u32>>,
+    word_entries: Vec<Vec<u32>>,
+    word_total: Vec<f64>,
+    max_len: usize,
+}
+
+impl Lexicon {
+    pub fn new() -> Self {
+        let mut l = Lexicon::default();
+        l.intern("<s>");
+        l.intern("<unk>");
+        l
+    }
+
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.string_ids.get(s) {
+            return id;
+        }
+        let id = self.strings.len() as u32;
+        self.strings.push(s.to_string());
+        self.string_ids.insert(s.to_string(), id);
+        self.word_entries.push(Vec::new());
+        id
+    }
+
+    pub fn word_id(&self, s: &str) -> Option<u32> {
+        self.string_ids.get(s).copied()
+    }
+    pub fn word_str(&self, id: u32) -> &str {
+        &self.strings[id as usize]
+    }
+    pub fn num_words(&self) -> usize {
+        self.strings.len()
+    }
+    pub fn num_entries(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn max_len(&self) -> usize {
+        self.max_len
+    }
+    pub fn word_totals(&self) -> &[f64] {
+        &self.word_total
+    }
+    pub fn entry(&self, id: u32) -> &Entry {
+        &self.entries[id as usize]
+    }
+
+    /// Entries whose toneless reading equals `key`.
+    pub fn lookup(&self, key: &[u16]) -> &[u32] {
+        self.index.get(key).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// Add (or merge) an entry. Call [`Lexicon::finalize`] when done.
+    pub fn add(&mut self, word: &str, reading: Vec<Syllable>, count: f64) {
+        if reading.is_empty() || word.is_empty() {
+            return;
+        }
+        let wid = self.intern(word);
+        let key: Vec<u16> = reading.iter().map(|s| s.toneless().raw()).collect();
+        if let Some(ids) = self.index.get(&key) {
+            for &eid in ids {
+                let e = &mut self.entries[eid as usize];
+                if e.word == wid && e.reading == reading {
+                    e.count += count;
+                    return;
+                }
+            }
+        }
+        let eid = self.entries.len() as u32;
+        self.max_len = self.max_len.max(reading.len());
+        self.entries.push(Entry { word: wid, reading, count, lp_reading: 0.0 });
+        self.index.entry(key).or_default().push(eid);
+        self.word_entries[wid as usize].push(eid);
+    }
+
+    /// Recompute per-word totals and reading probabilities.
+    pub fn finalize(&mut self) {
+        self.word_total = vec![0.0; self.strings.len()];
+        for e in &self.entries {
+            self.word_total[e.word as usize] += e.count;
+        }
+        for e in &mut self.entries {
+            let t = self.word_total[e.word as usize];
+            e.lp_reading = (e.count / t).ln();
+        }
+    }
+
+    /// Add corpus counts to a word, split evenly over its readings.
+    pub fn apply_word_counts(&mut self, counts: &HashMap<u32, f64>) {
+        for (&w, &c) in counts {
+            let ids = &self.word_entries[w as usize];
+            if ids.is_empty() {
+                continue;
+            }
+            let share = c / ids.len() as f64;
+            for &eid in ids.clone().iter() {
+                self.entries[eid as usize].count += share;
+            }
+        }
+        self.finalize();
+    }
+
+    pub fn load_tsv<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
+        let mut n = 0;
+        for line in r.lines() {
+            let line = line?;
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.split('\t');
+            let (Some(word), Some(reading)) = (it.next(), it.next()) else {
+                continue;
+            };
+            let count = it.next().and_then(|c| c.trim().parse().ok()).unwrap_or(1.0);
+            self.add(word, parse_reading(reading), count);
+            n += 1;
+        }
+        self.finalize();
+        Ok(n)
+    }
+
+    pub fn write_tsv<W: Write>(&self, mut w: W) -> io::Result<()> {
+        let mut ids: Vec<usize> = (0..self.entries.len()).collect();
+        ids.sort_by(|&a, &b| {
+            let (ea, eb) = (&self.entries[a], &self.entries[b]);
+            self.word_str(ea.word)
+                .cmp(self.word_str(eb.word))
+                .then_with(|| ea.reading.cmp(&eb.reading))
+        });
+        for i in ids {
+            let e = &self.entries[i];
+            writeln!(w, "{}\t{}\t{}", self.word_str(e.word), format_reading(&e.reading), e.count)?;
+        }
+        Ok(())
+    }
+
+    /// Greedy forward-maximum-match segmentation of `text` into word ids
+    /// (`UNK` for characters that start no known word).
+    pub fn segment(&self, text: &str) -> Vec<u32> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            let mut matched = None;
+            let max = self.max_len.min(chars.len() - i);
+            for len in (1..=max).rev() {
+                let s: String = chars[i..i + len].iter().collect();
+                if let Some(id) = self.word_id(&s) {
+                    if !self.word_entries[id as usize].is_empty() {
+                        matched = Some((id, len));
+                        break;
+                    }
+                }
+            }
+            match matched {
+                Some((id, len)) => {
+                    out.push(id);
+                    i += len;
+                }
+                None => {
+                    out.push(UNK);
+                    i += 1;
+                }
+            }
+        }
+        out
+    }
+}

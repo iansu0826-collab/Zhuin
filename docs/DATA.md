@@ -1,0 +1,35 @@
+# 資料來源與建置流程
+
+## 來源與授權（請自行確認後再散布模型）
+
+| 資料 | 用途 | 授權注意 |
+|---|---|---|
+| 教育部《重編國語辭典修訂本》 | 詞彙與讀音（詞庫骨架） | 官方以 CC BY-ND 3.0 台灣釋出；「禁止改作」是否涵蓋由辭典抽出詞表，建議先確認，或僅發布訓練腳本而不發布詞庫檔 |
+| 維基百科繁中 dump | 語料（詞頻、bigram） | CC BY-SA 4.0，衍生模型需標示並以相同方式分享 |
+| 新聞語料 | 語料（偏新聞用語） | 依各來源條款；多數不可再散布全文，只發布統計後的 n-gram 較穩妥 |
+| libchewing 詞庫（可選） | 補充詞頻 | LGPL／GPL 系列；你已接受 GPL |
+
+本沙盒環境無法連外抓取以上資料，請在本機執行下列步驟。
+
+## 步驟
+
+```bash
+mkdir -p data/raw data/build
+# 1. 取得 data/raw/dict-revised.json（g0v/moedict-data 格式）、zhwiki 純文字、新聞文字
+python3 tools/build_lexicon_moe.py data/raw/dict-revised.json > data/build/lexicon.tsv
+# 2. 語料前處理，並切出 held-out（每 200 行取 1 行）
+python3 tools/prepare_corpus.py --s2t --heldout-every 200 --heldout-out data/build/heldout.txt \
+    data/raw/zhwiki.txt data/raw/news.txt > data/build/corpus.txt
+# 3. 以 held-out 產生評測集（pypinyin 讀音有雜訊，建議抽查）
+python3 tools/make_testset.py data/build/heldout.txt > data/build/test.tsv
+# 4. 訓練與評測
+target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus.txt --out model
+target/release/zhuin eval  --model model --test data/build/test.tsv --verbose
+target/release/zhuin eval  --model model --test data/build/test.tsv --order 1   # 基線對照
+```
+
+## 已知限制（之後要改進）
+
+- 斷詞用詞庫最大匹配，品質有限；可改用 jieba 等先斷詞，再以空格分隔詞餵給 `train`（含空格的行會被視為已斷詞）。
+- 多音詞的各讀音以平均分攤語料次數；要正確分配需「帶讀音標註」的語料。
+- 詞庫不含新詞與專有名詞，需從語料或使用者詞典補充。

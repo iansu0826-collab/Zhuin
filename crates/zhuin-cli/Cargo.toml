@@ -1,0 +1,11 @@
+[package]
+name = "zhuin-cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "zhuin"
+path = "src/main.rs"
+
+[dependencies]
+zhuin-core = { path = "../zhuin-core" }
