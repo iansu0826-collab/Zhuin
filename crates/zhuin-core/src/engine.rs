@@ -60,11 +60,12 @@ pub struct Engine {
     pub lm: Lm,
     pub opts: Options,
     user_log: Vec<(String, String, String)>,
+    user_saved: usize,
 }
 
 impl Engine {
     pub fn new(lex: Lexicon, lm: Lm) -> Self {
-        Engine { lex, lm, opts: Options::default(), user_log: Vec::new() }
+        Engine { lex, lm, opts: Options::default(), user_log: Vec::new(), user_saved: 0 }
     }
 
     fn build_nodes(&self, input: &[Syllable]) -> Vec<Node> {
@@ -203,6 +204,17 @@ impl Engine {
         }
     }
 
+    /// TSV lines for user-learning entries not yet persisted; marks them
+    /// as persisted. Append the result to the user file.
+    pub fn take_unsaved_user_lines(&mut self) -> String {
+        let mut out = String::new();
+        for (a, b, c) in &self.user_log[self.user_saved..] {
+            out.push_str(&format!("{}\t{}\t{}\n", a, b, c));
+        }
+        self.user_saved = self.user_log.len();
+        out
+    }
+
     pub fn save_user<W: Write>(&self, mut w: W) -> io::Result<()> {
         for (a, b, c) in &self.user_log {
             writeln!(w, "{}\t{}\t{}", a, b, c)?;
@@ -224,6 +236,7 @@ impl Engine {
             if ic > UNK {
                 self.lm.add_observation(ia, ib, ic, self.opts.user_weight);
                 self.user_log.push((a.to_string(), b.to_string(), c.to_string()));
+                self.user_saved = self.user_log.len();
                 n += 1;
             }
         }

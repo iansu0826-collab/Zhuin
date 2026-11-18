@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/zhuin-core", "crates/zhuin-cli"]
+members = ["crates/zhuin-core", "crates/zhuin-cli", "crates/zhuin-ffi"]
 
 [profile.release]
 opt-level = 3

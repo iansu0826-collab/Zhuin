@@ -1,0 +1,33 @@
+<#
+.SYNOPSIS  Install the Zhuin IME (run from an elevated PowerShell).
+.PARAMETER Package  Folder containing x64\ (and optionally x86\) builds: zhuin_tip.dll + zhuin_ffi.dll.
+.PARAMETER Model    Folder containing the trained model.bin (from `zhuin train --out <dir>`).
+.PARAMETER Dest     Install location (default: C:\Program Files\Zhuin).
+#>
+param(
+  [Parameter(Mandatory)] [string] $Package,
+  [Parameter(Mandatory)] [string] $Model,
+  [string] $Dest = "$env:ProgramFiles\Zhuin"
+)
+$ErrorActionPreference = 'Stop'
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')) {
+  throw 'Run this script from an elevated (Administrator) PowerShell.'
+}
+if (-not (Test-Path (Join-Path $Model 'model.bin'))) { throw "model.bin not found in $Model" }
+
+New-Item -ItemType Directory -Force -Path "$Dest\model" | Out-Null
+Copy-Item (Join-Path $Model 'model.bin') "$Dest\model\model.bin" -Force
+
+foreach ($arch in 'x64', 'x86') {
+  $src = Join-Path $Package $arch
+  if (-not (Test-Path $src)) { continue }
+  New-Item -ItemType Directory -Force -Path "$Dest\$arch" | Out-Null
+  Copy-Item "$src\*" "$Dest\$arch" -Force
+  # 64-bit regsvr32 for x64; the 32-bit one (SysWOW64) for x86 so 32-bit apps get a 32-bit TIP.
+  $regsvr = if ($arch -eq 'x64') { "$env:windir\System32\regsvr32.exe" } else { "$env:windir\SysWOW64\regsvr32.exe" }
+  & $regsvr /s "$Dest\$arch\zhuin_tip.dll"
+  if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed for $arch (exit $LASTEXITCODE)" }
+  Write-Host "Registered $arch build."
+}
+Write-Host "Done. Add it under Settings > Time & language > Language & region > Chinese (Traditional, Taiwan) > Keyboard options > Add a keyboard > 'Zhuin'."
+Write-Host "Then switch to it with Win+Space. (Sign out/in if an app does not see it.)"
