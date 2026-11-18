@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Zhuin MSI (WiX v4). Build with installer/build-msi.ps1, or:
+    wix build installer/Zhuin.wxs -arch x64 -d Version=0.2.0 -d DistDir=<dist> -d ModelDir=<dir with model.bin> -o Zhuin.msi
+  DistDir contains x64\ and x86\ (zhuin_tip.dll, zhuin_ffi.dll; x64 also zhuin_settings.exe).
+  ModelDir is optional; without it the installer ships no language model.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Zhuin 注音輸入法" Manufacturer="Zhuin" Version="$(Version)"
+           UpgradeCode="6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10" Scope="perMachine" Language="1028">
+    <SummaryInformation Description="Zhuin 注音輸入法 (Traditional Chinese Bopomofo IME)" />
+    <MajorUpgrade DowngradeErrorMessage="已安裝較新版本的 Zhuin，無法安裝舊版。" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="ZhuinIcon" SourceFile="$(SrcDir)\..\res\zhuin.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ZhuinIcon" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Zhuin">
+        <Directory Id="X64DIR" Name="x64" />
+        <Directory Id="X86DIR" Name="x86" />
+        <Directory Id="MODELDIR" Name="model" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="StartMenuDir" Name="Zhuin" />
+    </StandardDirectory>
+
+    <!-- 64-bit TIP + engine + settings program -->
+    <ComponentGroup Id="Bin64" Directory="X64DIR">
+      <Component Id="TipX64">
+        <File Id="TipX64Dll" Source="$(DistDir)\x64\zhuin_tip.dll" />
+      </Component>
+      <Component Id="FfiX64">
+        <File Id="FfiX64Dll" Source="$(DistDir)\x64\zhuin_ffi.dll" />
+      </Component>
+      <Component Id="SettingsExe">
+        <File Id="SettingsExeFile" Source="$(DistDir)\x64\zhuin_settings.exe">
+          <Shortcut Id="SettingsShortcut" Directory="StartMenuDir" Name="Zhuin 設定" WorkingDirectory="X64DIR" />
+        </File>
+        <RemoveFolder Id="RemoveStartMenuDir" Directory="StartMenuDir" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- 32-bit TIP + engine, so 32-bit applications on 64-bit Windows can use the IME -->
+    <ComponentGroup Id="Bin86" Directory="X86DIR">
+      <Component Id="TipX86" Bitness="always32">
+        <File Id="TipX86Dll" Source="$(DistDir)\x86\zhuin_tip.dll" />
+      </Component>
+      <Component Id="FfiX86" Bitness="always32">
+        <File Id="FfiX86Dll" Source="$(DistDir)\x86\zhuin_ffi.dll" />
+      </Component>
+    </ComponentGroup>
+
+    <?ifdef ModelDir?>
+    <ComponentGroup Id="Model" Directory="MODELDIR">
+      <Component Id="ModelBin">
+        <File Id="ModelBinFile" Source="$(ModelDir)\model.bin" />
+      </Component>
+    </ComponentGroup>
+    <?endif?>
+
+    <Feature Id="Main" Title="Zhuin 注音輸入法" Level="1" AllowAdvertise="no">
+      <ComponentGroupRef Id="Bin64" />
+      <ComponentGroupRef Id="Bin86" />
+      <?ifdef ModelDir?>
+      <ComponentGroupRef Id="Model" />
+      <?endif?>
+    </Feature>
+
+    <!-- Register / unregister the COM server and TSF profile (regsvr32 calls DllRegisterServer). -->
+    <CustomAction Id="RegTip64" Directory="X64DIR" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[System64Folder]regsvr32.exe&quot; /s &quot;[X64DIR]zhuin_tip.dll&quot;" />
+    <CustomAction Id="RegTip86" Directory="X86DIR" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot; /s &quot;[X86DIR]zhuin_tip.dll&quot;" />
+    <CustomAction Id="UnregTip64" Directory="X64DIR" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]regsvr32.exe&quot; /s /u &quot;[X64DIR]zhuin_tip.dll&quot;" />
+    <CustomAction Id="UnregTip86" Directory="X86DIR" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot; /s /u &quot;[X86DIR]zhuin_tip.dll&quot;" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RegTip64" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="RegTip86" After="RegTip64" Condition="NOT REMOVE" />
+      <Custom Action="UnregTip64" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+      <Custom Action="UnregTip86" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

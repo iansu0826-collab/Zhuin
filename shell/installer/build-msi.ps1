@@ -1,0 +1,33 @@
+<#
+.SYNOPSIS  Build Zhuin.msi with WiX v4.
+.PARAMETER Dist     Folder with x64\ and x86\ builds (the CI artifact "zhuin-windows").
+.PARAMETER Model    Folder containing model.bin (from `zhuin train --out <dir>`). Optional: omit to build without a model.
+.PARAMETER Version  Product version (a.b.c). Must increase for upgrades.
+.PARAMETER Out      Output .msi path.
+Requires the .NET SDK. The WiX tool is installed automatically if missing:  dotnet tool install --global wix --version 4.0.5
+#>
+param(
+  [Parameter(Mandatory)] [string] $Dist,
+  [string] $Model,
+  [string] $Version = '0.2.0',
+  [string] $Out = 'Zhuin.msi'
+)
+$ErrorActionPreference = 'Stop'
+$here = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe', 'x86\zhuin_tip.dll', 'x86\zhuin_ffi.dll') {
+  if (-not (Test-Path (Join-Path $Dist $f))) { throw "Missing $f in $Dist" }
+}
+if ($Model -and -not (Test-Path (Join-Path $Model 'model.bin'))) { throw "model.bin not found in $Model" }
+
+if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
+  dotnet tool install --global wix --version 4.0.5
+  $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
+}
+
+$args = @('build', (Join-Path $here 'Zhuin.wxs'), '-arch', 'x64', '-d', "Version=$Version",
+          '-d', "DistDir=$((Resolve-Path $Dist).Path)", '-d', "SrcDir=$here", '-culture', 'zh-TW', '-o', $Out)
+if ($Model) { $args += @('-d', "ModelDir=$((Resolve-Path $Model).Path)") }
+& wix @args
+if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }
+Write-Host "Built $Out"
