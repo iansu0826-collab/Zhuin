@@ -20,6 +20,9 @@ foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe
 }
 if ($Model -and -not (Test-Path (Join-Path $Model 'model.bin'))) { throw "model.bin not found in $Model" }
 
+if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
+  throw 'The .NET SDK is required. Install it with:  winget install Microsoft.DotNet.SDK.8   (then open a new PowerShell window)'
+}
 if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
   dotnet tool install --global wix --version 4.0.5
   $env:PATH += ";$env:USERPROFILE\.dotnet\tools"

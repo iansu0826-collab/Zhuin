@@ -3,58 +3,78 @@
 把 Rust 引擎接到 Windows 的 Text Services Framework。
 
 ```
-應用程式 ──TSF──▶ zhuin_tip.dll（C++，COM 文字服務）
+應用程式 ──TSF──▶ zhuin_tip.dll（C++，COM 文字服務、語言列、候選視窗）
                        │  LoadLibrary + C ABI（shell/include/zhuin.h）
                        ▼
-                 zhuin_ffi.dll（Rust，crates/zhuin-ffi）──mmap──▶ model\model.bin
+                 zhuin_ffi.dll（Rust）── 輸入工作階段（緩衝區、游標、逐詞改字、分頁、標點）
+                       │ mmap
+                       ▼
+                 model\model.bin        使用者資料：%APPDATA%\Zhuin\
 ```
 
-- `zhuin_tip.dll`：註冊為「中文（臺灣）」的鍵盤輸入法，處理按鍵、組字（底線）、候選字視窗、送字。
-- `zhuin_ffi.dll`：引擎。第一次按鍵時才載入（約 0.25 秒），模型以 mmap 對映，多個程序共用同一份頁面快取。
-- 使用者學習：選字後附加寫入 `%APPDATA%\Zhuin\user.tsv`，下次啟動載入。
+所有編輯邏輯都在 Rust 的 `Session`（可在 Linux 上單元測試），C++ 只做按鍵轉譯與畫面呈現。
 
 ## 操作（標準／大千鍵盤）
 
 | 按鍵 | 行為 |
 |---|---|
-| 字母、數字、`, . / ; -` | 輸入注音，組字區顯示目前最佳整句 |
-| 空白 | 有未完成音節時＝一聲；否則開啟候選字清單 |
-| ↓ | 開啟候選字清單（再按 ↓／↑／空白移動） |
-| 1–9 | 選擇候選句；`Enter` 送出目前選取（未開清單時送出第一候選） |
-| Esc | 取消組字（清單開啟時先關閉清單） |
-| Backspace | 刪除一個按鍵 |
+| 字母、數字、`, . / ; -` | 輸入注音；組字區顯示目前最佳整句（底線）。尚未完成的音節以注音顯示 |
+| 空白 | 有未完成音節時＝一聲；否則開啟「游標處那個詞」的候選清單 |
+| ↓ | 開啟候選清單；清單中 ↑↓ 移動反白 |
+| 1–9（或自訂選字鍵） | 選擇候選；只替換游標處的詞，其餘不變 |
+| PageUp／PageDown、←／→（清單中） | 換頁 |
+| Enter | 清單中：選取反白項；否則送出整個組字 |
+| Esc | 清單中：關閉清單；否則取消組字 |
+| ←、→、Home、End | 在組字緩衝區內移動游標 |
+| Backspace、Delete | 刪除（先刪正在輸入的音節按鍵，再刪已完成的音節） |
+| Shift＋`, . / ; 1 9 0 -`、`[ ] \`、Shift＋`` ` `` | 中文標點 ，。？：！（）——「」『』、～ |
 | 單按 Shift | 切換中文／英文 |
-| Shift＋按鍵 | 送出組字後，按鍵照常輸入（英文標點、大寫字母） |
+| Ctrl＋`.` | 切換中文／半形標點 |
+| Shift＋空白 | 切換全形／半形 |
 
-## 建置
+語言列按鈕（顯示「中／英」）的選單可切換上述模式，並開啟**設定**與**自訂詞彙**。
 
-需要 Windows、Visual Studio（C++ 桌面開發）、Rust、CMake。
+## 設定與自訂詞彙
+
+- 設定程式：開始功能表「Zhuin 設定」，或語言列選單 > 設定。可調選字鍵（`123456789`／`1234567890`／`asdfghjkl`）、每頁字數、候選字型大小、是否中文標點、輸入標點時是否一併送出、預設中／英。設定存於 `%APPDATA%\Zhuin\settings.ini`，切換視窗時生效。
+- 自訂詞彙：`%APPDATA%\Zhuin\user_words.tsv`，每行 `詞<Tab>注音(可省略)<Tab>權重(可省略，預設 20000)`；省略注音時依每個字最常見的讀音自動推出（多音字請明寫注音）。儲存後切換視窗即生效。
+- 使用者學習：選字／送出後附加寫入 `%APPDATA%\Zhuin\user.tsv`。
+
+## 建置與安裝
+
+### 取得建置成品（最簡單）
+GitHub Actions `windows-shell` 每次都會編譯 x64/x86、建置測試用 MSI，並**在 Windows 上實際安裝→驗證→解除安裝**，成品為 `zhuin-windows`（含 `x64\`、`x86\`、`Zhuin-sample-model.msi`、安裝腳本）。
+
+### 建置含真實模型的 MSI（在你的 Windows 上）
+需要 .NET SDK（`winget install Microsoft.DotNet.SDK.8`）。WiX 工具會由腳本自動安裝。
 
 ```powershell
-cargo build --release -p zhuin-ffi
-cmake -S shell -B build/x64 -A x64
-cmake --build build/x64 --config Release
-# 32 位元程式也要能用：另外建 x86（cargo --target i686-pc-windows-msvc；cmake -A Win32）
+# Dist = 解壓後的 zhuin-windows 資料夾（內有 x64\、x86\）；Model = 內含 model.bin 的資料夾
+Set-ExecutionPolicy -Scope Process Bypass -Force
+.\installer\build-msi.ps1 -Dist C:\path\to\zhuin-windows -Model C:\path\to\model -Version 0.2.0 -Out Zhuin.msi
 ```
 
-GitHub Actions（`.github/workflows/windows-shell.yml`）會建置 x64 與 x86 並上傳 `zhuin-windows` 成品。
-
-## 安裝（系統管理員 PowerShell）
+安裝（系統管理員）：雙擊 `Zhuin.msi`，或
 
 ```powershell
-# 先訓練模型（見 docs/DATA.md），得到 model\model.bin
-.\install.ps1 -Package .\dist -Model C:\path\to\model
-# 然後：設定 > 時間與語言 > 語言與地區 > 中文（臺灣）> 鍵盤選項 > 新增鍵盤 > 「注音 (Zhuin)」
-# 用 Win+Space 切換
-.\uninstall.ps1
+msiexec /i Zhuin.msi /qn /l*v install.log
 ```
+
+MSI 會安裝到 `C:\Program Files\Zhuin\`（x64、x86、model 三個子資料夾），自動執行 `regsvr32` 註冊 64 與 32 位元版本，並在開始功能表建立「Zhuin 設定」。
+安裝後到「設定 > 時間與語言 > 語言與地區 > 中文（臺灣）> 鍵盤選項 > 新增鍵盤」加入「注音 (Zhuin)」，用 Win+Space 切換。
+
+升級：版本號必須變大（`-Version`）；同一個 UpgradeCode 會自動取代舊版。移除：設定 > 應用程式，或 `msiexec /x Zhuin.msi`；使用者資料 `%APPDATA%\Zhuin` 會保留。
+
+**重要**：輸入法 DLL 會被許多正在執行的程式載入。為了不強制關閉你的程式，升級／移除時被佔用的檔案會在**下次重新啟動**才替換，所以升級後請登出再登入（或重開機）。
+
+### 不用 MSI（開發用）
+`scripts\install.ps1` / `uninstall.ps1`（以 regsvr32 直接註冊）。
 
 ## 目前限制（誠實清單）
 
-- **這個外殼尚未在真實 Windows 桌面上實測過**：已在 CI 以 MSVC 編譯，但按鍵、組字、候選視窗的實際行為需要你回報。
-- 候選字視窗是自繪的彈出視窗；**UWP／商店應用程式與部分沙盒程式看不到它**，需之後實作 `ITfCandidateListUIElement`。
-- 目前只有「整句候選」，尚未支援游標移到某個詞、再單獨換字。
-- 沒有語言列按鈕、設定介面、圖示；中英切換靠 Shift。
-- 沒有簽章；SmartScreen／部分防毒可能警告。
-- 輸入法 DLL 會被載入每個使用它的程序，每個程序各自 mmap 模型（共用頁面快取）並各自保存使用者學習的記憶體疊加層（檔案為附加寫入，其他程序下次啟動才讀到）。
-- 還沒有安裝程式（MSI），只有 PowerShell 腳本。
+- **組字區游標、底線、候選視窗位置等 UI 行為尚未在真實桌面應用程式中實測**：CI 已驗證編譯、安裝、註冊與引擎（Windows 上打 `su3cl3` 得到「你好」），但按鍵與組字的實際表現需要實機回報。
+- 候選視窗是自繪的彈出視窗；**UWP／商店應用程式與部分沙盒程式看不到它**（需實作 `ITfCandidateListUIElement`）。
+- 候選清單是「游標處的詞」；游標在多字詞中間時以該詞為單位。
+- 組字區內不支援滑鼠點選候選，也沒有選取範圍。
+- MSI 沒有簽章，SmartScreen／部分防毒可能警告；MSI 介面是 Windows 內建的簡單進度畫面（無授權條款／路徑選擇畫面）。
+- 語言列按鈕在 Windows 11 的工作列「輸入指示器」中是否顯示 中／英 取決於系統；選單與圖示在傳統語言列／系統匣中可用。
