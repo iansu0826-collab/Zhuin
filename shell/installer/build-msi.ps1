@@ -1,19 +1,21 @@
 <#
 .SYNOPSIS  Build Zhuin.msi with WiX v4.
-.PARAMETER Dist     Folder with x64\ and x86\ builds (the CI artifact "zhuin-windows").
+.PARAMETER Dist     Folder with x64\ and x86\ builds (the CI artifact "zhuin-windows"). Default: the parent of this script's folder, i.e. the artifact root when run as <artifact>\installer\build-msi.ps1.
 .PARAMETER Model    Folder containing model.bin (from `zhuin train --out <dir>`). Optional: omit to build without a model.
 .PARAMETER Version  Product version (a.b.c). Must increase for upgrades.
 .PARAMETER Out      Output .msi path.
 Requires the .NET SDK. The WiX tool is installed automatically if missing:  dotnet tool install --global wix --version 4.0.5
 #>
 param(
-  [Parameter(Mandatory)] [string] $Dist,
+  [string] $Dist,
   [string] $Model,
   [string] $Version = '0.2.0',
   [string] $Out = 'Zhuin.msi'
 )
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+if (-not $Dist) { $Dist = Split-Path -Parent $here }   # when run from <artifact>\installer\
+if (-not (Test-Path (Join-Path $Dist 'x64'))) { throw 'Pass -Dist <folder containing x64\ and x86\>' }
 
 foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe', 'x86\zhuin_tip.dll', 'x86\zhuin_ffi.dll') {
   if (-not (Test-Path (Join-Path $Dist $f))) { throw "Missing $f in $Dist" }
