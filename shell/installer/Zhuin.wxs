@@ -15,6 +15,10 @@
     <Icon Id="ZhuinIcon" SourceFile="$(SrcDir)\..\res\zhuin.ico" />
     <Property Id="ARPPRODUCTICON" Value="ZhuinIcon" />
 
+    <!-- The IME DLLs are loaded by many running applications. Do not let Windows Restart Manager
+         close those applications during upgrade/uninstall; replace the files at the next restart instead. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Zhuin">
         <Directory Id="X64DIR" Name="x64" />
