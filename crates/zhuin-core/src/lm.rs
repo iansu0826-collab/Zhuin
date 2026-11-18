@@ -40,6 +40,9 @@ impl Lm {
         *self.ctx.entry(prev).or_default() += c;
     }
 
+    pub fn bigrams(&self) -> impl Iterator<Item = (u32, u32, f64)> + '_ {
+        self.bi.iter().map(|(&(a, b), &c)| (a, b, c))
+    }
     pub fn num_bigrams(&self) -> usize {
         self.bi.len()
     }

@@ -76,6 +76,7 @@ fn main() -> std::io::Result<()> {
             fs::create_dir_all(&out)?;
             lex.write_tsv(BufWriter::new(File::create(out.join("lexicon.tsv"))?))?;
             lm.write_bigrams(&lex, BufWriter::new(File::create(out.join("bigram.tsv"))?))?;
+            zhuin_core::model::write_bin(&lex, &lm, BufWriter::new(File::create(out.join("model.bin"))?))?;
             eprintln!("wrote model to {} ({} bigrams)", out.display(), lm.num_bigrams());
         }
         "eval" => {
