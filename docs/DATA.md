@@ -48,3 +48,28 @@ target/release/zhuin eval  --model model --test data/build/test.tsv --order 2   
 - 斷詞：訓練時若行內含空格即視為已斷詞（`tools/segment_corpus.py` 產出）；否則用詞庫最大匹配。
 - 多音詞的各讀音以平均分攤語料次數；要正確分配需「帶讀音標註」的語料。
 - 詞庫不含新詞與專有名詞，需從語料或使用者詞典補充。
+
+
+## 口語語料與詞庫擴充（v5 之後）
+
+```bash
+# CC-100 繁體網頁語料（5.3 GB 壓縮；取前 ~1.1 GB 即可，xz 截斷的串流可直接解壓）
+curl -r 0-1100000000 -o data/raw/cc/zh-Hant.part.xz https://data.statmt.org/cc-100/zh-Hant.txt.xz
+xz -dc data/raw/cc/zh-Hant.part.xz | head -c 3200000000 | \
+  python3 tools/prepare_cc100.py --out data/build/corpus_cc.txt --heldout data/build/heldout_cc.txt --every 400 --jobs 4
+# 以 jieba 詞表補口語常用詞，並產生詞頻先驗（需 pip install pypinyin opencc-python-reimplemented）
+python3 tools/build_jieba_lexicon.py --jieba data/raw/dict.txt.big --lexicon data/build/lexicon.tsv --min-freq 40 \
+  --out-lexicon data/build/lexicon_ext.tsv --out-prior data/build/prior.tsv
+# 合併語料並斷詞（斷詞字典使用擴充後的詞庫）
+cat data/build/corpus_full.txt data/build/corpus_cc.txt | python3 tools/segment_corpus.py \
+  --dict data/raw/dict.txt.big --lexicon data/build/lexicon_ext.tsv /dev/stdin > data/build/corpus_all_seg.txt
+# 訓練（交付版：剪枝 3/3/3，先驗權重 0.5）
+target/release/zhuin train --lexicon data/build/lexicon_ext.tsv --corpus data/build/corpus_all_seg.txt \
+  --out model --prior data/build/prior.tsv --prior-weight 0.5 --trigram-min 3 --bigram-min 3 --ctx-min 3
+# 測試集：口語 held-out、單詞、回歸
+python3 tools/make_testset.py data/build/heldout_cc_sample.txt > data/build/test_cc_all.tsv   # 再 shuf -n 3000
+python3 tools/make_wordtest.py data/build/prior.tsv --n 1500 > data/build/test_words.tsv
+target/release/zhuin eval --model model --test data/regress/colloquial.tsv --verbose
+```
+
+CC-100 的授權：「不主張擁有權，使用須遵守 Common Crawl 使用條款」。模型只含詞與 n-gram 統計，不含原文，但散布前請自行確認。
