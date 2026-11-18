@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 1
+#define ZHUIN_ABI_VERSION 2
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -31,6 +31,48 @@ int32_t zhuin_commit(ZhuinEngine*, const ZhuinResult*, uint32_t i);
 
 /* 1 if the last syllable in `keys` has no tone key / space yet (still being typed). */
 int32_t zhuin_keys_pending(const char* keys);
+
+/* (Re)load <user dir>/user_words.tsv; lines already loaded are skipped.
+ * Returns the number of words added, or -1 on error. */
+int32_t zhuin_reload_user_words(ZhuinEngine*);
+
+/* ---- Input session: the editing buffer behind the IME ------------------------------
+ * The session owns the typed syllables, the cursor, per-word choices, the candidate
+ * list and the text waiting to be committed. The engine must outlive the session. */
+typedef struct ZhuinSession ZhuinSession;
+
+enum {
+  ZHUIN_KEY_ENTER = 0x100, ZHUIN_KEY_ESC, ZHUIN_KEY_BACKSPACE, ZHUIN_KEY_DELETE,
+  ZHUIN_KEY_LEFT, ZHUIN_KEY_RIGHT, ZHUIN_KEY_UP, ZHUIN_KEY_DOWN,
+  ZHUIN_KEY_HOME, ZHUIN_KEY_END, ZHUIN_KEY_PAGEUP, ZHUIN_KEY_PAGEDOWN
+};
+
+ZhuinSession* zhuin_session_new(ZhuinEngine*);
+void zhuin_session_free(ZhuinSession*);
+/* select_keys e.g. "123456789" or "asdfghjkl" (<=10 keys); per_page is capped by their number. */
+void zhuin_session_set_options(ZhuinSession*, const char* select_keys, uint32_t per_page,
+                               int32_t commit_on_punct, int32_t chinese_punct);
+
+/* Feed a key: a printable ASCII char as on a US keyboard WITHOUT Shift (letters lowercase,
+ * ' ' for space), or a ZHUIN_KEY_*. Returns 1 if consumed. If 0, first insert any text from
+ * zhuin_session_commit() and then let the application handle the key. */
+int32_t zhuin_session_key(ZhuinSession*, uint32_t key, int32_t shift);
+void zhuin_session_flush(ZhuinSession*);  /* commit the buffer (e.g. focus loss) */
+void zhuin_session_reset(ZhuinSession*);  /* discard the buffer */
+
+/* Text to insert; cleared by the call. "" if none. Valid until the next call. */
+const char* zhuin_session_commit(ZhuinSession*);
+int32_t zhuin_session_composing(ZhuinSession*);
+const char* zhuin_session_preedit(ZhuinSession*);  /* valid until the next key */
+uint32_t zhuin_session_cursor(ZhuinSession*);      /* caret in the preedit, UTF-16 units */
+
+int32_t zhuin_session_choosing(ZhuinSession*);     /* candidate list open? */
+uint32_t zhuin_session_candidate_count(ZhuinSession*);  /* rows on this page */
+const char* zhuin_session_candidate_text(ZhuinSession*, uint32_t i);
+const char* zhuin_session_candidate_label(ZhuinSession*, uint32_t i);
+uint32_t zhuin_session_candidate_selected(ZhuinSession*);
+uint32_t zhuin_session_page(ZhuinSession*);
+uint32_t zhuin_session_page_count(ZhuinSession*);
 
 #ifdef __cplusplus
 }

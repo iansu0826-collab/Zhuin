@@ -11,11 +11,12 @@ use std::path::PathBuf;
 
 use zhuin_core::bopomofo::parse_stream;
 use zhuin_core::keyboard::{keys_to_bopomofo, keys_to_syllables};
-use zhuin_core::{load_model, Candidate, Engine};
+use zhuin_core::{load_model, Candidate, Engine, Key, Session};
 
 pub struct ZhuinEngine {
     engine: Engine,
     user_file: Option<PathBuf>,
+    user_words: Option<PathBuf>,
 }
 
 pub struct ZhuinResult {
@@ -53,7 +54,10 @@ pub unsafe extern "C" fn zhuin_open(model_dir: *const c_char, user_file: *const 
                 let _ = engine.load_user(BufReader::new(f));
             }
         }
-        Box::into_raw(Box::new(ZhuinEngine { engine, user_file }))
+        let user_words = user_file.as_ref().map(|p| p.with_file_name("user_words.tsv"));
+        let mut e = ZhuinEngine { engine, user_file, user_words };
+        load_words(&mut e);
+        Box::into_raw(Box::new(e))
     })
 }
 
@@ -156,10 +160,311 @@ pub unsafe extern "C" fn zhuin_keys_pending(keys: *const c_char) -> i32 {
     })
 }
 
+fn load_words(e: &mut ZhuinEngine) -> i32 {
+    let Some(p) = &e.user_words else { return -1 };
+    match std::fs::File::open(p) {
+        Ok(f) => e.engine.load_user_words(BufReader::new(f)).map_or(-1, |(added, _)| added as i32),
+        Err(_) => 0,
+    }
+}
+
+/// (Re)load `user_words.tsv` (next to the user file). Lines that were already
+/// loaded are skipped. Returns the number of words added, or -1 on error.
+///
+/// # Safety
+/// `e` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
+    guard(-1, || e.as_mut().map_or(-1, load_words))
+}
+
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    1
+    2
+}
+
+// ---------------------------------------------------------------- sessions
+
+pub const ZHUIN_KEY_ENTER: u32 = 0x100;
+pub const ZHUIN_KEY_ESC: u32 = 0x101;
+pub const ZHUIN_KEY_BACKSPACE: u32 = 0x102;
+pub const ZHUIN_KEY_DELETE: u32 = 0x103;
+pub const ZHUIN_KEY_LEFT: u32 = 0x104;
+pub const ZHUIN_KEY_RIGHT: u32 = 0x105;
+pub const ZHUIN_KEY_UP: u32 = 0x106;
+pub const ZHUIN_KEY_DOWN: u32 = 0x107;
+pub const ZHUIN_KEY_HOME: u32 = 0x108;
+pub const ZHUIN_KEY_END: u32 = 0x109;
+pub const ZHUIN_KEY_PAGEUP: u32 = 0x10A;
+pub const ZHUIN_KEY_PAGEDOWN: u32 = 0x10B;
+
+/// An input session bound to an engine. The engine must outlive it.
+pub struct ZhuinSession {
+    engine: *mut ZhuinEngine,
+    session: Session,
+    // Strings handed out to C; refreshed by `sync`.
+    commit: CString,
+    preedit: CString,
+    cands: Vec<CString>,
+    labels: Vec<CString>,
+}
+
+impl ZhuinSession {
+    fn sync(&mut self) {
+        self.preedit = CString::new(self.session.preedit().replace('\0', "")).unwrap_or_default();
+        let page = self.session.page_candidates();
+        self.cands = page.iter().map(|(_, t)| CString::new(*t).unwrap_or_default()).collect();
+        self.labels = page.iter().map(|(k, _)| CString::new(k.to_string()).unwrap_or_default()).collect();
+    }
+}
+
+unsafe fn sess<'a>(s: *mut ZhuinSession) -> Option<&'a mut ZhuinSession> {
+    s.as_mut().filter(|s| !s.engine.is_null())
+}
+
+/// # Safety
+/// `e` must be a valid engine that outlives the session.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_new(e: *mut ZhuinEngine) -> *mut ZhuinSession {
+    guard(std::ptr::null_mut(), || {
+        if e.is_null() {
+            return std::ptr::null_mut();
+        }
+        Box::into_raw(Box::new(ZhuinSession {
+            engine: e,
+            session: Session::new(),
+            commit: CString::default(),
+            preedit: CString::default(),
+            cands: Vec::new(),
+            labels: Vec::new(),
+        }))
+    })
+}
+
+/// # Safety
+/// `s` must come from `zhuin_session_new`.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_free(s: *mut ZhuinSession) {
+    if !s.is_null() {
+        drop(Box::from_raw(s));
+    }
+}
+
+/// Configure the session. `select_keys` (e.g. "123456789" or "asdfghjkl") are the
+/// keys that pick candidates; `per_page` is capped by their number.
+///
+/// # Safety
+/// `s` must be valid; `select_keys` NULL or a valid string.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_set_options(
+    s: *mut ZhuinSession,
+    select_keys: *const c_char,
+    per_page: u32,
+    commit_on_punct: i32,
+    chinese_punct: i32,
+) {
+    guard((), || {
+        let Some(s) = sess(s) else { return };
+        let mut o = s.session.options().clone();
+        if let Some(k) = cstr(select_keys) {
+            let keys: Vec<char> = k.chars().filter(|c| !c.is_whitespace()).take(10).collect();
+            if !keys.is_empty() {
+                o.select_keys = keys;
+            }
+        }
+        if per_page > 0 {
+            o.per_page = per_page as usize;
+        }
+        o.commit_on_punct = commit_on_punct != 0;
+        o.chinese_punct = chinese_punct != 0;
+        s.session.set_options(o);
+        s.sync();
+    })
+}
+
+fn to_key(code: u32) -> Option<Key> {
+    Some(match code {
+        ZHUIN_KEY_ENTER => Key::Enter,
+        ZHUIN_KEY_ESC => Key::Esc,
+        ZHUIN_KEY_BACKSPACE => Key::Backspace,
+        ZHUIN_KEY_DELETE => Key::Delete,
+        ZHUIN_KEY_LEFT => Key::Left,
+        ZHUIN_KEY_RIGHT => Key::Right,
+        ZHUIN_KEY_UP => Key::Up,
+        ZHUIN_KEY_DOWN => Key::Down,
+        ZHUIN_KEY_HOME => Key::Home,
+        ZHUIN_KEY_END => Key::End,
+        ZHUIN_KEY_PAGEUP => Key::PageUp,
+        ZHUIN_KEY_PAGEDOWN => Key::PageDown,
+        0x20..=0x7e => Key::Char(code as u8 as char),
+        _ => return None,
+    })
+}
+
+/// Feed a key: a printable ASCII character as on a US keyboard without Shift
+/// (letters lowercase), or a `ZHUIN_KEY_*` code. Returns 1 if the key was
+/// consumed, 0 if the application should handle it (first insert any text
+/// from `zhuin_session_commit`).
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_key(s: *mut ZhuinSession, key: u32, shift: i32) -> i32 {
+    guard(0, || {
+        let Some(s) = sess(s) else { return 0 };
+        let Some(k) = to_key(key) else { return 0 };
+        let eng = &mut (*s.engine);
+        let handled = s.session.handle_key(&mut eng.engine, k, shift != 0);
+        // Persist what the engine learned from commits.
+        let lines = eng.engine.take_unsaved_user_lines();
+        if let (Some(p), false) = (&eng.user_file, lines.is_empty()) {
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                let _ = f.write_all(lines.as_bytes());
+            }
+        }
+        s.sync();
+        handled as i32
+    })
+}
+
+/// Commit everything in the buffer (e.g. on focus loss). Fetch the text with `zhuin_session_commit`.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_flush(s: *mut ZhuinSession) {
+    guard((), || {
+        let Some(s) = sess(s) else { return };
+        let eng = &mut (*s.engine);
+        s.session.flush(&mut eng.engine);
+        let lines = eng.engine.take_unsaved_user_lines();
+        if let (Some(p), false) = (&eng.user_file, lines.is_empty()) {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                let _ = f.write_all(lines.as_bytes());
+            }
+        }
+        s.sync();
+    })
+}
+
+/// Discard the buffer without committing.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_reset(s: *mut ZhuinSession) {
+    guard((), || {
+        if let Some(s) = sess(s) {
+            s.session.reset();
+            s.sync();
+        }
+    })
+}
+
+/// Text to insert into the application; clears it. Valid until the next call to this function.
+/// Never NULL for a valid session ("" if nothing).
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_commit(s: *mut ZhuinSession) -> *const c_char {
+    guard(std::ptr::null(), || {
+        let Some(s) = sess(s) else { return std::ptr::null() };
+        s.commit = CString::new(s.session.take_commit().replace('\0', "")).unwrap_or_default();
+        s.commit.as_ptr()
+    })
+}
+
+/// 1 while a composition is active.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_composing(s: *mut ZhuinSession) -> i32 {
+    sess(s).map_or(0, |s| s.session.is_composing() as i32)
+}
+
+/// Preedit text (converted sentence + Bopomofo being typed). Valid until the next key.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_preedit(s: *mut ZhuinSession) -> *const c_char {
+    sess(s).map_or(std::ptr::null(), |s| s.preedit.as_ptr())
+}
+
+/// Caret position inside the preedit, in UTF-16 code units.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_cursor(s: *mut ZhuinSession) -> u32 {
+    sess(s).map_or(0, |s| s.session.cursor_utf16() as u32)
+}
+
+/// 1 while the candidate list is open.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_choosing(s: *mut ZhuinSession) -> i32 {
+    sess(s).map_or(0, |s| s.session.is_choosing() as i32)
+}
+
+/// Number of candidates on the current page.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_candidate_count(s: *mut ZhuinSession) -> u32 {
+    sess(s).map_or(0, |s| s.cands.len() as u32)
+}
+
+/// Candidate `i` of the current page (UTF-8), or NULL.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_candidate_text(s: *mut ZhuinSession, i: u32) -> *const c_char {
+    sess(s).and_then(|s| s.cands.get(i as usize)).map_or(std::ptr::null(), |c| c.as_ptr())
+}
+
+/// Select key label of row `i` (e.g. "1" or "a"), or NULL.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_candidate_label(s: *mut ZhuinSession, i: u32) -> *const c_char {
+    sess(s).and_then(|s| s.labels.get(i as usize)).map_or(std::ptr::null(), |c| c.as_ptr())
+}
+
+/// Highlighted row within the page.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_candidate_selected(s: *mut ZhuinSession) -> u32 {
+    sess(s).map_or(0, |s| s.session.selected() as u32)
+}
+
+/// Current page (0-based) and page count.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_page(s: *mut ZhuinSession) -> u32 {
+    sess(s).map_or(0, |s| s.session.page() as u32)
+}
+
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_page_count(s: *mut ZhuinSession) -> u32 {
+    sess(s).map_or(0, |s| s.session.page_count() as u32)
 }
 
 #[cfg(test)]
@@ -226,6 +531,70 @@ mod tests {
             assert_eq!(zhuin_result_count(std::ptr::null()), 0);
             zhuin_close(std::ptr::null_mut());
             zhuin_result_free(std::ptr::null_mut());
+        }
+    }
+
+    unsafe fn type_keys(s: *mut ZhuinSession, keys: &str) {
+        for c in keys.chars() {
+            zhuin_session_key(s, c as u32, 0);
+        }
+    }
+
+    #[test]
+    fn session_roundtrip_through_c_api() {
+        unsafe {
+            let dir = model_dir();
+            let user = std::env::temp_dir().join(format!("zhuin-ffi-sess-{}", std::process::id())).join("user.tsv");
+            let _ = std::fs::remove_dir_all(user.parent().unwrap());
+            std::fs::create_dir_all(user.parent().unwrap()).unwrap();
+            std::fs::write(user.with_file_name("user_words.tsv"), "愛台\n").unwrap();
+            let user_c = CString::new(user.to_str().unwrap()).unwrap();
+            let e = zhuin_open(dir.as_ptr(), user_c.as_ptr());
+            assert!(!e.is_null());
+            let s = zhuin_session_new(e);
+            assert!(!s.is_null());
+
+            type_keys(s, "su3cl3");
+            assert_eq!(zhuin_session_composing(s), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_preedit(s)).to_str().unwrap(), "你好");
+            assert_eq!(zhuin_session_cursor(s), 2);
+            // Down opens the candidate list for the word at the cursor.
+            assert_eq!(zhuin_session_key(s, ZHUIN_KEY_DOWN, 0), 1);
+            assert_eq!(zhuin_session_choosing(s), 1);
+            assert!(zhuin_session_candidate_count(s) >= 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_candidate_label(s, 0)).to_str().unwrap(), "1");
+            zhuin_session_key(s, ZHUIN_KEY_ESC, 0);
+            assert_eq!(zhuin_session_choosing(s), 0);
+            // Commit.
+            assert_eq!(zhuin_session_key(s, ZHUIN_KEY_ENTER, 0), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "你好");
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "");
+            assert_eq!(zhuin_session_composing(s), 0);
+            assert!(std::fs::read_to_string(&user).unwrap().contains("你"));
+
+            // Idle space is not consumed; Shift+, is Chinese punctuation.
+            assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 0);
+            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "，");
+
+            // User word from user_words.tsv is active.
+            type_keys(s, "94w96");
+            assert_eq!(CStr::from_ptr(zhuin_session_preedit(s)).to_str().unwrap(), "愛台");
+            zhuin_session_reset(s);
+            assert_eq!(zhuin_session_composing(s), 0);
+
+            zhuin_session_set_options(s, c"asd".as_ptr(), 3, 0, 1);
+            type_keys(s, "g4");
+            zhuin_session_key(s, ZHUIN_KEY_DOWN, 0);
+            assert!(zhuin_session_candidate_count(s) <= 3);
+            assert_eq!(CStr::from_ptr(zhuin_session_candidate_label(s, 0)).to_str().unwrap(), "a");
+            zhuin_session_flush(s);
+            assert!(!CStr::from_ptr(zhuin_session_commit(s)).to_bytes().is_empty());
+
+            assert_eq!(zhuin_session_key(std::ptr::null_mut(), 'a' as u32, 0), 0);
+            assert!(zhuin_session_commit(std::ptr::null_mut()).is_null());
+            zhuin_session_free(s);
+            zhuin_close(e);
         }
     }
 }
