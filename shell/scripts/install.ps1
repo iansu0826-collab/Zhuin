@@ -26,8 +26,9 @@ foreach ($arch in 'x64', 'x86') {
   Copy-Item "$src\*" "$Dest\$arch" -Force
   # 64-bit regsvr32 for x64; the 32-bit one (SysWOW64) for x86 so 32-bit apps get a 32-bit TIP.
   $regsvr = if ($arch -eq 'x64') { "$env:windir\System32\regsvr32.exe" } else { "$env:windir\SysWOW64\regsvr32.exe" }
-  & $regsvr /s "$Dest\$arch\zhuin_tip.dll"
-  if ($LASTEXITCODE -ne 0) { throw "regsvr32 failed for $arch (exit $LASTEXITCODE)" }
+  # regsvr32 is a GUI-subsystem program: PowerShell does not wait for it or set $LASTEXITCODE, so use Start-Process.
+  $p = Start-Process -FilePath $regsvr -ArgumentList '/s', "`"$Dest\$arch\zhuin_tip.dll`"" -Wait -PassThru
+  if ($p.ExitCode -ne 0) { throw "regsvr32 failed for $arch (exit $($p.ExitCode); 3=DLL or a dependency failed to load, 5=DllRegisterServer failed). Re-run without /s to see the message: & '$regsvr' '$Dest\$arch\zhuin_tip.dll'" }
   Write-Host "Registered $arch build."
 }
 Write-Host "Done. Add it under Settings > Time & language > Language & region > Chinese (Traditional, Taiwan) > Keyboard options > Add a keyboard > 'Zhuin'."

@@ -9,7 +9,7 @@ foreach ($arch in 'x64', 'x86') {
   $dll = "$Dest\$arch\zhuin_tip.dll"
   if (Test-Path $dll) {
     $regsvr = if ($arch -eq 'x64') { "$env:windir\System32\regsvr32.exe" } else { "$env:windir\SysWOW64\regsvr32.exe" }
-    & $regsvr /s /u $dll
+    Start-Process -FilePath $regsvr -ArgumentList '/s', '/u', "`"$dll`"" -Wait
   }
 }
 # DLLs may stay loaded by running apps until they restart; removal can fail then.
