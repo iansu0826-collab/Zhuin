@@ -1,0 +1,43 @@
+# Zhuin（注音）
+
+以「輸入準確性、最少選字次數」為目標的 Windows 注音輸入法。
+
+架構：**Rust 引擎（跨平台、可量測）＋ 薄的 C++ TSF 殼（尚未實作）**，兩者之後以 IPC 連接。
+
+## 目前進度
+
+| 元件 | 狀態 |
+|---|---|
+| 注音音節解析、大千鍵盤映射（`bopomofo.rs`、`keyboard.rs`） | ✅ |
+| 詞庫（讀音→詞、計數）與最大匹配斷詞 | ✅ |
+| 詞級 bigram 語言模型（內插平滑） | ✅ |
+| 整句轉換：詞網格 + beam search，輸出 n-best | ✅ |
+| 聲調可省略（未輸入聲調則任何聲調皆可匹配） | ✅ |
+| 使用者學習（選字後提高該詞與前後文權重，可存檔） | ✅ 初版 |
+| 語料訓練 CLI（`zhuin train`） | ✅ |
+| 評測 CLI（`zhuin eval`）：句準確率、字準確率、每百字選字次數 | ✅ |
+| 真實資料管線（教育部辭典／維基／新聞） | ⚙️ 腳本已寫，尚未用真實資料跑過 |
+| trigram、神經網路重排、模糊音 | ⏳ |
+| Windows TSF 殼、候選字視窗、安裝程式 | ⏳ |
+
+## 使用
+
+```bash
+cargo build --release
+# 訓練（範例資料，僅供冒煙測試）
+target/release/zhuin train --lexicon data/sample/lexicon.tsv --corpus data/sample/corpus.txt --out model
+# 評測；--order 1 為 unigram 基線，--no-tone 模擬省略聲調
+target/release/zhuin eval --model model --test data/sample/test.tsv --verbose
+# 轉換（大千鍵盤按鍵或直接給注音）
+target/release/zhuin convert --model model --keys "su3cl3"
+```
+
+`data/sample/` 的測試句與訓練語料重疊，**只能驗證程式能跑，不代表真實準確率**。
+真實評測請依 [docs/DATA.md](docs/DATA.md) 準備資料，並使用 held-out 測試集。
+
+## 結構
+
+- `crates/zhuin-core`：引擎函式庫（無外部相依）
+- `crates/zhuin-cli`：`zhuin` 命令列工具
+- `tools/`：資料前處理腳本（Python）
+- `docs/DATA.md`：資料來源、授權與建置流程
