@@ -35,7 +35,7 @@ fn lexicon_bytes(lex: &Lexicon) -> Vec<u8> {
         b.extend_from_slice(s);
     }
     b.extend_from_slice(&(lex.num_entries() as u32).to_le_bytes());
-    for e in lex.entries() {
+    for e in lex.real_entries() {
         b.extend_from_slice(&e.word.to_le_bytes());
         b.extend_from_slice(&e.count.to_le_bytes());
         b.push(e.reading.len() as u8);
