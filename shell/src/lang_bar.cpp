@@ -1,4 +1,5 @@
 #include "lang_bar.h"
+#include <olectl.h>  // CONNECT_E_*
 #include <cwchar>
 #include <new>
 
@@ -90,8 +91,7 @@ STDMETHODIMP LangBarButton::GetInfo(TF_LANGBARITEMINFO* pInfo) {
   pInfo->guidItem = c_guidLangBarItem;
   pInfo->dwStyle = TF_LBI_STYLE_BTN_MENU | TF_LBI_STYLE_SHOWNINTRAY;
   pInfo->ulSort = 0;
-  wcsncpy(pInfo->szDescription, L"Zhuin", ARRAYSIZE(pInfo->szDescription) - 1);
-  pInfo->szDescription[ARRAYSIZE(pInfo->szDescription) - 1] = L'\0';
+  wcsncpy_s(pInfo->szDescription, ARRAYSIZE(pInfo->szDescription), L"Zhuin", _TRUNCATE);
   return S_OK;
 }
 STDMETHODIMP LangBarButton::GetStatus(DWORD* pdwStatus) {
