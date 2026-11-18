@@ -36,6 +36,21 @@ jobs:
           Copy-Item target/i686-pc-windows-msvc/release/zhuin_ffi.dll dist/x86/
           Copy-Item shell/scripts/*.ps1 dist/
           Get-ChildItem -Recurse dist | Select-Object FullName, Length
+      - name: Build CLI and a sample model (for the MSI smoke test)
+        shell: pwsh
+        run: |
+          cargo build --release -p zhuin-cli --target x86_64-pc-windows-msvc
+          target/x86_64-pc-windows-msvc/release/zhuin.exe train --lexicon data/sample/lexicon.tsv --corpus data/sample/corpus.txt --out build/samplemodel
+      - name: Build MSI (sample model; real models are packaged locally with build-msi.ps1)
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.5
+          $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
+          ./shell/installer/build-msi.ps1 -Dist dist -Model build/samplemodel -Version "0.2.$env:GITHUB_RUN_NUMBER" -Out dist/Zhuin-sample-model.msi
+          Get-Item dist/Zhuin-sample-model.msi | Select-Object FullName, Length
+      - name: MSI install / smoke test / uninstall
+        shell: pwsh
+        run: ./shell/installer/smoke-test.ps1 -Msi dist/Zhuin-sample-model.msi
       - name: Developer tools (dumpbin)
         uses: ilammy/msvc-dev-cmd@v1
       - name: Show DLL dependencies (must be system DLLs only)
