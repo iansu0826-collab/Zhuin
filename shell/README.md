@@ -76,6 +76,18 @@ MSI 會安裝到 `C:\Program Files\Zhuin\`（x64、x86、model 三個子資料�
 
 **重要**：輸入法 DLL 會被許多正在執行的程式載入。為了不強制關閉你的程式，升級／移除時被佔用的檔案會在**下次重新啟動**才替換，所以升級後請登出再登入（或重開機）。
 
+### 在 Linux 上建 MSI（wixl）
+CI 會把 Windows 編譯好的 DLL 推到 `windows-build` 分支；在 Linux 上可直接用它與模型建出 MSI：
+
+```bash
+sudo apt install wixl msitools
+git fetch origin windows-build && git worktree add /tmp/winbuild FETCH_HEAD
+shell/installer/build-msi-linux.sh /tmp/winbuild /path/to/model 0.3.2 Zhuin-0.3.2.msi
+```
+
+`Zhuin-wixl.wxs` 與 `Zhuin.wxs`（WiX v4）的升級代碼與安裝位置相同，可以互相升級。CI 的 `wixl-smoke` 會在 Windows 上實際安裝／測試／解除安裝 wixl 版 MSI。
+限制：wixl 版的產品名稱與捷徑名稱是英文（Zhuin Bopomofo IME、Zhuin Settings），因為 wixl 遇到中文名稱會當掉，而 Windows Installer 不接受 UTF-8 字碼頁。
+
 ### 不用 MSI（開發用）
 `scripts\install.ps1` / `uninstall.ps1`（以 regsvr32 直接註冊）。
 
