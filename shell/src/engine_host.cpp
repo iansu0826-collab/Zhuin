@@ -55,6 +55,9 @@ bool EngineHost::Ensure() {
   ZHUIN_LOAD(zhuin_session_set_options)
   ZHUIN_LOAD(zhuin_session_would_handle)
   ZHUIN_LOAD(zhuin_session_key)
+  ZHUIN_LOAD(zhuin_session_ctrl_key)
+  ZHUIN_LOAD(zhuin_session_would_handle_ctrl)
+  ZHUIN_LOAD(zhuin_session_title)
   ZHUIN_LOAD(zhuin_session_flush)
   ZHUIN_LOAD(zhuin_session_reset)
   ZHUIN_LOAD(zhuin_session_commit)
@@ -99,6 +102,12 @@ bool EngineHost::WouldHandle(unsigned key, bool shift) {
 bool EngineHost::Key(unsigned key, bool shift) {
   return Ensure() && zhuin_session_key_(session_, key, shift ? 1 : 0) != 0;
 }
+bool EngineHost::WouldHandleCtrl(unsigned key, bool shift) {
+  return Ensure() && zhuin_session_would_handle_ctrl_(session_, key, shift ? 1 : 0) != 0;
+}
+bool EngineHost::CtrlKey(unsigned key, bool shift) {
+  return Ensure() && zhuin_session_ctrl_key_(session_, key, shift ? 1 : 0) != 0;
+}
 void EngineHost::Flush() {
   if (session_) zhuin_session_flush_(session_);
 }
@@ -124,5 +133,6 @@ EngineHost::Page EngineHost::GetPage() {
   p.selected = zhuin_session_candidate_selected_(session_);
   p.page = zhuin_session_page_(session_);
   p.pages = zhuin_session_page_count_(session_);
+  p.title = FromUtf8(zhuin_session_title_(session_));
   return p;
 }

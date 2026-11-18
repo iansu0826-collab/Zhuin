@@ -126,7 +126,7 @@ STDMETHODIMP LangBarButton::InitMenu(ITfMenu* menu) {
     menu->AddMenuItem(id, flags, nullptr, nullptr, text, static_cast<ULONG>(wcslen(text)), nullptr);
   };
   add(kMenuChinese, owner_->IsChinese() ? TF_LBMENUF_CHECKED : 0, L"中文模式 (Shift)");
-  add(kMenuPunct, owner_->IsChinesePunct() ? TF_LBMENUF_CHECKED : 0, L"中文標點 (Ctrl+.)");
+  add(kMenuPunct, owner_->IsChinesePunct() ? TF_LBMENUF_CHECKED : 0, L"中文標點");
   add(kMenuWidth, owner_->IsFullWidth() ? TF_LBMENUF_CHECKED : 0, L"全形 (Shift+空白)");
   add(0, TF_LBMENUF_SEPARATOR, L"");
   add(kMenuSettings, 0, L"設定…");

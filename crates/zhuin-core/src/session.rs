@@ -33,6 +33,7 @@ pub enum Key {
     End,
     PageUp,
     PageDown,
+    Tab,
 }
 
 #[derive(Clone, Debug)]
@@ -103,8 +104,17 @@ struct View {
     runs: Vec<RunView>,
 }
 
+#[derive(Debug, Default)]
+struct SymbolMenu {
+    cat: usize,
+    page: usize,
+    sel: usize,
+}
+
 #[derive(Default)]
 pub struct Session {
+    symbols: Option<SymbolMenu>,
+    quick_text: Vec<String>,
     opts: Options,
     items: Vec<Item>,
     pending: String,
@@ -115,26 +125,41 @@ pub struct Session {
     view: Option<View>,
 }
 
-/// Chinese punctuation for a key (+ shift), if any.
-pub fn punct_for(c: char, shift: bool) -> Option<&'static str> {
+/// Chinese punctuation typed with Ctrl (+ Shift), matching ASUS Smart Input / Microsoft New Phonetic:
+/// `Ctrl+,` ， `Ctrl+.` 。 `Ctrl+'` 、 `Ctrl+;` ； `Ctrl+[` 「 `Ctrl+]` 」 and with Shift:
+/// `:` ： `?` ？ `!` ！ `{` 『 `}` 』 `(` （ `)` ） `_` —.
+/// `c` is the key as on a US keyboard *without* Shift (so `?` is `/` + shift).
+pub fn ctrl_punct_for(c: char, shift: bool) -> Option<&'static str> {
     Some(match (c, shift) {
-        (',', true) => "，",
-        ('.', true) => "。",
-        ('/', true) => "？",
+        (',', false) => "，",
+        ('.', false) => "。",
+        ('\'', false) => "、",
+        (';', false) => "；",
         (';', true) => "：",
+        ('/', true) => "？",
         ('1', true) => "！",
+        ('[', false) => "「",
+        (']', false) => "」",
+        ('[', true) => "『",
+        (']', true) => "』",
         ('9', true) => "（",
         ('0', true) => "）",
-        ('-', true) => "——",
-        ('[', false) => "「",
-        ('[', true) => "『",
-        (']', false) => "」",
-        (']', true) => "』",
-        ('\\', false) => "、",
-        ('`', true) => "～",
+        ('-', true) => "—",
         _ => return None,
     })
 }
+
+/// Symbol categories of the `` ` `` menu: (title, symbols).
+const SYMBOL_CATEGORIES: &[(&str, &[&str])] = &[
+    ("常用標點", &["，", "。", "、", "；", "：", "？", "！", "…", "—", "～", "·", "‧", "﹏", "＿", "／", "＼", "｜", "＆", "＠", "＃", "＊"]),
+    ("括號", &["「", "」", "『", "』", "（", "）", "【", "】", "〔", "〕", "《", "》", "〈", "〉", "｛", "｝", "［", "］", "〖", "〗", "﹁", "﹂", "“", "”", "‘", "’"]),
+    ("數學", &["＋", "－", "×", "÷", "＝", "≠", "≒", "≈", "＜", "＞", "≦", "≧", "±", "∞", "√", "∑", "∏", "∫", "∠", "⊥", "∥", "∽", "≡", "∴", "∵", "％", "‰", "°", "′", "″"]),
+    ("單位貨幣", &["℃", "℉", "㎝", "㎜", "㎞", "㎡", "㎏", "㎎", "㏄", "㎖", "㎳", "Ω", "μ", "NT$", "$", "¥", "€", "£", "¢", "㏕", "㎎"]),
+    ("箭頭", &["←", "↑", "→", "↓", "↖", "↗", "↘", "↙", "↔", "↕", "⇐", "⇒", "⇔", "⇧", "⇩", "▲", "▼", "◀", "▶"]),
+    ("圖形", &["○", "●", "◎", "□", "■", "△", "▲", "▽", "▼", "◇", "◆", "☆", "★", "♀", "♂", "♠", "♣", "♥", "♦", "♪", "♫", "☎", "☏", "☺", "☻", "☼", "✓", "✗"]),
+    ("序號", &["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑴", "⑵", "⑶", "⑷", "⑸", "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ", "㈠", "㈡", "㈢", "㈣", "㈤"]),
+    ("希臘字母", &["α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω", "Α", "Β", "Γ", "Δ", "Ω", "Σ", "Π", "Φ"]),
+];
 
 fn is_terminator(c: char) -> bool {
     matches!(c, ' ' | '3' | '4' | '6')
@@ -159,8 +184,25 @@ impl Session {
     pub fn is_composing(&self) -> bool {
         !self.items.is_empty() || !self.pending.is_empty()
     }
+    /// True while a candidate list or the symbol menu is open.
     pub fn is_choosing(&self) -> bool {
-        self.choosing.is_some()
+        self.choosing.is_some() || self.symbols.is_some()
+    }
+
+    /// Title of the open list (the symbol category), empty for ordinary candidates.
+    pub fn title(&self) -> String {
+        match &self.symbols {
+            Some(m) => {
+                let cats = self.symbol_categories();
+                format!("{} ({}/{})", cats[m.cat].0, m.cat + 1, cats.len())
+            }
+            None => String::new(),
+        }
+    }
+
+    /// Extra user symbols/phrases shown as the last category of the symbol menu.
+    pub fn set_quick_text(&mut self, items: Vec<String>) {
+        self.quick_text = items;
     }
 
     /// Text that should be inserted into the application; clears it.
@@ -184,10 +226,29 @@ impl Session {
         self.opts.per_page.min(self.opts.select_keys.len()).max(1)
     }
 
+    fn symbol_categories(&self) -> Vec<(&str, Vec<&str>)> {
+        let mut v: Vec<(&str, Vec<&str>)> = SYMBOL_CATEGORIES.iter().map(|(t, syms)| (*t, syms.to_vec())).collect();
+        if !self.quick_text.is_empty() {
+            v.push(("快捷文字", self.quick_text.iter().map(|s| s.as_str()).collect()));
+        }
+        v
+    }
+
     /// Candidates on the current page as `(select key, text)`.
     pub fn page_candidates(&self) -> Vec<(char, &str)> {
-        let Some(ch) = &self.choosing else { return Vec::new() };
         let pp = self.per_page();
+        if let Some(m) = &self.symbols {
+            let cats = self.symbol_categories();
+            let items = &cats[m.cat].1;
+            return items
+                .iter()
+                .skip(m.page * pp)
+                .take(pp)
+                .enumerate()
+                .map(|(i, t)| (self.opts.select_keys[i], *t))
+                .collect();
+        }
+        let Some(ch) = &self.choosing else { return Vec::new() };
         ch.cands
             .iter()
             .skip(ch.page * pp)
@@ -198,13 +259,23 @@ impl Session {
     }
     /// Highlighted row within the current page.
     pub fn selected(&self) -> usize {
-        self.choosing.as_ref().map_or(0, |c| c.sel)
+        match &self.symbols {
+            Some(m) => m.sel,
+            None => self.choosing.as_ref().map_or(0, |c| c.sel),
+        }
     }
     pub fn page(&self) -> usize {
-        self.choosing.as_ref().map_or(0, |c| c.page)
+        match &self.symbols {
+            Some(m) => m.page,
+            None => self.choosing.as_ref().map_or(0, |c| c.page),
+        }
     }
     pub fn page_count(&self) -> usize {
         let pp = self.per_page();
+        if let Some(m) = &self.symbols {
+            let n = self.symbol_categories()[m.cat].1.len();
+            return (n + pp - 1) / pp;
+        }
         self.choosing.as_ref().map_or(0, |c| (c.cands.len() + pp - 1) / pp)
     }
 
@@ -215,6 +286,7 @@ impl Session {
         self.cursor = 0;
         self.pins.clear();
         self.choosing = None;
+        self.symbols = None;
         self.view = None;
     }
 
@@ -229,23 +301,44 @@ impl Session {
     /// While composing every key is taken; when idle only keys that start
     /// Bopomofo input or type Chinese punctuation are.
     pub fn would_handle(&self, key: Key, shift: bool) -> bool {
-        if self.is_composing() || self.choosing.is_some() {
+        if self.is_composing() || self.choosing.is_some() || self.symbols.is_some() {
             return true;
         }
         match key {
             Key::Char(' ') => false,
-            Key::Char(c) => {
-                (!shift && dachen_key(c).is_some()) || (self.opts.chinese_punct && punct_for(c, shift).is_some())
-            }
+            Key::Char('`') => !shift, // opens the symbol menu
+            Key::Char(c) => !shift && dachen_key(c).is_some(),
             _ => false,
         }
+    }
+
+    /// Would [`Session::ctrl_key`] consume Ctrl+`c` (with `shift`)?
+    pub fn would_handle_ctrl(&self, c: char, shift: bool) -> bool {
+        self.opts.chinese_punct && ctrl_punct_for(c, shift).is_some()
+    }
+
+    /// Ctrl(+Shift)+key: Chinese punctuation. Returns true if consumed.
+    pub fn ctrl_key(&mut self, eng: &mut Engine, c: char, shift: bool) -> bool {
+        if !self.would_handle_ctrl(c, shift) {
+            return false;
+        }
+        if self.symbols.is_some() {
+            self.symbols = None;
+        }
+        self.choosing = None;
+        let p = ctrl_punct_for(c, shift).unwrap();
+        self.punct(eng, p);
+        self.refresh(eng);
+        true
     }
 
     /// Process a key. Returns true if the key was consumed; if false the
     /// application should handle it (any text in [`Session::take_commit`]
     /// must be inserted first).
     pub fn handle_key(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
-        let handled = if self.choosing.is_some() {
+        let handled = if self.symbols.is_some() {
+            self.dispatch_symbols(eng, key, shift)
+        } else if self.choosing.is_some() {
             self.dispatch_choosing(eng, key, shift)
         } else {
             self.dispatch_normal(eng, key, shift)
@@ -271,17 +364,17 @@ impl Session {
                 }
                 true
             }
+            Key::Char('`') if !shift => {
+                self.finalize_pending();
+                self.symbols = Some(SymbolMenu::default());
+                true
+            }
             Key::Char(c) => {
                 if !shift && dachen_key(c).is_some() {
                     self.type_key(c);
                     return true;
                 }
-                if self.opts.chinese_punct {
-                    if let Some(p) = punct_for(c, shift) {
-                        self.punct(eng, p);
-                        return true;
-                    }
-                }
+                // Anything else (Shift+symbol, ...) is typed as-is by the application.
                 if composing {
                     self.commit_all(eng);
                 }
@@ -337,7 +430,7 @@ impl Session {
                 self.open_choosing(eng);
                 true
             }
-            Key::Up | Key::PageUp | Key::PageDown => true,
+            Key::Up | Key::PageUp | Key::PageDown | Key::Tab => true,
         }
     }
 
@@ -400,6 +493,62 @@ impl Session {
             self.commit.push_str(&v.text);
         }
         self.reset();
+    }
+
+    // ------------------------------------------------------------ symbol menu
+
+    fn dispatch_symbols(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        let pp = self.per_page();
+        let (ncat, items): (usize, Vec<String>) = {
+            let cats = self.symbol_categories();
+            let cat = self.symbols.as_ref().unwrap().cat;
+            (cats.len(), cats[cat].1.iter().map(|s| s.to_string()).collect())
+        };
+        let (cat, page, sel) = {
+            let m = self.symbols.as_ref().unwrap();
+            (m.cat, m.page, m.sel)
+        };
+        let n = items.len();
+        let pages = (n + pp - 1) / pp;
+        let on_page = pp.min(n - page * pp);
+        let pick = |idx: usize| items.get(idx).cloned();
+        let mut chosen: Option<String> = None;
+        {
+            let m = self.symbols.as_mut().unwrap();
+            let mut switch = |d: isize| {
+                m.cat = ((cat as isize + d).rem_euclid(ncat as isize)) as usize;
+                m.page = 0;
+                m.sel = 0;
+            };
+            match key {
+                Key::Char(c) if !shift && self.opts.select_keys.contains(&c) => {
+                    let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+                    chosen = pick(page * pp + k);
+                }
+                Key::Tab | Key::PageDown => switch(1),
+                Key::PageUp => switch(-1),
+                Key::Down => m.sel = (sel + 1) % on_page,
+                Key::Up => m.sel = (sel + on_page - 1) % on_page,
+                Key::Right | Key::Char(' ') => {
+                    m.page = (page + 1) % pages;
+                    m.sel = 0;
+                }
+                Key::Left => {
+                    m.page = (page + pages - 1) % pages;
+                    m.sel = 0;
+                }
+                Key::Enter => chosen = pick(page * pp + sel),
+                Key::Esc | Key::Char('`') => {
+                    self.symbols = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sym) = chosen {
+            self.symbols = None;
+            self.punct(eng, &sym);
+        }
+        true
     }
 
     // ----------------------------------------------------- candidate choosing

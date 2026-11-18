@@ -19,9 +19,10 @@
 //   Down                       open candidates  Left/Right/Home/End  move in the buffer
 //   1-9 (or custom keys)       pick a candidate PageUp/PageDown       change page
 //   Enter commit, Esc cancel, Backspace/Delete edit
-//   Shift+, . / ; 1 9 0 [ ] \  Chinese punctuation
-//   Shift (tap)  Chinese/English     Ctrl+.  Chinese/half-width punctuation
-//   Shift+Space  full/half width
+//   Ctrl+, . ' ; [ ]  and Ctrl+Shift+: ? ! { } ( ) _   Chinese punctuation (same as ASUS Smart Input)
+//   `  (the grave-accent key)   symbol menu: Tab/PageUp/PageDown change category, arrows move, Enter picks
+//   Shift (tap)  Chinese/English     Shift+Space  full/half width
+//   Shift+symbol keys are typed as ordinary half-width symbols by the application.
 class TextService : public ITfTextInputProcessorEx,
                     public ITfThreadMgrEventSink,
                     public ITfKeyEventSink,
@@ -75,7 +76,7 @@ class TextService : public ITfTextInputProcessorEx,
  private:
   ~TextService();
 
-  enum class Act { None, TogglePunct, ToggleWidth, WidthChar, Engine };
+  enum class Act { None, ToggleWidth, WidthChar, Engine, CtrlPunct };
   struct KeyInfo {
     unsigned code = 0;
     bool shift = false;
