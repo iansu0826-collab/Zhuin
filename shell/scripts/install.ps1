@@ -10,7 +10,8 @@ param(
   [string] $Dest = "$env:ProgramFiles\Zhuin"
 )
 $ErrorActionPreference = 'Stop'
-if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrator')) {
+$principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
   throw 'Run this script from an elevated (Administrator) PowerShell.'
 }
 if (-not (Test-Path (Join-Path $Model 'model.bin'))) { throw "model.bin not found in $Model" }
