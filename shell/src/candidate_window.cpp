@@ -53,7 +53,7 @@ bool CandidateWindow::EnsureWindow() {
 }
 
 void CandidateWindow::Show(const RECT& anchor, const std::vector<std::pair<std::wstring, std::wstring>>& rows,
-                           int selected, int page, int pages) {
+                           int selected, int page, int pages, const std::wstring& title) {
   if (rows.empty() || !EnsureWindow()) {
     Hide();
     return;
@@ -62,6 +62,7 @@ void CandidateWindow::Show(const RECT& anchor, const std::vector<std::pair<std::
   lines_.clear();
   for (const auto& r : rows) lines_.push_back(r.first + L". " + r.second);
   selected_ = selected;
+  title_ = title;
   footer_ = pages > 1 ? L"‹ " + std::to_wstring(page + 1) + L" / " + std::to_wstring(pages) + L" ›"
                       : std::wstring();
 
@@ -73,6 +74,11 @@ void CandidateWindow::Show(const RECT& anchor, const std::vector<std::pair<std::
     GetTextExtentPoint32W(dc, line.c_str(), static_cast<int>(line.size()), &sz);
     width = std::max<int>(width, sz.cx);
   }
+  if (!title_.empty()) {
+    SIZE sz = {};
+    GetTextExtentPoint32W(dc, title_.c_str(), static_cast<int>(title_.size()), &sz);
+    width = std::max<int>(width, sz.cx);
+  }
   if (!footer_.empty()) {
     SIZE sz = {};
     GetTextExtentPoint32W(dc, footer_.c_str(), static_cast<int>(footer_.size()), &sz);
@@ -81,7 +87,7 @@ void CandidateWindow::Show(const RECT& anchor, const std::vector<std::pair<std::
   SelectObject(dc, old);
   ReleaseDC(hwnd_, dc);
 
-  int rowsCount = static_cast<int>(lines_.size()) + (footer_.empty() ? 0 : 1);
+  int rowsCount = static_cast<int>(lines_.size()) + (footer_.empty() ? 0 : 1) + (title_.empty() ? 0 : 1);
   int w = width + 24;
   int h = rowHeight_ * rowsCount + 4;
   int x = anchor.left;
@@ -110,8 +116,15 @@ void CandidateWindow::Paint(HDC dc) {
   FillRect(dc, &client, reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
   HGDIOBJ old = SelectObject(dc, font_);
   SetBkMode(dc, TRANSPARENT);
+  int top = 2;
+  if (!title_.empty()) {
+    RECT row = {2, top, client.right - 2, top + rowHeight_};
+    SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+    DrawTextW(dc, title_.c_str(), static_cast<int>(title_.size()), &row, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+    top += rowHeight_;
+  }
   for (size_t i = 0; i < lines_.size(); ++i) {
-    RECT row = {2, 2 + static_cast<LONG>(i) * rowHeight_, client.right - 2, 2 + static_cast<LONG>(i + 1) * rowHeight_};
+    RECT row = {2, top + static_cast<LONG>(i) * rowHeight_, client.right - 2, top + static_cast<LONG>(i + 1) * rowHeight_};
     bool sel = static_cast<int>(i) == selected_;
     if (sel) FillRect(dc, &row, GetSysColorBrush(COLOR_HIGHLIGHT));
     SetTextColor(dc, GetSysColor(sel ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
@@ -121,8 +134,8 @@ void CandidateWindow::Paint(HDC dc) {
               DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
   }
   if (!footer_.empty()) {
-    RECT row = {2, 2 + static_cast<LONG>(lines_.size()) * rowHeight_, client.right - 2,
-                2 + static_cast<LONG>(lines_.size() + 1) * rowHeight_};
+    RECT row = {2, top + static_cast<LONG>(lines_.size()) * rowHeight_, client.right - 2,
+                top + static_cast<LONG>(lines_.size() + 1) * rowHeight_};
     SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
     DrawTextW(dc, footer_.c_str(), static_cast<int>(footer_.size()), &row,
               DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);

@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 2
+#define ZHUIN_ABI_VERSION 3
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -44,7 +44,7 @@ typedef struct ZhuinSession ZhuinSession;
 enum {
   ZHUIN_KEY_ENTER = 0x100, ZHUIN_KEY_ESC, ZHUIN_KEY_BACKSPACE, ZHUIN_KEY_DELETE,
   ZHUIN_KEY_LEFT, ZHUIN_KEY_RIGHT, ZHUIN_KEY_UP, ZHUIN_KEY_DOWN,
-  ZHUIN_KEY_HOME, ZHUIN_KEY_END, ZHUIN_KEY_PAGEUP, ZHUIN_KEY_PAGEDOWN
+  ZHUIN_KEY_HOME, ZHUIN_KEY_END, ZHUIN_KEY_PAGEUP, ZHUIN_KEY_PAGEDOWN, ZHUIN_KEY_TAB
 };
 
 ZhuinSession* zhuin_session_new(ZhuinEngine*);
@@ -59,6 +59,12 @@ void zhuin_session_set_options(ZhuinSession*, const char* select_keys, uint32_t 
 int32_t zhuin_session_key(ZhuinSession*, uint32_t key, int32_t shift);
 /* Would zhuin_session_key consume this key now? No side effects (use in key *tests*). */
 int32_t zhuin_session_would_handle(ZhuinSession*, uint32_t key, int32_t shift);
+/* Ctrl(+Shift)+key: Chinese punctuation (ASUS/MS style). `key` = US-layout key without Shift
+ * (',' '.' '\'' ';' '[' ']' and with shift '/' '1' '9' '0' '-' ';' '[' ']'). Returns 1 if consumed. */
+int32_t zhuin_session_ctrl_key(ZhuinSession*, uint32_t key, int32_t shift);
+int32_t zhuin_session_would_handle_ctrl(ZhuinSession*, uint32_t key, int32_t shift);
+/* Title of the open list (symbol category, e.g. "括號 (2/8)"); "" for ordinary candidates. */
+const char* zhuin_session_title(ZhuinSession*);
 void zhuin_session_flush(ZhuinSession*);  /* commit the buffer (e.g. focus loss) */
 void zhuin_session_reset(ZhuinSession*);  /* discard the buffer */
 
@@ -68,7 +74,7 @@ int32_t zhuin_session_composing(ZhuinSession*);
 const char* zhuin_session_preedit(ZhuinSession*);  /* valid until the next key */
 uint32_t zhuin_session_cursor(ZhuinSession*);      /* caret in the preedit, UTF-16 units */
 
-int32_t zhuin_session_choosing(ZhuinSession*);     /* candidate list open? */
+int32_t zhuin_session_choosing(ZhuinSession*);     /* candidate list or symbol menu open? */
 uint32_t zhuin_session_candidate_count(ZhuinSession*);  /* rows on this page */
 const char* zhuin_session_candidate_text(ZhuinSession*, uint32_t i);
 const char* zhuin_session_candidate_label(ZhuinSession*, uint32_t i);

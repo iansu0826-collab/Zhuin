@@ -181,7 +181,7 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    2
+    3
 }
 
 // ---------------------------------------------------------------- sessions
@@ -198,6 +198,7 @@ pub const ZHUIN_KEY_HOME: u32 = 0x108;
 pub const ZHUIN_KEY_END: u32 = 0x109;
 pub const ZHUIN_KEY_PAGEUP: u32 = 0x10A;
 pub const ZHUIN_KEY_PAGEDOWN: u32 = 0x10B;
+pub const ZHUIN_KEY_TAB: u32 = 0x10C;
 
 /// An input session bound to an engine. The engine must outlive it.
 pub struct ZhuinSession {
@@ -208,6 +209,7 @@ pub struct ZhuinSession {
     preedit: CString,
     cands: Vec<CString>,
     labels: Vec<CString>,
+    title: CString,
 }
 
 impl ZhuinSession {
@@ -216,6 +218,7 @@ impl ZhuinSession {
         let page = self.session.page_candidates();
         self.cands = page.iter().map(|(_, t)| CString::new(*t).unwrap_or_default()).collect();
         self.labels = page.iter().map(|(k, _)| CString::new(k.to_string()).unwrap_or_default()).collect();
+        self.title = CString::new(self.session.title().replace('\0', "")).unwrap_or_default();
     }
 }
 
@@ -231,13 +234,28 @@ pub unsafe extern "C" fn zhuin_session_new(e: *mut ZhuinEngine) -> *mut ZhuinSes
         if e.is_null() {
             return std::ptr::null_mut();
         }
+        let mut session = Session::new();
+        // Quick text: `quick_text.tsv` next to the user file, lines `code<TAB>text` (or just `text`);
+        // shown as the last category of the symbol menu.
+        if let Some(path) = (*e).user_file.as_ref().map(|p| p.with_file_name("quick_text.tsv")) {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                let items: Vec<String> = text
+                    .lines()
+                    .map(|l| l.trim().trim_start_matches('\u{feff}'))
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .map(|l| l.rsplit('\t').next().unwrap_or(l).to_string())
+                    .collect();
+                session.set_quick_text(items);
+            }
+        }
         Box::into_raw(Box::new(ZhuinSession {
             engine: e,
-            session: Session::new(),
+            session,
             commit: CString::default(),
             preedit: CString::default(),
             cands: Vec::new(),
             labels: Vec::new(),
+            title: CString::default(),
         }))
     })
 }
@@ -297,6 +315,7 @@ fn to_key(code: u32) -> Option<Key> {
         ZHUIN_KEY_END => Key::End,
         ZHUIN_KEY_PAGEUP => Key::PageUp,
         ZHUIN_KEY_PAGEDOWN => Key::PageDown,
+        ZHUIN_KEY_TAB => Key::Tab,
         0x20..=0x7e => Key::Char(code as u8 as char),
         _ => return None,
     })
@@ -341,6 +360,45 @@ pub unsafe extern "C" fn zhuin_session_would_handle(s: *mut ZhuinSession, key: u
         let Some(s) = sess(s) else { return 0 };
         to_key(key).map_or(0, |k| s.session.would_handle(k, shift != 0) as i32)
     })
+}
+
+/// Ctrl(+Shift)+`key` (US layout key without Shift, e.g. ',' or '['): Chinese punctuation.
+/// Returns 1 if consumed. Check with `zhuin_session_would_handle_ctrl` in key *tests*.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_ctrl_key(s: *mut ZhuinSession, key: u32, shift: i32) -> i32 {
+    guard(0, || {
+        let Some(s) = sess(s) else { return 0 };
+        let Some(c) = char::from_u32(key).filter(|c| c.is_ascii_graphic()) else { return 0 };
+        let eng = &mut (*s.engine);
+        let handled = s.session.ctrl_key(&mut eng.engine, c, shift != 0);
+        s.sync();
+        handled as i32
+    })
+}
+
+/// Would `zhuin_session_ctrl_key` consume this key? (No side effects.)
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_would_handle_ctrl(s: *mut ZhuinSession, key: u32, shift: i32) -> i32 {
+    guard(0, || {
+        let Some(s) = sess(s) else { return 0 };
+        let Some(c) = char::from_u32(key).filter(|c| c.is_ascii_graphic()) else { return 0 };
+        s.session.would_handle_ctrl(c, shift != 0) as i32
+    })
+}
+
+/// Title of the open list: the symbol category (e.g. "括號 (2/8)"), "" for ordinary candidates.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_title(s: *mut ZhuinSession) -> *const c_char {
+    sess(s).map_or(std::ptr::null(), |s| s.title.as_ptr())
 }
 
 /// Commit everything in the buffer (e.g. on focus loss). Fetch the text with `zhuin_session_commit`.
@@ -591,8 +649,18 @@ mod tests {
             assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 0), 1);
             assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 1), 0);
             assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 0);
-            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 1);
+            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 0); // Shift+, : left to the application
+            assert_eq!(zhuin_session_would_handle_ctrl(s, ',' as u32, 0), 1);
+            assert_eq!(zhuin_session_ctrl_key(s, ',' as u32, 0), 1);
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "，");
+            // backtick opens the symbol menu; Tab changes category; the title reports it
+            assert_eq!(zhuin_session_key(s, '`' as u32, 0), 1);
+            assert_eq!(zhuin_session_choosing(s), 1);
+            assert!(CStr::from_ptr(zhuin_session_title(s)).to_str().unwrap().starts_with("常用標點"));
+            zhuin_session_key(s, ZHUIN_KEY_TAB, 0);
+            assert!(CStr::from_ptr(zhuin_session_title(s)).to_str().unwrap().starts_with("括號"));
+            zhuin_session_key(s, ZHUIN_KEY_ESC, 0);
+            assert_eq!(zhuin_session_choosing(s), 0);
 
             // User word from user_words.tsv is active.
             type_keys(s, "94w96");

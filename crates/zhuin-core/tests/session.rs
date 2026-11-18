@@ -61,32 +61,155 @@ fn idle_keys_are_not_handled() {
     assert!(!s.is_composing());
 }
 
+fn ctrl(s: &mut Session, e: &mut Engine, c: char, shift: bool) -> bool {
+    s.ctrl_key(e, c, shift)
+}
+
 #[test]
-fn chinese_punctuation_idle_and_composing() {
+fn ctrl_punctuation_follows_the_asus_table() {
+    let table: &[(char, bool, &str)] = &[
+        (',', false, "，"),
+        ('.', false, "。"),
+        ('\'', false, "、"),
+        (';', false, "；"),
+        (';', true, "："),
+        ('/', true, "？"),
+        ('1', true, "！"),
+        ('[', false, "「"),
+        (']', false, "」"),
+        ('[', true, "『"),
+        (']', true, "』"),
+        ('9', true, "（"),
+        ('0', true, "）"),
+        ('-', true, "—"),
+    ];
+    for (c, shift, want) in table {
+        let (mut e, mut s) = (engine(), Session::new());
+        assert!(s.would_handle_ctrl(*c, *shift), "{c} {shift}");
+        assert!(ctrl(&mut s, &mut e, *c, *shift), "{c} {shift}");
+        assert_eq!(s.take_commit(), *want, "{c} {shift}");
+    }
+    // keys that are not in the table are left to the application
     let (mut e, mut s) = (engine(), Session::new());
-    assert!(s.handle_key(&mut e, Key::Char(','), true)); // Shift+, = ，
-    assert_eq!(s.take_commit(), "，");
+    assert!(!ctrl(&mut s, &mut e, 'a', false));
+    assert!(!ctrl(&mut s, &mut e, ',', true));
+}
+
+#[test]
+fn ctrl_punctuation_while_composing() {
+    let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "su3cl3");
-    assert!(s.handle_key(&mut e, Key::Char('.'), true)); // Shift+. = 。 commits with the sentence
+    assert!(ctrl(&mut s, &mut e, '.', false)); // 。 commits the sentence together with the mark
     assert_eq!(s.take_commit(), "你好。");
     assert!(!s.is_composing());
 
     s.set_options(Options { commit_on_punct: false, ..Options::default() });
     typ(&mut s, &mut e, "su3");
-    s.handle_key(&mut e, Key::Char('/'), true); // ？ stays in the buffer
+    ctrl(&mut s, &mut e, '/', true); // ？ stays in the buffer
     assert_eq!(s.preedit(), "你？");
     typ(&mut s, &mut e, "cl3");
     assert_eq!(s.preedit(), "你？好");
 }
 
 #[test]
-fn punctuation_off_passes_keys_through() {
+fn shift_symbols_are_left_to_the_application() {
+    // ASUS: plain/Shift symbol keys give half-width symbols, i.e. they are not ours.
+    let (mut e, mut s) = (engine(), Session::new());
+    assert!(!s.would_handle(Key::Char(','), true));
+    assert!(!s.handle_key(&mut e, Key::Char(','), true));
+    assert!(!s.handle_key(&mut e, Key::Char('1'), true));
+    assert_eq!(s.take_commit(), "");
+    typ(&mut s, &mut e, "su3");
+    assert!(!s.handle_key(&mut e, Key::Char('/'), true)); // composition committed, key passes through
+    assert_eq!(s.take_commit(), "你");
+}
+
+#[test]
+fn punctuation_off_passes_ctrl_keys_through() {
     let (mut e, mut s) = (engine(), Session::new());
     s.set_options(Options { chinese_punct: false, ..Options::default() });
-    assert!(!s.handle_key(&mut e, Key::Char(','), true));
+    assert!(!s.would_handle_ctrl(',', false));
+    assert!(!ctrl(&mut s, &mut e, ',', false));
+}
+
+#[test]
+fn backtick_opens_the_symbol_menu_and_enter_picks_a_symbol() {
+    let (mut e, mut s) = (engine(), Session::new());
+    assert!(s.would_handle(Key::Char('`'), false));
+    assert!(!s.would_handle(Key::Char('`'), true)); // Shift+` (~) is not ours
+    assert!(s.handle_key(&mut e, Key::Char('`'), false));
+    assert!(s.is_choosing());
+    assert_eq!(s.title(), "常用標點 (1/8)");
+    assert_eq!(s.page_candidates()[0], ('1', "，"));
+    // arrows move, Enter picks the highlighted symbol
+    s.handle_key(&mut e, Key::Down, false);
+    assert_eq!(s.selected(), 1);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert!(!s.is_choosing());
+    assert_eq!(s.take_commit(), "。");
+}
+
+#[test]
+fn symbol_menu_categories_and_number_selection() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::Tab, false); // next category: brackets
+    assert!(s.title().starts_with("括號"));
+    s.handle_key(&mut e, Key::Char('1'), false); // 「
+    assert_eq!(s.take_commit(), "「");
+
+    s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::PageDown, false);
+    s.handle_key(&mut e, Key::PageDown, false);
+    assert!(s.title().starts_with("數學"));
+    s.handle_key(&mut e, Key::PageUp, false);
+    assert!(s.title().starts_with("括號"));
+    s.handle_key(&mut e, Key::PageUp, false);
+    s.handle_key(&mut e, Key::PageUp, false); // wraps to the last category
+    assert!(s.title().starts_with("希臘字母"));
+    s.handle_key(&mut e, Key::Esc, false);
+    assert!(!s.is_choosing());
+    assert_eq!(s.take_commit(), "");
+}
+
+#[test]
+fn symbol_menu_pages_and_closes_with_backtick() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.handle_key(&mut e, Key::Char('`'), false);
+    let first = s.page_candidates()[0].1.to_string();
+    assert!(s.page_count() >= 2);
+    s.handle_key(&mut e, Key::Right, false);
+    assert_eq!(s.page(), 1);
+    assert_ne!(s.page_candidates()[0].1, first);
+    s.handle_key(&mut e, Key::Left, false);
+    assert_eq!(s.page(), 0);
+    s.handle_key(&mut e, Key::Char('`'), false); // pressing the key again closes it
+    assert!(!s.is_choosing());
+}
+
+#[test]
+fn symbol_menu_while_composing_inserts_into_the_buffer() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { commit_on_punct: false, ..Options::default() });
     typ(&mut s, &mut e, "su3");
-    assert!(!s.handle_key(&mut e, Key::Char(','), true));
-    assert_eq!(s.take_commit(), "你"); // composition committed before the key passes
+    s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::Char('1'), false); // ，
+    assert_eq!(s.preedit(), "你，");
+    typ(&mut s, &mut e, "cl3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你，好");
+}
+
+#[test]
+fn quick_text_is_the_last_symbol_category() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_quick_text(vec!["【】".to_string(), "👍".to_string()]);
+    s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::PageUp, false); // wraps to the last
+    assert!(s.title().starts_with("快捷文字"));
+    assert_eq!(s.page_candidates()[0], ('1', "【】"));
+    s.handle_key(&mut e, Key::Char('1'), false);
+    assert_eq!(s.take_commit(), "【】");
 }
 
 #[test]

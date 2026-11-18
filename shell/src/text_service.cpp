@@ -212,6 +212,7 @@ bool TextService::TranslateKey(WPARAM vk, KeyInfo* out) {
       case VK_END: k.code = ZHUIN_KEY_END; break;
       case VK_PRIOR: k.code = ZHUIN_KEY_PAGEUP; break;
       case VK_NEXT: k.code = ZHUIN_KEY_PAGEDOWN; break;
+      case VK_TAB: k.code = ZHUIN_KEY_TAB; break;
       default: return false;
     }
   }
@@ -234,8 +235,16 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
   bool ctrl = KeyDown(VK_CONTROL), alt = KeyDown(VK_MENU);
   bool win = KeyDown(VK_LWIN) || KeyDown(VK_RWIN), shift = KeyDown(VK_SHIFT);
 
-  if (chinese_ && ctrl && !alt && !win && vk == VK_OEM_PERIOD) return Act::TogglePunct;
   if (shift && !ctrl && !alt && !win && vk == VK_SPACE) return Act::ToggleWidth;
+  // Ctrl(+Shift)+punctuation key: Chinese punctuation (ASUS Smart Input style).
+  if (chinese_ && ctrl && !alt && !win) {
+    KeyInfo k;
+    if (TranslateKey(vk, &k) && k.code >= 0x20 && k.code < 0x7f && engine_.WouldHandleCtrl(k.code, k.shift)) {
+      *key = k;
+      return Act::CtrlPunct;
+    }
+    return Act::None;
+  }
   if (ctrl || alt || win) return Act::None;
 
   if (!chinese_) {
@@ -282,10 +291,12 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   switch (Decide(wp, lp, &k, &wide)) {
     case Act::None:
       return S_OK;
-    case Act::TogglePunct:
-      TogglePunct();
-      *eaten = TRUE;
+    case Act::CtrlPunct: {
+      bool handled = engine_.CtrlKey(k.code, k.shift);
+      ApplyResult(ctx);
+      *eaten = handled ? TRUE : FALSE;
       return S_OK;
+    }
     case Act::ToggleWidth:
       ToggleFullWidth();
       *eaten = TRUE;
@@ -385,7 +396,7 @@ void TextService::UpdateCandidates() {
   if (engine_.Choosing()) {
     EngineHost::Page pg = engine_.GetPage();
     window_.Show(anchor_, pg.rows, static_cast<int>(pg.selected), static_cast<int>(pg.page),
-                 static_cast<int>(pg.pages));
+                 static_cast<int>(pg.pages), pg.title);
   } else {
     window_.Hide();
   }

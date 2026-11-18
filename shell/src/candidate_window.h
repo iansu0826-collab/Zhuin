@@ -15,7 +15,7 @@ class CandidateWindow {
   void SetFontSize(int pt);
   // `anchor` is the composition rectangle in screen coordinates; rows are (label, text).
   void Show(const RECT& anchor, const std::vector<std::pair<std::wstring, std::wstring>>& rows, int selected, int page,
-            int pages);
+            int pages, const std::wstring& title = std::wstring());
   void Hide();
 
  private:
@@ -30,6 +30,7 @@ class CandidateWindow {
   std::vector<std::wstring> lines_;
   int selected_ = 0;
   std::wstring footer_;
+  std::wstring title_;
   int rowHeight_ = 24;
   int dpi_ = 96;
 };

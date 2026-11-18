@@ -23,6 +23,8 @@ class EngineHost {
 
   bool WouldHandle(unsigned key, bool shift);
   bool Key(unsigned key, bool shift);
+  bool WouldHandleCtrl(unsigned key, bool shift);  // Ctrl(+Shift)+key: Chinese punctuation
+  bool CtrlKey(unsigned key, bool shift);
   void Flush();
   void Reset();
 
@@ -35,6 +37,7 @@ class EngineHost {
   struct Page {
     std::vector<std::pair<std::wstring, std::wstring>> rows;  // (label, text)
     unsigned selected = 0, page = 0, pages = 0;
+    std::wstring title;  // symbol category, empty for ordinary candidates
   };
   Page GetPage();
 
@@ -54,6 +57,9 @@ class EngineHost {
   ZHUIN_FN(zhuin_session_set_options)
   ZHUIN_FN(zhuin_session_would_handle)
   ZHUIN_FN(zhuin_session_key)
+  ZHUIN_FN(zhuin_session_ctrl_key)
+  ZHUIN_FN(zhuin_session_would_handle_ctrl)
+  ZHUIN_FN(zhuin_session_title)
   ZHUIN_FN(zhuin_session_flush)
   ZHUIN_FN(zhuin_session_reset)
   ZHUIN_FN(zhuin_session_commit)
