@@ -1,0 +1,12 @@
+[package]
+name = "zhuin-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "C ABI for the zhuin engine (used by the Windows TSF shell)"
+
+[lib]
+name = "zhuin_ffi"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+zhuin-core = { path = "../zhuin-core" }

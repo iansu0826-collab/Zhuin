@@ -1,0 +1,41 @@
+name: windows-shell
+on:
+  push:
+    paths: ['shell/**', 'crates/**', 'Cargo.toml', '.github/workflows/windows-shell.yml']
+  pull_request:
+    paths: ['shell/**', 'crates/**', 'Cargo.toml', '.github/workflows/windows-shell.yml']
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust targets
+        run: rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc
+      - name: Build engine DLLs (zhuin_ffi.dll)
+        run: |
+          cargo build --release -p zhuin-ffi --target x86_64-pc-windows-msvc
+          cargo build --release -p zhuin-ffi --target i686-pc-windows-msvc
+      - name: Build TSF shell x64
+        run: |
+          cmake -S shell -B build/x64 -A x64
+          cmake --build build/x64 --config Release
+      - name: Build TSF shell x86
+        run: |
+          cmake -S shell -B build/x86 -A Win32
+          cmake --build build/x86 --config Release
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/x64, dist/x86 | Out-Null
+          Copy-Item build/x64/Release/zhuin_tip.dll dist/x64/
+          Copy-Item target/x86_64-pc-windows-msvc/release/zhuin_ffi.dll dist/x64/
+          Copy-Item build/x86/Release/zhuin_tip.dll dist/x86/
+          Copy-Item target/i686-pc-windows-msvc/release/zhuin_ffi.dll dist/x86/
+          Copy-Item shell/scripts/*.ps1 dist/
+          Get-ChildItem -Recurse dist | Select-Object FullName, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zhuin-windows
+          path: dist

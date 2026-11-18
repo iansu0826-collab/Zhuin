@@ -1,0 +1,96 @@
+// COM + TSF registration (regsvr32 zhuin_tip.dll).
+#include "globals.h"
+#include <string>
+
+STDAPI DllUnregisterServer();
+
+namespace {
+
+// Defined here because not every SDK/MinGW header set declares them.
+const GUID kCatImmersiveSupport = {0x13A016DF, 0x560B, 0x46CD, {0x94, 0x7A, 0x4C, 0x3A, 0xF1, 0xE0, 0xE3, 0x5D}};
+const GUID kCatSystraySupport = {0x25504FB4, 0x7BAB, 0x4BC1, {0x9C, 0x69, 0xCF, 0x81, 0x89, 0x0F, 0x8E, 0xF5}};
+
+std::wstring GuidString(REFGUID g) {
+  wchar_t buf[64];
+  StringFromGUID2(g, buf, 64);
+  return buf;
+}
+
+LONG SetString(HKEY root, const std::wstring& path, const wchar_t* name, const std::wstring& value) {
+  HKEY key;
+  LONG r = RegCreateKeyExW(root, path.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr);
+  if (r != ERROR_SUCCESS) return r;
+  r = RegSetValueExW(key, name, 0, REG_SZ, reinterpret_cast<const BYTE*>(value.c_str()),
+                     static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t)));
+  RegCloseKey(key);
+  return r;
+}
+
+const GUID* const kCategories[] = {
+    &GUID_TFCAT_TIP_KEYBOARD,
+    &GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
+    &kCatImmersiveSupport,
+    &kCatSystraySupport,
+};
+
+}  // namespace
+
+STDAPI DllRegisterServer() {
+  wchar_t path[MAX_PATH];
+  if (!GetModuleFileNameW(g_hInst, path, MAX_PATH)) return E_FAIL;
+
+  std::wstring clsid = L"CLSID\\" + GuidString(c_clsidZhuin);
+  if (SetString(HKEY_CLASSES_ROOT, clsid, nullptr, ZHUIN_PROFILE_NAME) != ERROR_SUCCESS) return E_FAIL;
+  if (SetString(HKEY_CLASSES_ROOT, clsid + L"\\InprocServer32", nullptr, path) != ERROR_SUCCESS) return E_FAIL;
+  if (SetString(HKEY_CLASSES_ROOT, clsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment") != ERROR_SUCCESS)
+    return E_FAIL;
+
+  HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  HRESULT hr = E_FAIL;
+
+  ITfInputProcessorProfileMgr* mgr = nullptr;
+  if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
+                                 IID_ITfInputProcessorProfileMgr, reinterpret_cast<void**>(&mgr)))) {
+    hr = mgr->RegisterProfile(c_clsidZhuin, kLangId, c_guidProfile, ZHUIN_PROFILE_NAME,
+                              static_cast<ULONG>(wcslen(ZHUIN_PROFILE_NAME)), nullptr, 0, 0, nullptr, 0, TRUE, 0);
+    mgr->Release();
+  }
+
+  if (SUCCEEDED(hr)) {
+    ITfCategoryMgr* cat = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr,
+                                   reinterpret_cast<void**>(&cat)))) {
+      for (const GUID* c : kCategories) cat->RegisterCategory(c_clsidZhuin, *c, c_clsidZhuin);
+      cat->Release();
+    } else {
+      hr = E_FAIL;
+    }
+  }
+
+  if (SUCCEEDED(init)) CoUninitialize();
+  if (FAILED(hr)) DllUnregisterServer();
+  return hr;
+}
+
+STDAPI DllUnregisterServer() {
+  HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+  ITfInputProcessorProfileMgr* mgr = nullptr;
+  if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
+                                 IID_ITfInputProcessorProfileMgr, reinterpret_cast<void**>(&mgr)))) {
+    mgr->UnregisterProfile(c_clsidZhuin, kLangId, c_guidProfile, 0);
+    mgr->Release();
+  }
+  ITfCategoryMgr* cat = nullptr;
+  if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr,
+                                 reinterpret_cast<void**>(&cat)))) {
+    for (const GUID* c : kCategories) cat->UnregisterCategory(c_clsidZhuin, *c, c_clsidZhuin);
+    cat->Release();
+  }
+  if (SUCCEEDED(init)) CoUninitialize();
+
+  std::wstring clsid = L"CLSID\\" + GuidString(c_clsidZhuin);
+  RegDeleteKeyW(HKEY_CLASSES_ROOT, (clsid + L"\\InprocServer32").c_str());
+  RegDeleteKeyW(HKEY_CLASSES_ROOT, clsid.c_str());
+  return S_OK;
+}
