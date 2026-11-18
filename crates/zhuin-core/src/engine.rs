@@ -16,11 +16,18 @@ pub struct Options {
     pub unk_penalty: f64,
     /// Pseudo-count added when the user commits a word / word pair.
     pub user_weight: f64,
+    /// Weight of an extra common-word preference: each word's score gets
+    /// `prior_gamma * ln(share of the word-frequency prior)`. 0 disables it.
+    pub prior_gamma: f64,
+    /// Inputs of at most `short_len` syllables carry almost no context, so they use this
+    /// (larger) weight instead of `prior_gamma`.
+    pub prior_gamma_short: f64,
+    pub short_len: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { beam: 64, per_state: 2, unk_penalty: 15.0, user_weight: 5.0 }
+        Options { beam: 64, per_state: 2, unk_penalty: 15.0, user_weight: 5.0, prior_gamma: 0.0, prior_gamma_short: 0.0, short_len: 2 }
     }
 }
 
@@ -90,6 +97,7 @@ impl Engine {
 
     fn build_nodes(&self, input: &[Syllable]) -> Vec<Node> {
         let n = input.len();
+        let gamma = if n <= self.opts.short_len { self.opts.prior_gamma_short } else { self.opts.prior_gamma };
         let mut nodes = Vec::new();
         let mut key: Vec<u16> = Vec::new();
         for s in 0..n {
@@ -112,7 +120,7 @@ impl Engine {
                             start: s,
                             end: s + len,
                             word: e.word,
-                            emit: e.lp_reading + penalty,
+                            emit: e.lp_reading + penalty + gamma * self.lm.log_prior(e.word),
                             text: None,
                         });
                     }
@@ -235,6 +243,7 @@ impl Engine {
     pub fn word_candidates(&self, input: &[Syllable], start: usize, ctx: (u32, u32)) -> Vec<(usize, String, f64)> {
         let mut out = Vec::new();
         let mut key: Vec<u16> = Vec::new();
+        let gamma = if input.len() <= self.opts.short_len { self.opts.prior_gamma_short } else { self.opts.prior_gamma };
         let max = self.lex.max_len().min(input.len().saturating_sub(start));
         for len in 1..=max {
             key.push(input[start + len - 1].toneless().raw());
@@ -249,7 +258,10 @@ impl Engine {
                     None => false,
                 });
                 if ok {
-                    let score = self.lm.log_prob(ctx.0, ctx.1, e.word) + e.lp_reading + penalty;
+                    let score = self.lm.log_prob(ctx.0, ctx.1, e.word)
+                        + e.lp_reading
+                        + penalty
+                        + gamma * self.lm.log_prior(e.word);
                     out.push((len, self.lex.word_str(e.word).to_string(), score));
                 }
             }
