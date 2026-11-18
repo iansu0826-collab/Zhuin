@@ -14,6 +14,7 @@ zhuin - Zhuyin conversion engine tools
 
 USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
+                [--prior <word freq file> [--prior-weight W]]
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--nbest N] [--verbose]
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
 ";
@@ -80,7 +81,22 @@ fn main() -> std::io::Result<()> {
             for p in &corpora {
                 reader = Box::new(reader.chain(File::open(p)?).chain(&b"\n"[..]));
             }
-            let lm = train::train_with(&mut lex, BufReader::with_capacity(1 << 20, reader), prune)?;
+            let prior = match flag(rest, "--prior") {
+                Some(path) => {
+                    let weight = flag(rest, "--prior-weight").and_then(|s| s.parse().ok()).unwrap_or(0.5);
+                    let mut freq = std::collections::HashMap::new();
+                    for line in fs::read_to_string(&path)?.lines() {
+                        let mut it = line.split_whitespace();
+                        if let (Some(w), Some(f)) = (it.next(), it.next().and_then(|f| f.parse::<f64>().ok())) {
+                            freq.insert(w.to_string(), f);
+                        }
+                    }
+                    eprintln!("prior: {} words, weight {}", freq.len(), weight);
+                    Some(train::Prior { freq, weight })
+                }
+                None => None,
+            };
+            let lm = train::train_full(&mut lex, BufReader::with_capacity(1 << 20, reader), prune, prior.as_ref())?;
             fs::create_dir_all(&out)?;
             lex.write_tsv(BufWriter::new(File::create(out.join("lexicon.tsv"))?))?;
             zhuin_core::model::write_bin(&lex, &lm, BufWriter::new(File::create(out.join("model.bin"))?))?;

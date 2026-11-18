@@ -180,5 +180,33 @@ mod tests {
         assert!(lm.log_prob(BOS, a, b) > lm.log_prob(BOS, a, a));
         assert!(lm.log_prob(BOS, BOS, a) > lm.log_prob(BOS, BOS, b));
     }
-}
 
+    #[test]
+    fn prior_prefers_the_common_word_at_the_unigram_level() {
+        let mut lex = Lexicon::new();
+        lex.add("不行", parse_reading("ㄅㄨˋ ㄒㄧㄥˊ"), 1.0);
+        lex.add("步行", parse_reading("ㄅㄨˋ ㄒㄧㄥˊ"), 1.0);
+        lex.finalize();
+        let (a, b) = (lex.word_id("不行").unwrap(), lex.word_id("步行").unwrap());
+        let mut builder = LmBuilder::new();
+        builder.add_clause(&[b]); // the corpus only ever saw 步行
+        let no_prior = builder.build(&lex, Prune { min_tri: 1.0, min_bi: 1.0, min_ctx: 1.0 });
+        let mut builder = LmBuilder::new();
+        builder.add_clause(&[b]);
+        builder.set_prior(vec![0.0, 0.0, 3515.0, 651.0], 2.0); // ids: <s>, <unk>, 不行, 步行
+        let with_prior = builder.build(&lex, Prune { min_tri: 1.0, min_bi: 1.0, min_ctx: 1.0 });
+        let mut lm0 = no_prior;
+        lm0.order = 1;
+        let mut lm1 = with_prior;
+        lm1.order = 1;
+        assert!(lm0.log_prob(0, 0, b) > lm0.log_prob(0, 0, a));
+        assert!(lm1.log_prob(0, 0, a) > lm1.log_prob(0, 0, b), "prior should make the common word win");
+        // survives serialisation
+        let mut buf = Vec::new();
+        write_bin(&lex, &lm1, &mut buf).unwrap();
+        let (_, lm2) = open_bytes(buf).unwrap();
+        let mut lm2 = lm2;
+        lm2.order = 1;
+        assert!((lm1.log_prob(0, 0, a) - lm2.log_prob(0, 0, a)).abs() < 1e-9);
+    }
+}

@@ -19,9 +19,21 @@ pub fn train<R: BufRead>(lex: &mut Lexicon, corpus: R) -> io::Result<Lm> {
     train_with(lex, corpus, Prune { min_tri: 1.0, min_bi: 1.0, min_ctx: 1.0 })
 }
 
+/// Word-frequency prior (e.g. from jieba's dictionary): `freq` by word string, mixed into the
+/// unigram level with the given `weight`.
+pub struct Prior {
+    pub freq: HashMap<String, f64>,
+    pub weight: f64,
+}
+
 /// [`train`] keeps every n-gram (suitable for small corpora); `train_with`
 /// takes explicit pruning thresholds.
 pub fn train_with<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune) -> io::Result<Lm> {
+    train_full(lex, corpus, prune, None)
+}
+
+/// Like [`train_with`], optionally mixing in a word-frequency [`Prior`].
+pub fn train_full<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune, prior: Option<&Prior>) -> io::Result<Lm> {
     let mut uni: HashMap<u32, f64> = HashMap::new();
     let mut builder = LmBuilder::new();
 
@@ -74,5 +86,14 @@ pub fn train_with<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune) -> io:
     }
 
     lex.apply_word_counts(&uni);
+    if let Some(p) = prior {
+        let mut by_id = vec![0f64; lex.num_words()];
+        for (w, &f) in &p.freq {
+            if let Some(id) = lex.word_id(w).filter(|&id| id > UNK && lex.has_entries(id)) {
+                by_id[id as usize] = f;
+            }
+        }
+        builder.set_prior(by_id, p.weight);
+    }
     Ok(builder.build(lex, prune))
 }
