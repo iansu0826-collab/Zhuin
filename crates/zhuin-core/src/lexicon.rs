@@ -10,6 +10,10 @@ use std::io::{self, BufRead, Write};
 
 pub const BOS: u32 = 0;
 pub const UNK: u32 = 1;
+const NO_ALIAS: u32 = u32::MAX;
+
+/// Extra cost (ln scale) for matching a tone-sandhi variant instead of the dictionary reading.
+const ALIAS_PENALTY: f64 = -0.5;
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -18,7 +22,67 @@ pub struct Entry {
     pub count: f64,
     /// log P(reading | word)
     pub lp_reading: f64,
+    /// For generated tone-sandhi variants: the entry they were derived from.
+    /// Aliases take part in lookup only; they are not stored in model files.
+    alias_of: u32,
 }
+
+impl Entry {
+    pub fn is_alias(&self) -> bool {
+        self.alias_of != NO_ALIAS
+    }
+}
+
+fn is_yi(s: Syllable) -> bool {
+    s.toneless() == Syllable::from_parts(0, 1, 0, 0) // ㄧ
+}
+fn is_bu(s: Syllable) -> bool {
+    s.toneless() == Syllable::from_parts(1, 2, 0, 0) // ㄅㄨ
+}
+
+/// Alternative readings of `word` caused by tone sandhi of 一 (ㄧ/ㄧˊ/ㄧˋ) and 不 (ㄅㄨˊ/ㄅㄨˋ/ㄅㄨ˙):
+/// people type either the dictionary tone or the pronounced one.
+fn sandhi_variants(word: &str, reading: &[Syllable]) -> Vec<Vec<Syllable>> {
+    let chars: Vec<char> = word.chars().collect();
+    if chars.len() != reading.len() {
+        return Vec::new();
+    }
+    let mut combos: Vec<Vec<Syllable>> = vec![Vec::new()];
+    let mut varying = false;
+    for (c, &syl) in chars.iter().zip(reading) {
+        let tones: &[u8] = if *c == '一' && is_yi(syl) {
+            &[1, 2, 4]
+        } else if *c == '不' && is_bu(syl) {
+            &[2, 4, 5]
+        } else {
+            &[]
+        };
+        if tones.contains(&syl.tone()) {
+            varying = true;
+            let mut next = Vec::new();
+            for base in &combos {
+                for &t in tones {
+                    let mut v = base.clone();
+                    v.push(syl.with_tone(t));
+                    next.push(v);
+                }
+            }
+            combos = next;
+        } else {
+            for v in combos.iter_mut() {
+                v.push(syl);
+            }
+        }
+        if combos.len() > 12 {
+            return Vec::new();
+        }
+    }
+    if !varying {
+        return Vec::new();
+    }
+    combos.into_iter().filter(|v| v.as_slice() != reading).collect()
+}
+
 
 #[derive(Default)]
 pub struct Lexicon {
@@ -30,6 +94,8 @@ pub struct Lexicon {
     word_entries: Vec<Vec<u32>>,
     word_total: Vec<f64>,
     max_len: usize,
+    n_alias: usize,
+    variants_done: usize,
 }
 
 impl Lexicon {
@@ -65,11 +131,13 @@ impl Lexicon {
     pub fn num_words(&self) -> usize {
         self.strings.len()
     }
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
+    /// All dictionary entries (generated tone-sandhi aliases are excluded).
+    pub fn real_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|e| !e.is_alias())
     }
+    /// Number of dictionary entries (aliases excluded).
     pub fn num_entries(&self) -> usize {
-        self.entries.len()
+        self.entries.len() - self.n_alias
     }
     pub fn max_len(&self) -> usize {
         self.max_len
@@ -104,21 +172,58 @@ impl Lexicon {
         }
         let eid = self.entries.len() as u32;
         self.max_len = self.max_len.max(reading.len());
-        self.entries.push(Entry { word: wid, reading, count, lp_reading: 0.0 });
+        self.entries.push(Entry { word: wid, reading, count, lp_reading: 0.0, alias_of: NO_ALIAS });
         self.index.entry(key).or_default().push(eid);
         self.word_entries[wid as usize].push(eid);
     }
 
-    /// Recompute per-word totals and reading probabilities.
+    /// Recompute per-word totals and reading probabilities, and (re)generate
+    /// tone-sandhi aliases for any entries added since the last call.
     pub fn finalize(&mut self) {
         self.word_total = vec![0.0; self.strings.len()];
-        for e in &self.entries {
+        for e in self.entries.iter().filter(|e| !e.is_alias()) {
             self.word_total[e.word as usize] += e.count;
         }
-        for e in &mut self.entries {
+        for e in self.entries.iter_mut().filter(|e| !e.is_alias()) {
             let t = self.word_total[e.word as usize];
             e.lp_reading = (e.count / t).ln();
         }
+        self.add_variants();
+        for i in 0..self.entries.len() {
+            if self.entries[i].is_alias() {
+                let src = self.entries[i].alias_of as usize;
+                self.entries[i].lp_reading = self.entries[src].lp_reading + ALIAS_PENALTY;
+            }
+        }
+    }
+
+    fn add_variants(&mut self) {
+        let end = self.entries.len();
+        for eid in self.variants_done..end {
+            if self.entries[eid].is_alias() {
+                continue;
+            }
+            let (word, reading) = {
+                let e = &self.entries[eid];
+                (e.word, e.reading.clone())
+            };
+            let variants = sandhi_variants(&self.strings[word as usize], &reading);
+            for v in variants {
+                let key: Vec<u16> = v.iter().map(|s| s.toneless().raw()).collect();
+                let exists = self
+                    .index
+                    .get(&key)
+                    .map_or(false, |ids| ids.iter().any(|&i| self.entries[i as usize].word == word && self.entries[i as usize].reading == v));
+                if exists {
+                    continue;
+                }
+                let id = self.entries.len() as u32;
+                self.entries.push(Entry { word, reading: v, count: 0.0, lp_reading: 0.0, alias_of: eid as u32 });
+                self.index.entry(key).or_default().push(id);
+                self.n_alias += 1;
+            }
+        }
+        self.variants_done = self.entries.len();
     }
 
     /// Add corpus counts to a word, split evenly over its readings.
@@ -157,7 +262,7 @@ impl Lexicon {
     }
 
     pub fn write_tsv<W: Write>(&self, mut w: W) -> io::Result<()> {
-        let mut ids: Vec<usize> = (0..self.entries.len()).collect();
+        let mut ids: Vec<usize> = (0..self.entries.len()).filter(|&i| !self.entries[i].is_alias()).collect();
         ids.sort_by(|&a, &b| {
             let (ea, eb) = (&self.entries[a], &self.entries[b]);
             self.word_str(ea.word)

@@ -277,3 +277,20 @@ fn exact_light_tone_beats_the_lenient_match() {
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "嗎");
 }
+
+#[test]
+fn tone_sandhi_of_bu_and_yi_is_accepted_both_ways() {
+    // 不是 is ㄅㄨˋ ㄕˋ in the dictionary but pronounced (and often typed) ㄅㄨˊ ㄕˋ.
+    // The rare character 轐 (ㄅㄨˊ) must not win.
+    for keys in ["1j4g4", "1j6g4"] {
+        let (mut e, mut s) = (engine(), Session::new());
+        typ(&mut s, &mut e, keys);
+        assert_eq!(s.preedit(), "不是", "keys {keys}");
+    }
+    // 一個 is ㄧˊ ㄍㄜˋ; people also type ㄧˋ / ㄧ before ㄍㄜˋ
+    for keys in ["u6ek4", "u4ek4", "u ek4"] {
+        let (mut e, mut s) = (engine(), Session::new());
+        typ(&mut s, &mut e, keys);
+        assert_eq!(s.preedit(), "一個", "keys {keys}");
+    }
+}
