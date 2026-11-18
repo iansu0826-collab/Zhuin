@@ -3,28 +3,35 @@
 #include "candidate_window.h"
 #include "display_attr.h"
 #include "engine_host.h"
+#include "lang_bar.h"
+#include "settings.h"
 #include <functional>
 #include <string>
-#include <vector>
 
 // The text input processor (TIP): one instance per thread that uses the IME.
 //
-// Behaviour (standard/Dachen Bopomofo keyboard):
-//   * letters/digits/, . / ; -  type Bopomofo; the best converted sentence is shown
-//     as an underlined composition.
-//   * Space: first tone if a syllable is pending, otherwise opens the candidate list.
-//   * Down: open the candidate list. Up/Down/Space move, 1-9 select, Enter commits.
-//   * Enter commits the best sentence. Esc cancels. Backspace deletes a key.
-//   * Shift (tapped alone) toggles Chinese / English.
+// All editing logic (typing, cursor, per-word choice, paging, punctuation) lives
+// in the Rust session; this class translates Windows key events for it and
+// renders its state (underlined composition with caret, candidate window).
+//
+// Keys (standard/Dachen layout):
+//   letters/digits/, . / ; -   Bopomofo        Space   first tone, or open candidates
+//   Down                       open candidates  Left/Right/Home/End  move in the buffer
+//   1-9 (or custom keys)       pick a candidate PageUp/PageDown       change page
+//   Enter commit, Esc cancel, Backspace/Delete edit
+//   Shift+, . / ; 1 9 0 [ ] \  Chinese punctuation
+//   Shift (tap)  Chinese/English     Ctrl+.  Chinese/half-width punctuation
+//   Shift+Space  full/half width
 class TextService : public ITfTextInputProcessorEx,
                     public ITfThreadMgrEventSink,
                     public ITfKeyEventSink,
                     public ITfCompositionSink,
-                    public DisplayAttributeProvider {
+                    public DisplayAttributeProvider,
+                    public ModeController {
  public:
   TextService();
 
-  // IUnknown (shared by every interface above)
+  // IUnknown (shared by every COM interface above)
   STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
   STDMETHODIMP_(ULONG) AddRef() override;
   STDMETHODIMP_(ULONG) Release() override;
@@ -55,42 +62,53 @@ class TextService : public ITfTextInputProcessorEx,
   // ITfCompositionSink
   STDMETHODIMP OnCompositionTerminated(TfEditCookie ec, ITfComposition* comp) override;
 
+  // ModeController (language-bar menu and hotkeys)
+  bool IsChinese() const override { return chinese_; }
+  bool IsChinesePunct() const override { return settings_.chinesePunct; }
+  bool IsFullWidth() const override { return fullWidth_; }
+  void ToggleChinese() override;
+  void TogglePunct() override;
+  void ToggleFullWidth() override;
+  void OpenSettings() override;
+  void OpenUserWords() override;
+
  private:
   ~TextService();
 
-  // key handling
-  bool WouldEat(WPARAM vk) const;
-  void Handle(ITfContext* ctx, WPARAM vk);
-  static char KeyToChar(WPARAM vk);
+  enum class Act { None, TogglePunct, ToggleWidth, WidthChar, Engine };
+  struct KeyInfo {
+    unsigned code = 0;
+    bool shift = false;
+  };
+  Act Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t* wide);
+  static bool TranslateKey(WPARAM vk, KeyInfo* out);
+  static wchar_t ToChar(WPARAM vk, LPARAM lp);
 
-  // composition state
-  void Refresh(ITfContext* ctx);          // reconvert keys_, update composition text
-  void Commit(ITfContext* ctx, int index);  // commit candidate `index`
-  void Cancel(ITfContext* ctx);           // drop the composition and its text
-  void AbortAndReset();                   // focus lost / deactivate: keep text, reset
-  void ShowCandidates();
-  void HideCandidates();
-  bool Composing() const { return !keys_.empty(); }
+  void ApplyResult(ITfContext* ctx);   // render session state: commit text, preedit, candidates
+  void UpdateCandidates();
+  void AbortAndReset();                // focus lost / deactivate: commit what is there
+  void CheckReload();                  // settings / user words changed on disk?
+  void InsertText(ITfContext* ctx, const std::wstring& text);
 
   HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);
-  HRESULT SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text);
+  HRESULT SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret);
   HRESULT EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText);
 
   ITfThreadMgr* threadMgr_ = nullptr;
   TfClientId clientId_ = TF_CLIENTID_NULL;
   DWORD threadMgrSinkCookie_ = TF_INVALID_COOKIE;
   TfGuidAtom displayAttrAtom_ = TF_INVALID_GUIDATOM;
+  LangBarButton* langBar_ = nullptr;
 
   ITfComposition* composition_ = nullptr;
   ITfContext* composingCtx_ = nullptr;
 
   EngineHost engine_;
   CandidateWindow window_;
-  std::string keys_;
-  std::vector<std::wstring> cands_;
-  int sel_ = 0;
-  bool candMode_ = false;
+  ZhuinSettings settings_;
+  unsigned long long settingsStamp_ = ~0ULL, wordsStamp_ = ~0ULL;
   bool chinese_ = true;
+  bool fullWidth_ = false;
   bool shiftAlone_ = false;
   RECT anchor_ = {};
 };

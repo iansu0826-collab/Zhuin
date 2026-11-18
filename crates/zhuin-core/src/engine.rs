@@ -252,7 +252,7 @@ impl Engine {
         let (mut added, mut rejected) = (0, 0);
         for line in r.lines() {
             let line = line?;
-            let t = line.trim();
+            let t = line.trim().trim_start_matches('\u{feff}');
             if t.is_empty() || t.starts_with('#') {
                 continue;
             }

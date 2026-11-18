@@ -1,16 +1,7 @@
 #include "engine_host.h"
 #include "globals.h"
-#include <shlobj.h>
 
 namespace {
-
-std::wstring ModuleDir() {
-  wchar_t path[MAX_PATH];
-  DWORD n = GetModuleFileNameW(g_hInst, path, MAX_PATH);
-  std::wstring p(path, n);
-  size_t slash = p.find_last_of(L"\\/");
-  return slash == std::wstring::npos ? L"." : p.substr(0, slash);
-}
 
 std::string ToUtf8(const std::wstring& w) {
   if (w.empty()) return {};
@@ -38,62 +29,100 @@ bool Load(HMODULE lib, const char* name, T& out) {
 }  // namespace
 
 EngineHost::~EngineHost() {
-  FreeResult();
-  if (engine_ && close_) close_(engine_);
+  if (session_ && zhuin_session_free_) zhuin_session_free_(session_);
+  if (engine_ && zhuin_close_) zhuin_close_(engine_);
   // The library stays loaded for the life of the process (TSF DLLs are
   // unloaded unpredictably; unloading a Rust cdylib is not worth the risk).
 }
 
 bool EngineHost::Ensure() {
-  if (engine_) return true;
+  if (session_) return true;
   if (tried_) return false;
   tried_ = true;
 
   std::wstring dir = ModuleDir();
   lib_ = LoadLibraryW((dir + L"\\zhuin_ffi.dll").c_str());
   if (!lib_) return false;
-  if (!(Load(lib_, "zhuin_abi_version", abi_) && Load(lib_, "zhuin_open", open_) &&
-        Load(lib_, "zhuin_close", close_) && Load(lib_, "zhuin_convert", convert_) &&
-        Load(lib_, "zhuin_result_count", count_) && Load(lib_, "zhuin_result_text", text_) &&
-        Load(lib_, "zhuin_result_free", free_) && Load(lib_, "zhuin_commit", commit_) &&
-        Load(lib_, "zhuin_keys_pending", pending_)))
-    return false;
-  if (abi_() != ZHUIN_ABI_VERSION) return false;
 
-  // User data: %APPDATA%\Zhuin\user.tsv
-  std::string user;
-  wchar_t appdata[MAX_PATH];
-  if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appdata))) {
-    user = ToUtf8(std::wstring(appdata) + L"\\Zhuin\\user.tsv");
-  }
+  bool ok = true;
+#define ZHUIN_LOAD(name) ok &= Load(lib_, #name, name##_);
+  ZHUIN_LOAD(zhuin_abi_version)
+  ZHUIN_LOAD(zhuin_open)
+  ZHUIN_LOAD(zhuin_close)
+  ZHUIN_LOAD(zhuin_reload_user_words)
+  ZHUIN_LOAD(zhuin_session_new)
+  ZHUIN_LOAD(zhuin_session_free)
+  ZHUIN_LOAD(zhuin_session_set_options)
+  ZHUIN_LOAD(zhuin_session_would_handle)
+  ZHUIN_LOAD(zhuin_session_key)
+  ZHUIN_LOAD(zhuin_session_flush)
+  ZHUIN_LOAD(zhuin_session_reset)
+  ZHUIN_LOAD(zhuin_session_commit)
+  ZHUIN_LOAD(zhuin_session_composing)
+  ZHUIN_LOAD(zhuin_session_preedit)
+  ZHUIN_LOAD(zhuin_session_cursor)
+  ZHUIN_LOAD(zhuin_session_choosing)
+  ZHUIN_LOAD(zhuin_session_candidate_count)
+  ZHUIN_LOAD(zhuin_session_candidate_text)
+  ZHUIN_LOAD(zhuin_session_candidate_label)
+  ZHUIN_LOAD(zhuin_session_candidate_selected)
+  ZHUIN_LOAD(zhuin_session_page)
+  ZHUIN_LOAD(zhuin_session_page_count)
+#undef ZHUIN_LOAD
+  if (!ok || zhuin_abi_version_() != ZHUIN_ABI_VERSION) return false;
+
   // Model: <dll dir>\model, else the shared <dll dir>\..\model (x64/x86 side by side).
   std::wstring model = dir + L"\\model";
   if (GetFileAttributesW((model + L"\\model.bin").c_str()) == INVALID_FILE_ATTRIBUTES) model = dir + L"\\..\\model";
-  engine_ = open_(ToUtf8(model).c_str(), user.empty() ? nullptr : user.c_str());
-  return engine_ != nullptr;
+  std::string user = ToUtf8(UserDataDir() + L"\\user.tsv");
+  engine_ = zhuin_open_(ToUtf8(model).c_str(), user.c_str());
+  if (!engine_) return false;
+  session_ = zhuin_session_new_(engine_);
+  if (!session_) return false;
+  ApplySettings(LoadSettings());
+  return true;
 }
 
-void EngineHost::FreeResult() {
-  if (last_ && free_) free_(last_);
-  last_ = nullptr;
+void EngineHost::ApplySettings(const ZhuinSettings& s) {
+  if (!session_) return;
+  zhuin_session_set_options_(session_, ToUtf8(s.selectKeys).c_str(), static_cast<uint32_t>(s.perPage),
+                             s.commitOnPunct ? 1 : 0, s.chinesePunct ? 1 : 0);
 }
 
-std::vector<std::wstring> EngineHost::Convert(const std::string& keys, unsigned n) {
-  std::vector<std::wstring> out;
-  if (!Ensure() || keys.empty()) return out;
-  FreeResult();
-  last_ = convert_(engine_, keys.c_str(), n);
-  if (!last_) return out;
-  unsigned count = count_(last_);
-  for (unsigned i = 0; i < count; ++i) out.push_back(FromUtf8(text_(last_, i)));
-  return out;
+void EngineHost::ReloadUserWords() {
+  if (engine_) zhuin_reload_user_words_(engine_);
 }
 
-void EngineHost::Commit(unsigned i) {
-  if (engine_ && last_ && commit_) commit_(engine_, last_, i);
+bool EngineHost::WouldHandle(unsigned key, bool shift) {
+  return Ensure() && zhuin_session_would_handle_(session_, key, shift ? 1 : 0) != 0;
 }
+bool EngineHost::Key(unsigned key, bool shift) {
+  return Ensure() && zhuin_session_key_(session_, key, shift ? 1 : 0) != 0;
+}
+void EngineHost::Flush() {
+  if (session_) zhuin_session_flush_(session_);
+}
+void EngineHost::Reset() {
+  if (session_) zhuin_session_reset_(session_);
+}
+std::wstring EngineHost::TakeCommit() {
+  return session_ ? FromUtf8(zhuin_session_commit_(session_)) : std::wstring();
+}
+bool EngineHost::Composing() { return session_ && zhuin_session_composing_(session_) != 0; }
+std::wstring EngineHost::Preedit() { return session_ ? FromUtf8(zhuin_session_preedit_(session_)) : std::wstring(); }
+unsigned EngineHost::Cursor() { return session_ ? zhuin_session_cursor_(session_) : 0; }
+bool EngineHost::Choosing() { return session_ && zhuin_session_choosing_(session_) != 0; }
 
-bool EngineHost::Pending(const std::string& keys) {
-  if (!Ensure() || !pending_) return false;
-  return pending_(keys.c_str()) != 0;
+EngineHost::Page EngineHost::GetPage() {
+  Page p;
+  if (!session_) return p;
+  unsigned n = zhuin_session_candidate_count_(session_);
+  for (unsigned i = 0; i < n; ++i) {
+    p.rows.emplace_back(FromUtf8(zhuin_session_candidate_label_(session_, i)),
+                        FromUtf8(zhuin_session_candidate_text_(session_, i)));
+  }
+  p.selected = zhuin_session_candidate_selected_(session_);
+  p.page = zhuin_session_page_(session_);
+  p.pages = zhuin_session_page_count_(session_);
+  return p;
 }

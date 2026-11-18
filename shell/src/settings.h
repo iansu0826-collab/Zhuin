@@ -1,0 +1,24 @@
+#pragma once
+#include <windows.h>
+#include <string>
+
+// User settings, shared by the IME (reads) and the settings program (writes).
+// Stored in %APPDATA%\Zhuin\settings.ini.
+struct ZhuinSettings {
+  std::wstring selectKeys = L"123456789";  // keys that pick candidates
+  int perPage = 9;                         // candidates per page (<= number of select keys)
+  bool commitOnPunct = true;               // typing punctuation also commits the buffer
+  bool chinesePunct = true;                // full-width Chinese punctuation
+  bool startChinese = true;                // start in Chinese mode
+  int fontSize = 14;                       // candidate window font size (pt)
+};
+
+std::wstring UserDataDir();    // %APPDATA%\Zhuin (created if missing)
+std::wstring SettingsPath();
+std::wstring UserWordsPath();  // %APPDATA%\Zhuin\user_words.tsv
+
+ZhuinSettings LoadSettings();
+bool SaveSettings(const ZhuinSettings& s);
+
+// Last-write time of a file as a 64-bit value (0 if it does not exist).
+unsigned long long FileStamp(const std::wstring& path);
