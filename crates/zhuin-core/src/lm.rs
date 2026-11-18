@@ -106,6 +106,10 @@ pub struct Lm {
     pub order: u8,
     /// Additive prior on the unigram level.
     pub alpha: f64,
+    /// Weight of the sentence-start statistics for the *first* word (1.0 = trust them fully).
+    /// An IME buffer is a phrase, not a real sentence, so the start-of-sentence distribution
+    /// (headings, list items) is only partly trustworthy; the rest comes from the general unigram.
+    pub start_mix: f64,
     backing: Arc<Backing>,
     start: usize,
     len: usize,
@@ -157,6 +161,7 @@ impl Lm {
         let lm = Lm {
             order: 3,
             alpha: 0.1,
+            start_mix: 1.0,
             n_words: u32_at(s, 4) as usize,
             d3: f64_at(s, 8),
             d2c: f64_at(s, 16),
@@ -307,6 +312,16 @@ impl Lm {
         c + self.ov.tri.get(&(u, v, w)).copied().unwrap_or(0.0)
     }
 
+    /// ln of the word's share of the frequency prior (0 when the model has no prior).
+    /// Words the prior does not know get a floor equal to a very rare word.
+    pub fn log_prior(&self, w: u32) -> f64 {
+        if self.prior_total <= 0.0 {
+            return 0.0;
+        }
+        const FLOOR: f64 = 3e-8;
+        (self.prior1(w) / self.prior_total).max(FLOOR).ln()
+    }
+
     fn prior1(&self, w: u32) -> f64 {
         if (w as usize) < self.n_words {
             f32_at(self.s(), self.prior_off + 4 * w as usize) as f64
@@ -362,6 +377,9 @@ impl Lm {
         match self.order {
             1 => self.p1(w),
             2 => self.p2_raw(v, w),
+            _ if u == BOS && v == BOS && self.start_mix < 1.0 => {
+                self.start_mix * self.p3(u, v, w) + (1.0 - self.start_mix) * self.p1(w)
+            }
             _ => self.p3(u, v, w),
         }
         .ln()

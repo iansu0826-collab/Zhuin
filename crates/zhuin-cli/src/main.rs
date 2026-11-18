@@ -15,7 +15,7 @@ zhuin - Zhuyin conversion engine tools
 USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
                 [--prior <word freq file> [--prior-weight W]]
-  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--nbest N] [--verbose]
+  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--verbose]
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
 ";
 
@@ -113,6 +113,15 @@ fn main() -> std::io::Result<()> {
             if let Some(o) = flag(rest, "--order").and_then(|s| s.parse::<u8>().ok()) {
                 engine.lm.order = o.clamp(1, 3);
             }
+            if let Some(g) = flag(rest, "--gamma").and_then(|s| s.parse().ok()) {
+                engine.opts.prior_gamma = g;
+            }
+            if let Some(g) = flag(rest, "--gamma-short").and_then(|s| s.parse().ok()) {
+                engine.opts.prior_gamma_short = g;
+            }
+            if let Some(m) = flag(rest, "--start-mix").and_then(|s| s.parse().ok()) {
+                engine.lm.start_mix = m;
+            }
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
             let cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
             let rep = evaluate(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"));
@@ -132,6 +141,9 @@ fn main() -> std::io::Result<()> {
             } else {
                 die("need --keys or --zhuyin")
             };
+            if let Some(g) = flag(rest, "--gamma").and_then(|s| s.parse().ok()) {
+                engine.opts.prior_gamma = g;
+            }
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
             for (i, c) in engine.convert(&input, nbest).iter().enumerate() {
                 println!("{}. {}  ({:.2})", i + 1, c.text, c.score);
