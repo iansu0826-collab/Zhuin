@@ -13,8 +13,8 @@ const USAGE: &str = "\
 zhuin - Zhuyin conversion engine tools
 
 USAGE:
-  zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir>
-  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2] [--no-tone] [--nbest N] [--verbose]
+  zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N]
+  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--nbest N] [--verbose]
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
 ";
 
@@ -65,24 +65,22 @@ fn main() -> std::io::Result<()> {
             let n = lex.load_tsv(BufReader::new(File::open(&lex_path)?))?;
             eprintln!("lexicon: {} lines, {} entries", n, lex.num_entries());
             // Chain all corpus files into one reader.
-            let mut lm = None;
+            let min_tri = flag(rest, "--trigram-min").and_then(|s| s.parse().ok()).unwrap_or(2.0);
             let mut buf = Vec::new();
             for p in &corpora {
                 buf.extend(fs::read(p)?);
                 buf.push(b'\n');
             }
-            lm = lm.or(Some(train::train(&mut lex, buf.as_slice())?));
-            let lm = lm.unwrap();
+            let lm = train::train_with(&mut lex, buf.as_slice(), min_tri)?;
             fs::create_dir_all(&out)?;
             lex.write_tsv(BufWriter::new(File::create(out.join("lexicon.tsv"))?))?;
-            lm.write_bigrams(&lex, BufWriter::new(File::create(out.join("bigram.tsv"))?))?;
             zhuin_core::model::write_bin(&lex, &lm, BufWriter::new(File::create(out.join("model.bin"))?))?;
-            eprintln!("wrote model to {} ({} bigrams)", out.display(), lm.num_bigrams());
+            eprintln!("wrote model to {} ({} bigrams, {} trigrams)", out.display(), lm.num_bigrams(), lm.num_trigrams());
         }
         "eval" => {
             let mut engine = load_model(Path::new(&req(rest, "--model")))?;
-            if flag(rest, "--order").as_deref() == Some("1") {
-                engine.lm.use_bigram = false;
+            if let Some(o) = flag(rest, "--order").and_then(|s| s.parse::<u8>().ok()) {
+                engine.lm.order = o.clamp(1, 3);
             }
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
             let cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
