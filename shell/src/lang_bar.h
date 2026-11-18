@@ -16,7 +16,8 @@ struct ModeController {
   ~ModeController() = default;
 };
 
-// A language-bar button showing 中/英 with a menu (mode, punctuation, width, settings).
+// The input-mode button: shown by Windows 8+ in the taskbar's input indicator (and in the
+// classic language bar) as 中 / 英. Left click toggles Chinese/English; right click opens a menu.
 class LangBarButton : public ITfLangBarItemButton, public ITfSource {
  public:
   explicit LangBarButton(ModeController* owner);
@@ -44,6 +45,7 @@ class LangBarButton : public ITfLangBarItemButton, public ITfSource {
   STDMETHODIMP UnadviseSink(DWORD dwCookie) override;
 
   void Detach();  // the owner is going away
+  void ShowContextMenu(POINT pt);
   void Update();  // mode changed: refresh icon/tooltip
 
  private:

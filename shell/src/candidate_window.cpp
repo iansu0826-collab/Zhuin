@@ -40,7 +40,7 @@ bool CandidateWindow::EnsureWindow() {
     wc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = g_hInst;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
     wc.lpszClassName = kClass;
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     g_classRegistered = true;
@@ -62,7 +62,9 @@ void CandidateWindow::Show(const RECT& anchor, const std::vector<std::pair<std::
   lines_.clear();
   for (const auto& r : rows) lines_.push_back(r.first + L". " + r.second);
   selected_ = selected;
+  hover_ = -1;
   title_ = title;
+  rowsTop_ = 2 + (title_.empty() ? 0 : rowHeight_);
   footer_ = pages > 1 ? L"‹ " + std::to_wstring(page + 1) + L" / " + std::to_wstring(pages) + L" ›"
                       : std::wstring();
 
@@ -123,9 +125,11 @@ void CandidateWindow::Paint(HDC dc) {
     DrawTextW(dc, title_.c_str(), static_cast<int>(title_.size()), &row, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
     top += rowHeight_;
   }
+  rowsTop_ = top;
   for (size_t i = 0; i < lines_.size(); ++i) {
     RECT row = {2, top + static_cast<LONG>(i) * rowHeight_, client.right - 2, top + static_cast<LONG>(i + 1) * rowHeight_};
     bool sel = static_cast<int>(i) == selected_;
+    if (!sel && static_cast<int>(i) == hover_) FillRect(dc, &row, GetSysColorBrush(COLOR_BTNFACE));
     if (sel) FillRect(dc, &row, GetSysColorBrush(COLOR_HIGHLIGHT));
     SetTextColor(dc, GetSysColor(sel ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
     RECT text = row;
@@ -143,6 +147,12 @@ void CandidateWindow::Paint(HDC dc) {
   SelectObject(dc, old);
 }
 
+int CandidateWindow::RowAt(int y) const {
+  if (y < rowsTop_) return -1;
+  int row = (y - rowsTop_) / rowHeight_;
+  return row < static_cast<int>(lines_.size()) ? row : -1;
+}
+
 LRESULT CALLBACK CandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   auto* self = reinterpret_cast<CandidateWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
   switch (msg) {
@@ -154,7 +164,30 @@ LRESULT CALLBACK CandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       return 0;
     }
     case WM_MOUSEACTIVATE:
-      return MA_NOACTIVATE;
+      return MA_NOACTIVATE;  // never take the focus away from the application
+    case WM_MOUSEMOVE:
+      if (self) {
+        int row = self->RowAt(static_cast<short>(HIWORD(lp)));
+        if (row != self->hover_) {
+          self->hover_ = row;
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+      }
+      return 0;
+    case WM_MOUSELEAVE:
+      if (self && self->hover_ != -1) {
+        self->hover_ = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    case WM_LBUTTONUP:
+      if (self && self->onPick_) {
+        int row = self->RowAt(static_cast<short>(HIWORD(lp)));
+        if (row >= 0) self->onPick_(row);
+      }
+      return 0;
     case WM_ERASEBKGND:
       return 1;
   }

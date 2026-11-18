@@ -25,6 +25,7 @@ class EngineHost {
   bool Key(unsigned key, bool shift);
   bool WouldHandleCtrl(unsigned key, bool shift);  // Ctrl(+Shift)+key: Chinese punctuation
   bool CtrlKey(unsigned key, bool shift);
+  bool SelectRow(unsigned row);  // mouse click on a candidate / symbol row
   void Flush();
   void Reset();
 
@@ -71,6 +72,7 @@ class EngineHost {
   ZHUIN_FN(zhuin_session_candidate_text)
   ZHUIN_FN(zhuin_session_candidate_label)
   ZHUIN_FN(zhuin_session_candidate_selected)
+  ZHUIN_FN(zhuin_session_select_row)
   ZHUIN_FN(zhuin_session_page)
   ZHUIN_FN(zhuin_session_page_count)
 #undef ZHUIN_FN

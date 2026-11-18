@@ -90,6 +90,8 @@ class TextService : public ITfTextInputProcessorEx,
   void AbortAndReset();                // focus lost / deactivate: commit what is there
   void CheckReload();                  // settings / user words changed on disk?
   void InsertText(ITfContext* ctx, const std::wstring& text);
+  void OnPick(int row);                // mouse click on a candidate / symbol row
+  ITfContext* FocusContext();          // AddRef'd context to edit outside a key event, or nullptr
 
   HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);
   HRESULT SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret);
@@ -111,5 +113,6 @@ class TextService : public ITfTextInputProcessorEx,
   bool chinese_ = true;
   bool fullWidth_ = false;
   bool shiftAlone_ = false;
+  bool asyncEdit_ = false;  // edit sessions requested outside key events must be asynchronous
   RECT anchor_ = {};
 };
