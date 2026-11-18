@@ -1,0 +1,4 @@
+# On MSVC targets link the C runtime statically so zhuin_ffi.dll / the CLI do not
+# need the Visual C++ Redistributable (the IME DLLs are injected into arbitrary apps).
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-C", "target-feature=+crt-static"]
