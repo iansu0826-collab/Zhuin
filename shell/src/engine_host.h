@@ -1,10 +1,14 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <utility>
 #include <vector>
+#include "settings.h"
 #include "zhuin.h"
 
 // Loads zhuin_ffi.dll (next to this DLL) lazily and wraps the C ABI.
+// Every call is safe when the engine is unavailable (it then does nothing and
+// reports "not handled", so the keyboard keeps working as a plain keyboard).
 class EngineHost {
  public:
   EngineHost() = default;
@@ -12,31 +16,56 @@ class EngineHost {
   EngineHost(const EngineHost&) = delete;
   EngineHost& operator=(const EngineHost&) = delete;
 
-  // Loads the library and model on first use. Returns false if unavailable.
-  bool Ensure();
+  bool Ensure();  // loads library + model + session on first use
 
-  // Converts Dachen keystrokes into up to n candidate sentences (best first).
-  std::vector<std::wstring> Convert(const std::string& keys, unsigned n);
-  // Learn from candidate i of the most recent Convert().
-  void Commit(unsigned i);
-  // True while the last syllable still lacks a tone key / space.
-  bool Pending(const std::string& keys);
+  void ApplySettings(const ZhuinSettings& s);
+  void ReloadUserWords();
+
+  bool WouldHandle(unsigned key, bool shift);
+  bool Key(unsigned key, bool shift);
+  void Flush();
+  void Reset();
+
+  std::wstring TakeCommit();
+  bool Composing();
+  std::wstring Preedit();
+  unsigned Cursor();  // UTF-16 units
+
+  bool Choosing();
+  struct Page {
+    std::vector<std::pair<std::wstring, std::wstring>> rows;  // (label, text)
+    unsigned selected = 0, page = 0, pages = 0;
+  };
+  Page GetPage();
 
  private:
-  void FreeResult();
-
   bool tried_ = false;
   HMODULE lib_ = nullptr;
   ZhuinEngine* engine_ = nullptr;
-  ZhuinResult* last_ = nullptr;
+  ZhuinSession* session_ = nullptr;
 
-  decltype(&zhuin_abi_version) abi_ = nullptr;
-  decltype(&zhuin_open) open_ = nullptr;
-  decltype(&zhuin_close) close_ = nullptr;
-  decltype(&zhuin_convert) convert_ = nullptr;
-  decltype(&zhuin_result_count) count_ = nullptr;
-  decltype(&zhuin_result_text) text_ = nullptr;
-  decltype(&zhuin_result_free) free_ = nullptr;
-  decltype(&zhuin_commit) commit_ = nullptr;
-  decltype(&zhuin_keys_pending) pending_ = nullptr;
+#define ZHUIN_FN(name) decltype(&name) name##_ = nullptr;
+  ZHUIN_FN(zhuin_abi_version)
+  ZHUIN_FN(zhuin_open)
+  ZHUIN_FN(zhuin_close)
+  ZHUIN_FN(zhuin_reload_user_words)
+  ZHUIN_FN(zhuin_session_new)
+  ZHUIN_FN(zhuin_session_free)
+  ZHUIN_FN(zhuin_session_set_options)
+  ZHUIN_FN(zhuin_session_would_handle)
+  ZHUIN_FN(zhuin_session_key)
+  ZHUIN_FN(zhuin_session_flush)
+  ZHUIN_FN(zhuin_session_reset)
+  ZHUIN_FN(zhuin_session_commit)
+  ZHUIN_FN(zhuin_session_composing)
+  ZHUIN_FN(zhuin_session_preedit)
+  ZHUIN_FN(zhuin_session_cursor)
+  ZHUIN_FN(zhuin_session_choosing)
+  ZHUIN_FN(zhuin_session_candidate_count)
+  ZHUIN_FN(zhuin_session_candidate_text)
+  ZHUIN_FN(zhuin_session_candidate_label)
+  ZHUIN_FN(zhuin_session_candidate_selected)
+  ZHUIN_FN(zhuin_session_page)
+  ZHUIN_FN(zhuin_session_page_count)
+#undef ZHUIN_FN
 };

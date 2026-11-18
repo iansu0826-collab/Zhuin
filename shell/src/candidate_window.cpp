@@ -12,6 +12,26 @@ CandidateWindow::~CandidateWindow() {
   if (font_) DeleteObject(font_);
 }
 
+void CandidateWindow::SetFontSize(int pt) {
+  if (pt == fontPt_) return;
+  fontPt_ = pt;
+  if (font_) {
+    DeleteObject(font_);
+    font_ = nullptr;
+  }
+}
+
+void CandidateWindow::RebuildFont() {
+  if (font_) return;
+  HDC dc = GetDC(nullptr);
+  dpi_ = GetDeviceCaps(dc, LOGPIXELSY);
+  ReleaseDC(nullptr, dc);
+  font_ = CreateFontW(-MulDiv(fontPt_, dpi_, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                      L"Microsoft JhengHei UI");
+  rowHeight_ = MulDiv(fontPt_, dpi_, 72) * 2 + 2;
+}
+
 bool CandidateWindow::EnsureWindow() {
   if (hwnd_) return true;
   if (!g_classRegistered) {
@@ -29,39 +49,41 @@ bool CandidateWindow::EnsureWindow() {
                           0, 0, 10, 10, nullptr, nullptr, g_hInst, this);
   if (!hwnd_) return false;
   SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-
-  HDC dc = GetDC(nullptr);
-  int dpi = GetDeviceCaps(dc, LOGPIXELSY);
-  ReleaseDC(nullptr, dc);
-  font_ = CreateFontW(-MulDiv(14, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                      OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
-                      L"Microsoft JhengHei UI");
-  rowHeight_ = MulDiv(14, dpi, 72) * 2 + 2;
   return true;
 }
 
-void CandidateWindow::Show(const RECT& anchor, const std::vector<std::wstring>& items, int selected) {
-  if (items.empty() || !EnsureWindow()) {
+void CandidateWindow::Show(const RECT& anchor, const std::vector<std::pair<std::wstring, std::wstring>>& rows,
+                           int selected, int page, int pages) {
+  if (rows.empty() || !EnsureWindow()) {
     Hide();
     return;
   }
-  items_ = items;
+  RebuildFont();
+  lines_.clear();
+  for (const auto& r : rows) lines_.push_back(r.first + L". " + r.second);
   selected_ = selected;
+  footer_ = pages > 1 ? L"‹ " + std::to_wstring(page + 1) + L" / " + std::to_wstring(pages) + L" ›"
+                      : std::wstring();
 
   HDC dc = GetDC(hwnd_);
   HGDIOBJ old = SelectObject(dc, font_);
   int width = 0;
-  for (size_t i = 0; i < items_.size(); ++i) {
-    std::wstring line = std::to_wstring(i + 1) + L". " + items_[i];
+  for (const auto& line : lines_) {
     SIZE sz = {};
     GetTextExtentPoint32W(dc, line.c_str(), static_cast<int>(line.size()), &sz);
+    width = std::max<int>(width, sz.cx);
+  }
+  if (!footer_.empty()) {
+    SIZE sz = {};
+    GetTextExtentPoint32W(dc, footer_.c_str(), static_cast<int>(footer_.size()), &sz);
     width = std::max<int>(width, sz.cx);
   }
   SelectObject(dc, old);
   ReleaseDC(hwnd_, dc);
 
+  int rowsCount = static_cast<int>(lines_.size()) + (footer_.empty() ? 0 : 1);
   int w = width + 24;
-  int h = rowHeight_ * static_cast<int>(items_.size()) + 4;
+  int h = rowHeight_ * rowsCount + 4;
   int x = anchor.left;
   int y = anchor.bottom + 2;
 
@@ -88,16 +110,22 @@ void CandidateWindow::Paint(HDC dc) {
   FillRect(dc, &client, reinterpret_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
   HGDIOBJ old = SelectObject(dc, font_);
   SetBkMode(dc, TRANSPARENT);
-  for (size_t i = 0; i < items_.size(); ++i) {
-    RECT row = {2, 2 + static_cast<LONG>(i) * rowHeight_, client.right - 2,
-                2 + static_cast<LONG>(i + 1) * rowHeight_};
+  for (size_t i = 0; i < lines_.size(); ++i) {
+    RECT row = {2, 2 + static_cast<LONG>(i) * rowHeight_, client.right - 2, 2 + static_cast<LONG>(i + 1) * rowHeight_};
     bool sel = static_cast<int>(i) == selected_;
-    if (sel) FillRect(dc, &row, reinterpret_cast<HBRUSH>(GetSysColorBrush(COLOR_HIGHLIGHT)));
+    if (sel) FillRect(dc, &row, GetSysColorBrush(COLOR_HIGHLIGHT));
     SetTextColor(dc, GetSysColor(sel ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT));
-    std::wstring line = std::to_wstring(i + 1) + L". " + items_[i];
     RECT text = row;
     text.left += 8;
-    DrawTextW(dc, line.c_str(), static_cast<int>(line.size()), &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+    DrawTextW(dc, lines_[i].c_str(), static_cast<int>(lines_[i].size()), &text,
+              DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+  }
+  if (!footer_.empty()) {
+    RECT row = {2, 2 + static_cast<LONG>(lines_.size()) * rowHeight_, client.right - 2,
+                2 + static_cast<LONG>(lines_.size() + 1) * rowHeight_};
+    SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+    DrawTextW(dc, footer_.c_str(), static_cast<int>(footer_.size()), &row,
+              DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
   }
   SelectObject(dc, old);
 }

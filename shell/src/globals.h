@@ -9,9 +9,14 @@ extern LONG g_dllRefCount;
 extern const CLSID c_clsidZhuin;
 extern const GUID c_guidProfile;
 extern const GUID c_guidDisplayAttr;
+extern const GUID c_guidLangBarItem;
 
 constexpr LANGID kLangId = 0x0404;  // zh-TW
 // "注音 (Zhuin)"
 #define ZHUIN_PROFILE_NAME L"注音 (Zhuin)"
+
+#include <string>
+// Directory that contains this DLL.
+std::wstring ModuleDir();
 
 HRESULT CreateTextService(IUnknown* outer, REFIID riid, void** ppv);

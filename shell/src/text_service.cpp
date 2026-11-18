@@ -1,4 +1,5 @@
 #include "text_service.h"
+#include <shellapi.h>
 #include <new>
 
 namespace {
@@ -7,6 +8,7 @@ namespace {
 class EditSession : public ITfEditSession {
  public:
   explicit EditSession(std::function<HRESULT(TfEditCookie)> fn) : fn_(std::move(fn)) {}
+  virtual ~EditSession() = default;
   STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
     if (riid == IID_IUnknown || riid == IID_ITfEditSession) {
@@ -40,7 +42,13 @@ void SafeRelease(T*& p) {
 
 bool KeyDown(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
 
-constexpr unsigned kNBest = 9;
+wchar_t ToFull(wchar_t c) {
+  if (c == L' ') return 0x3000;
+  if (c >= 0x21 && c <= 0x7e) return static_cast<wchar_t>(c + 0xFEE0);
+  return c;
+}
+
+bool FileExists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
 
 }  // namespace
 
@@ -95,33 +103,52 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   threadMgr_->AddRef();
   clientId_ = tid;
 
-  // Key events.
+  settings_ = LoadSettings();
+  settingsStamp_ = FileStamp(SettingsPath());
+  chinese_ = settings_.startChinese;
+  window_.SetFontSize(settings_.fontSize);
+
   ITfKeystrokeMgr* keyMgr = nullptr;
   if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&keyMgr)))) {
     keyMgr->AdviseKeyEventSink(clientId_, static_cast<ITfKeyEventSink*>(this), TRUE);
     keyMgr->Release();
   }
-  // Focus changes.
   ITfSource* source = nullptr;
   if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&source)))) {
     source->AdviseSink(IID_ITfThreadMgrEventSink, static_cast<ITfThreadMgrEventSink*>(this), &threadMgrSinkCookie_);
     source->Release();
   }
-  // Atom for our display attribute (underline).
   ITfCategoryMgr* cat = nullptr;
   if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr,
                                  reinterpret_cast<void**>(&cat)))) {
     cat->RegisterGUID(c_guidDisplayAttr, &displayAttrAtom_);
     cat->Release();
   }
+
+  // Language-bar button (中/英 indicator + menu).
+  langBar_ = new (std::nothrow) LangBarButton(this);
+  if (langBar_) {
+    ITfLangBarItemMgr* lb = nullptr;
+    if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfLangBarItemMgr, reinterpret_cast<void**>(&lb)))) {
+      lb->AddItem(langBar_);
+      lb->Release();
+    }
+  }
   return S_OK;
 }
 
 STDMETHODIMP TextService::Deactivate() {
   AbortAndReset();
-  HideCandidates();
+  window_.Hide();
 
   if (threadMgr_) {
+    if (langBar_) {
+      ITfLangBarItemMgr* lb = nullptr;
+      if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfLangBarItemMgr, reinterpret_cast<void**>(&lb)))) {
+        lb->RemoveItem(langBar_);
+        lb->Release();
+      }
+    }
     ITfSource* source = nullptr;
     if (threadMgrSinkCookie_ != TF_INVALID_COOKIE &&
         SUCCEEDED(threadMgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&source)))) {
@@ -135,69 +162,145 @@ STDMETHODIMP TextService::Deactivate() {
       keyMgr->Release();
     }
   }
+  if (langBar_) {
+    langBar_->Detach();
+    SafeRelease(langBar_);
+  }
   SafeRelease(threadMgr_);
   clientId_ = TF_CLIENTID_NULL;
   return S_OK;
 }
 
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev) {
-  if (focus != prev && Composing()) AbortAndReset();
+  if (focus != prev) {
+    if (engine_.Composing()) AbortAndReset();
+    CheckReload();
+  }
   return S_OK;
 }
 
-// ------------------------------------------------------------ key mapping
+// ------------------------------------------------------------ key handling
 
-// Standard (Dachen) layout: the key *position* determines the symbol, so we
-// translate virtual keys to the US-QWERTY character the engine expects.
-char TextService::KeyToChar(WPARAM vk) {
-  if (vk >= 'A' && vk <= 'Z') return static_cast<char>(vk - 'A' + 'a');
-  if (vk >= '0' && vk <= '9') return static_cast<char>(vk);
-  switch (vk) {
-    case VK_OEM_COMMA: return ',';
-    case VK_OEM_PERIOD: return '.';
-    case VK_OEM_2: return '/';
-    case VK_OEM_1: return ';';
-    case VK_OEM_MINUS: return '-';
+bool TextService::TranslateKey(WPARAM vk, KeyInfo* out) {
+  KeyInfo k;
+  if (vk >= 'A' && vk <= 'Z') {
+    k.code = static_cast<unsigned>(vk - 'A' + 'a');
+  } else if (vk >= '0' && vk <= '9') {
+    k.code = static_cast<unsigned>(vk);
+  } else {
+    switch (vk) {
+      case VK_OEM_COMMA: k.code = ','; break;
+      case VK_OEM_PERIOD: k.code = '.'; break;
+      case VK_OEM_2: k.code = '/'; break;
+      case VK_OEM_1: k.code = ';'; break;
+      case VK_OEM_MINUS: k.code = '-'; break;
+      case VK_OEM_4: k.code = '['; break;
+      case VK_OEM_6: k.code = ']'; break;
+      case VK_OEM_5: k.code = '\\'; break;
+      case VK_OEM_3: k.code = '`'; break;
+      case VK_OEM_7: k.code = '\''; break;
+      case VK_SPACE: k.code = ' '; break;
+      case VK_RETURN: k.code = ZHUIN_KEY_ENTER; break;
+      case VK_ESCAPE: k.code = ZHUIN_KEY_ESC; break;
+      case VK_BACK: k.code = ZHUIN_KEY_BACKSPACE; break;
+      case VK_DELETE: k.code = ZHUIN_KEY_DELETE; break;
+      case VK_LEFT: k.code = ZHUIN_KEY_LEFT; break;
+      case VK_RIGHT: k.code = ZHUIN_KEY_RIGHT; break;
+      case VK_UP: k.code = ZHUIN_KEY_UP; break;
+      case VK_DOWN: k.code = ZHUIN_KEY_DOWN; break;
+      case VK_HOME: k.code = ZHUIN_KEY_HOME; break;
+      case VK_END: k.code = ZHUIN_KEY_END; break;
+      case VK_PRIOR: k.code = ZHUIN_KEY_PAGEUP; break;
+      case VK_NEXT: k.code = ZHUIN_KEY_PAGEDOWN; break;
+      default: return false;
+    }
   }
-  return 0;
+  k.shift = KeyDown(VK_SHIFT);
+  *out = k;
+  return true;
 }
 
-bool TextService::WouldEat(WPARAM vk) const {
-  if (!chinese_) return false;
-  if (KeyDown(VK_CONTROL) || KeyDown(VK_MENU) || KeyDown(VK_LWIN) || KeyDown(VK_RWIN)) return false;
-  bool shift = KeyDown(VK_SHIFT);
-  if (!Composing()) {
-    // Idle: only start composing on a plain Bopomofo key.
-    return !shift && KeyToChar(vk) != 0;
-  }
-  if (KeyToChar(vk) != 0) return true;  // shift+key while composing is handled in Handle()
-  switch (vk) {
-    case VK_SPACE:
-    case VK_RETURN:
-    case VK_ESCAPE:
-    case VK_BACK:
-    case VK_UP:
-    case VK_DOWN:
-    case VK_LEFT:
-    case VK_RIGHT:
-      return true;
-  }
-  return false;
+wchar_t TextService::ToChar(WPARAM vk, LPARAM lp) {
+  BYTE state[256];
+  if (!GetKeyboardState(state)) return 0;
+  WCHAR buf[8] = {};
+  UINT scan = static_cast<UINT>((lp >> 16) & 0xff);
+  int n = ToUnicodeEx(static_cast<UINT>(vk), scan, state, buf, 8, 0x4, GetKeyboardLayout(0));
+  return n == 1 ? buf[0] : 0;
 }
 
-STDMETHODIMP TextService::OnTestKeyDown(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
+// Decides what a key press means, without side effects (used by both Test and Down).
+TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t* wide) {
+  bool ctrl = KeyDown(VK_CONTROL), alt = KeyDown(VK_MENU);
+  bool win = KeyDown(VK_LWIN) || KeyDown(VK_RWIN), shift = KeyDown(VK_SHIFT);
+
+  if (chinese_ && ctrl && !alt && !win && vk == VK_OEM_PERIOD) return Act::TogglePunct;
+  if (shift && !ctrl && !alt && !win && vk == VK_SPACE) return Act::ToggleWidth;
+  if (ctrl || alt || win) return Act::None;
+
+  if (!chinese_) {
+    if (fullWidth_) {
+      wchar_t ch = ToChar(vk, lp);
+      if (ch >= 0x20 && ch <= 0x7e) {
+        *wide = ToFull(ch);
+        return Act::WidthChar;
+      }
+    }
+    return Act::None;
+  }
+
+  KeyInfo k;
+  if (!TranslateKey(vk, &k)) return Act::None;
+  if (engine_.WouldHandle(k.code, k.shift)) {
+    *key = k;
+    return Act::Engine;
+  }
+  if (fullWidth_ && vk == VK_SPACE && !engine_.Composing()) {
+    *wide = ToFull(L' ');
+    return Act::WidthChar;
+  }
+  return Act::None;
+}
+
+STDMETHODIMP TextService::OnTestKeyDown(ITfContext*, WPARAM wp, LPARAM lp, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
-  *eaten = WouldEat(wp) ? TRUE : FALSE;
+  KeyInfo k;
+  wchar_t w = 0;
+  *eaten = (wp != VK_SHIFT && Decide(wp, lp, &k, &w) != Act::None) ? TRUE : FALSE;
   return S_OK;
 }
 
-STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM, BOOL* eaten) {
+STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
-  shiftAlone_ = (wp == VK_SHIFT);
   *eaten = FALSE;
-  if (wp == VK_SHIFT || !WouldEat(wp)) return S_OK;
-  *eaten = TRUE;
-  Handle(ctx, wp);
+  shiftAlone_ = (wp == VK_SHIFT);
+  if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU) return S_OK;
+
+  CheckReload();
+  KeyInfo k;
+  wchar_t wide = 0;
+  switch (Decide(wp, lp, &k, &wide)) {
+    case Act::None:
+      return S_OK;
+    case Act::TogglePunct:
+      TogglePunct();
+      *eaten = TRUE;
+      return S_OK;
+    case Act::ToggleWidth:
+      ToggleFullWidth();
+      *eaten = TRUE;
+      return S_OK;
+    case Act::WidthChar:
+      InsertText(ctx, std::wstring(1, wide));
+      *eaten = TRUE;
+      return S_OK;
+    case Act::Engine: {
+      bool handled = engine_.Key(k.code, k.shift);
+      ApplyResult(ctx);
+      *eaten = handled ? TRUE : FALSE;
+      return S_OK;
+    }
+  }
   return S_OK;
 }
 
@@ -206,168 +309,129 @@ STDMETHODIMP TextService::OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* eaten) 
   return S_OK;
 }
 
-STDMETHODIMP TextService::OnKeyUp(ITfContext* ctx, WPARAM wp, LPARAM, BOOL* eaten) {
+STDMETHODIMP TextService::OnKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
   if (eaten) *eaten = FALSE;
   if (wp == VK_SHIFT && shiftAlone_) {
-    // A lone Shift tap toggles Chinese / English.
-    shiftAlone_ = false;
-    if (Composing()) Commit(ctx, 0);
-    chinese_ = !chinese_;
+    shiftAlone_ = false;  // a lone Shift tap toggles Chinese / English
+    ToggleChinese();
   }
   return S_OK;
 }
 
-// ------------------------------------------------------------- key actions
+// ----------------------------------------------------------------- modes
 
-void TextService::Handle(ITfContext* ctx, WPARAM vk) {
-  char ch = KeyToChar(vk);
+void TextService::ToggleChinese() {
+  if (engine_.Composing()) AbortAndReset();
+  chinese_ = !chinese_;
+  if (langBar_) langBar_->Update();
+}
 
-  if (candMode_) {
-    int n = static_cast<int>(cands_.size());
-    if (ch >= '1' && ch <= '9') {
-      int idx = ch - '1';
-      if (idx < n) Commit(ctx, idx);
-      return;
-    }
-    switch (vk) {
-      case VK_SPACE:
-      case VK_DOWN:
-      case VK_RIGHT:
-        sel_ = (sel_ + 1) % n;
-        ShowCandidates();
-        return;
-      case VK_UP:
-      case VK_LEFT:
-        sel_ = (sel_ + n - 1) % n;
-        ShowCandidates();
-        return;
-      case VK_RETURN:
-        Commit(ctx, sel_);
-        return;
-      case VK_ESCAPE:
-        candMode_ = false;
-        HideCandidates();
-        return;
-      case VK_BACK:
-        candMode_ = false;
-        HideCandidates();
-        break;  // fall through to ordinary Backspace handling below
-      default:
-        if (ch) {  // typing on: accept the highlighted candidate, start a new one
-          Commit(ctx, sel_);
-          keys_.push_back(ch);
-          Refresh(ctx);
-        }
-        return;
-    }
-  }
+void TextService::TogglePunct() {
+  settings_.chinesePunct = !settings_.chinesePunct;
+  engine_.ApplySettings(settings_);
+  if (langBar_) langBar_->Update();
+}
 
-  if (vk == VK_BACK) {
-    if (!keys_.empty()) keys_.pop_back();
-    if (keys_.empty()) {
-      Cancel(ctx);
-    } else {
-      Refresh(ctx);
+void TextService::ToggleFullWidth() {
+  fullWidth_ = !fullWidth_;
+  if (langBar_) langBar_->Update();
+}
+
+void TextService::OpenSettings() {
+  std::wstring dir = ModuleDir();
+  std::wstring exe = dir + L"\\zhuin_settings.exe";
+  if (!FileExists(exe)) exe = dir + L"\\..\\x64\\zhuin_settings.exe";
+  ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+void TextService::OpenUserWords() {
+  std::wstring path = UserWordsPath();
+  if (!FileExists(path)) {
+    const char* tmpl =
+        "# \xE8\x87\xAA\xE8\xA8\x82\xE8\xA9\x9E\xE5\xBD\x99 / Custom words\n"
+        "# \xE6\xA0\xBC\xE5\xBC\x8F: \xE8\xA9\x9E<Tab>\xE8\xAE\x80\xE9\x9F\xB3(\xE5\x8F\xAF\xE7\x9C\x81\xE7\x95\xA5)<Tab>\xE6\xAC\x8A\xE9\x87\x8D(\xE5\x8F\xAF\xE7\x9C\x81\xE7\x95\xA5)\n"
+        "# Format: word<Tab>bopomofo(optional, e.g. \xE3\x84\x8B\xE3\x84\xA7\xCB\x87 \xE3\x84\x8F\xE3\x84\xA0\xCB\x87)<Tab>weight(optional)\n"
+        "# \xE4\xBE\x8B / Example:\n"
+        "# \xE7\x8F\xAD\xE8\xA9\x9E\n";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      DWORD written = 0;
+      WriteFile(h, tmpl, static_cast<DWORD>(strlen(tmpl)), &written, nullptr);
+      CloseHandle(h);
     }
-    return;
   }
-  if (vk == VK_ESCAPE) {
-    Cancel(ctx);
-    return;
+  std::wstring args = L"\"" + path + L"\"";
+  ShellExecuteW(nullptr, L"open", L"notepad.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+void TextService::CheckReload() {
+  unsigned long long st = FileStamp(SettingsPath());
+  if (st != settingsStamp_) {
+    settingsStamp_ = st;
+    settings_ = LoadSettings();
+    window_.SetFontSize(settings_.fontSize);
+    engine_.ApplySettings(settings_);
   }
-  if (vk == VK_RETURN) {
-    if (!cands_.empty()) Commit(ctx, 0);
-    return;
-  }
-  if (vk == VK_SPACE) {
-    if (engine_.Pending(keys_)) {
-      keys_.push_back(' ');  // Space = first tone
-      Refresh(ctx);
-    } else if (!cands_.empty()) {
-      candMode_ = true;
-      sel_ = cands_.size() > 1 ? 1 : 0;
-      ShowCandidates();
-    }
-    return;
-  }
-  if (vk == VK_DOWN) {
-    if (!cands_.empty()) {
-      candMode_ = true;
-      sel_ = 0;
-      ShowCandidates();
-    }
-    return;
-  }
-  if (ch) {
-    if (KeyDown(VK_SHIFT)) {  // Shift+key while composing: commit, then let it type normally
-      Commit(ctx, 0);
-      return;
-    }
-    keys_.push_back(ch);
-    Refresh(ctx);
+  unsigned long long wt = FileStamp(UserWordsPath());
+  if (wt != wordsStamp_) {
+    wordsStamp_ = wt;
+    engine_.ReloadUserWords();
   }
 }
 
-void TextService::Refresh(ITfContext* ctx) {
-  cands_ = engine_.Convert(keys_, kNBest);
-  if (cands_.empty()) {
-    // Engine unavailable: show the raw keys so the user is not left blind.
-    cands_.push_back(std::wstring(keys_.begin(), keys_.end()));
+// -------------------------------------------------------------- rendering
+
+void TextService::ApplyResult(ITfContext* ctx) {
+  std::wstring commit = engine_.TakeCommit();
+  bool composing = engine_.Composing();
+
+  if (!commit.empty()) {
+    Run(ctx, [this, ctx, commit](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &commit); });
   }
-  sel_ = 0;
-  candMode_ = false;
-  HideCandidates();
-  std::wstring text = cands_[0];
-  Run(ctx, [this, ctx, text](TfEditCookie ec) { return SetCompositionText(ec, ctx, text); });
+  if (composing) {
+    std::wstring pre = engine_.Preedit();
+    unsigned caret = engine_.Cursor();
+    Run(ctx, [this, ctx, pre, caret](TfEditCookie ec) { return SetCompositionText(ec, ctx, pre, caret); });
+  } else if (commit.empty() && composition_) {
+    std::wstring empty;
+    Run(ctx, [this, ctx, empty](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &empty); });
+  }
+  UpdateCandidates();
 }
 
-void TextService::Commit(ITfContext* ctx, int index) {
-  if (index < 0 || index >= static_cast<int>(cands_.size())) index = 0;
-  if (cands_.empty()) return;
-  std::wstring text = cands_[index];
-  engine_.Commit(static_cast<unsigned>(index));
-  keys_.clear();
-  cands_.clear();
-  candMode_ = false;
-  HideCandidates();
+void TextService::UpdateCandidates() {
+  if (engine_.Choosing()) {
+    EngineHost::Page pg = engine_.GetPage();
+    window_.Show(anchor_, pg.rows, static_cast<int>(pg.selected), static_cast<int>(pg.page),
+                 static_cast<int>(pg.pages));
+  } else {
+    window_.Hide();
+  }
+}
+
+void TextService::InsertText(ITfContext* ctx, const std::wstring& text) {
   Run(ctx, [this, ctx, text](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &text); });
 }
 
-void TextService::Cancel(ITfContext* ctx) {
-  keys_.clear();
-  cands_.clear();
-  candMode_ = false;
-  HideCandidates();
-  std::wstring empty;
-  Run(ctx, [this, ctx, empty](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &empty); });
-}
-
 void TextService::AbortAndReset() {
-  // Focus moved or the IME is going away: keep what is on screen, end the composition.
-  keys_.clear();
-  cands_.clear();
-  candMode_ = false;
-  HideCandidates();
+  // Focus moved or the IME is going away: keep what the user typed.
+  engine_.Flush();
+  std::wstring text = engine_.TakeCommit();
+  window_.Hide();
   if (composition_ && composingCtx_) {
     ITfContext* ctx = composingCtx_;
     ctx->AddRef();
-    Run(ctx, [this, ctx](TfEditCookie ec) { return EndCompositionWith(ec, ctx, nullptr); });
+    Run(ctx, [this, ctx, text](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &text); });
     ctx->Release();
   }
   SafeRelease(composition_);
   SafeRelease(composingCtx_);
 }
 
-void TextService::ShowCandidates() { window_.Show(anchor_, cands_, sel_); }
-
-void TextService::HideCandidates() { window_.Hide(); }
-
 STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie, ITfComposition*) {
   // The application ended our composition (e.g. the user clicked elsewhere).
-  keys_.clear();
-  cands_.clear();
-  candMode_ = false;
-  HideCandidates();
+  engine_.Reset();
+  window_.Hide();
   SafeRelease(composition_);
   SafeRelease(composingCtx_);
   return S_OK;
@@ -385,7 +449,7 @@ HRESULT TextService::Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> f
   return SUCCEEDED(hr) ? sessionHr : hr;
 }
 
-HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text) {
+HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret) {
   HRESULT hr = S_OK;
   ITfRange* range = nullptr;
 
@@ -425,18 +489,23 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
       prop->SetValue(ec, range, &v);
       prop->Release();
     }
-    // Caret at the end of the composition.
-    ITfRange* end = nullptr;
-    if (SUCCEEDED(range->Clone(&end)) && end) {
-      end->Collapse(ec, TF_ANCHOR_END);
+    // Caret inside the composition.
+    ITfRange* pos = nullptr;
+    if (SUCCEEDED(range->Clone(&pos)) && pos) {
+      pos->Collapse(ec, TF_ANCHOR_START);
+      if (caret > 0) {
+        LONG moved = 0;
+        pos->ShiftEnd(ec, static_cast<LONG>(caret), &moved, nullptr);
+        pos->Collapse(ec, TF_ANCHOR_END);
+      }
       TF_SELECTION sel = {};
-      sel.range = end;
+      sel.range = pos;
       sel.style.ase = TF_AE_NONE;
       sel.style.fInterimChar = FALSE;
       ctx->SetSelection(ec, 1, &sel);
-      end->Release();
+      pos->Release();
     }
-    // Remember where the candidate window should go.
+    // Where the candidate window should go.
     ITfContextView* view = nullptr;
     if (SUCCEEDED(ctx->GetActiveView(&view)) && view) {
       RECT rc = {};
@@ -452,7 +521,7 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
 // Replaces the composition text with *finalText (if given), clears the underline and ends the composition.
 HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText) {
   if (!composition_) {
-    // Not composing (e.g. committing with nothing on screen): insert directly.
+    // Not composing (e.g. direct punctuation): insert at the selection.
     if (finalText && !finalText->empty()) {
       ITfInsertAtSelection* insert = nullptr;
       if (SUCCEEDED(ctx->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(&insert)))) {

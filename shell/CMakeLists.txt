@@ -14,6 +14,8 @@ add_library(zhuin_tip SHARED
   src/register.cpp
   src/text_service.cpp
   src/display_attr.cpp
+  src/lang_bar.cpp
+  src/settings.cpp
   src/candidate_window.cpp
   src/engine_host.cpp
   src/zhuin_tip.def)
