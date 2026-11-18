@@ -30,6 +30,9 @@ impl Syllable {
             ((initial as u16) << 9) | ((medial as u16) << 7) | ((final_ as u16) << 3) | tone as u16,
         )
     }
+    pub fn from_raw(v: u16) -> Self {
+        Syllable(v)
+    }
     pub fn raw(self) -> u16 {
         self.0
     }

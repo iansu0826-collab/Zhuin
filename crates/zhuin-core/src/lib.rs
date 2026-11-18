@@ -13,16 +13,18 @@ pub mod train;
 pub use bopomofo::Syllable;
 pub use engine::{Candidate, Engine, Options};
 pub use lexicon::Lexicon;
-pub use lm::{Lm, LmBuilder};
+pub use lm::{Lm, LmBuilder, Prune};
 
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::Path;
 
-/// Load `model.bin` (full model), or just `lexicon.tsv` (unigram prior only).
+/// Memory-map `model.bin` from a model directory, or fall back to
+/// `lexicon.tsv` alone (unigram prior only).
 pub fn load_model(dir: &Path) -> io::Result<Engine> {
-    if let Ok(f) = File::open(dir.join("model.bin")) {
-        let (lex, lm) = model::read_bin(BufReader::new(f))?;
+    let bin = dir.join("model.bin");
+    if bin.exists() {
+        let (lex, lm) = model::open_model(&bin)?;
         return Ok(Engine::new(lex, lm));
     }
     let mut lex = Lexicon::new();
