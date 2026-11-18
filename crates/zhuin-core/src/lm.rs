@@ -351,6 +351,11 @@ impl Lm {
         .ln()
     }
 
+    /// Add a unigram boost (pseudo-frequency) for a word, e.g. a user word.
+    pub fn add_boost(&mut self, w: u32, weight: f64) {
+        *self.ov.boost.entry(w).or_default() += weight;
+    }
+
     /// Record a user-committed word with its two-word history.
     pub fn add_observation(&mut self, u: u32, v: u32, w: u32, weight: f64) {
         let wt = weight as f32;

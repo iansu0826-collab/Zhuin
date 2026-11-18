@@ -29,6 +29,8 @@ pub struct Segment {
     pub start: usize,
     pub end: usize,
     pub text: String,
+    /// True when no lexicon word matched and raw Bopomofo is shown.
+    pub unk: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -61,11 +63,12 @@ pub struct Engine {
     pub opts: Options,
     user_log: Vec<(String, String, String)>,
     user_saved: usize,
+    user_words_seen: HashSet<String>,
 }
 
 impl Engine {
     pub fn new(lex: Lexicon, lm: Lm) -> Self {
-        Engine { lex, lm, opts: Options::default(), user_log: Vec::new(), user_saved: 0 }
+        Engine { lex, lm, opts: Options::default(), user_log: Vec::new(), user_saved: 0, user_words_seen: HashSet::new() }
     }
 
     fn build_nodes(&self, input: &[Syllable]) -> Vec<Node> {
@@ -102,11 +105,29 @@ impl Engine {
 
     /// Convert syllables to the `n_best` most likely sentences.
     pub fn convert(&self, input: &[Syllable], n_best: usize) -> Vec<Candidate> {
+        self.convert_pinned(input, n_best, &[])
+    }
+
+    /// Like [`Engine::convert`], but each pin `(start, end, text)` forces the
+    /// syllable span `[start, end)` to be exactly the word `text`.
+    pub fn convert_pinned(&self, input: &[Syllable], n_best: usize, pins: &[(usize, usize, String)]) -> Vec<Candidate> {
         let n = input.len();
         if n == 0 || n_best == 0 {
             return Vec::new();
         }
-        let nodes = self.build_nodes(input);
+        let mut nodes = self.build_nodes(input);
+        if !pins.is_empty() {
+            nodes.retain(|nd| {
+                pins.iter().all(|(ps, pe, pt)| {
+                    let overlap = nd.start < *pe && *ps < nd.end;
+                    if !overlap {
+                        return true;
+                    }
+                    let text = nd.text.as_deref().unwrap_or_else(|| self.lex.word_str(nd.word));
+                    nd.start == *ps && nd.end == *pe && text == pt && nd.text.is_none()
+                })
+            });
+        }
         let mut starts: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
         for (i, nd) in nodes.iter().enumerate() {
             starts[nd.start].push(i as u32);
@@ -166,7 +187,7 @@ impl Engine {
             while hyps[cur as usize].node != NO_NODE {
                 let nd = &nodes[hyps[cur as usize].node as usize];
                 let text = nd.text.clone().unwrap_or_else(|| self.lex.word_str(nd.word).to_string());
-                segs.push(Segment { start: nd.start, end: nd.end, text });
+                segs.push(Segment { start: nd.start, end: nd.end, text, unk: nd.text.is_some() });
                 cur = hyps[cur as usize].prev;
             }
             segs.reverse();
@@ -179,6 +200,88 @@ impl Engine {
             }
         }
         out
+    }
+
+    /// Lexicon words that start at syllable `start` (every length), scored in
+    /// the context of the two preceding word ids `(u, v)`. Returns
+    /// `(length_in_syllables, text, score)`, unsorted, duplicates possible.
+    pub fn word_candidates(&self, input: &[Syllable], start: usize, ctx: (u32, u32)) -> Vec<(usize, String, f64)> {
+        let mut out = Vec::new();
+        let mut key: Vec<u16> = Vec::new();
+        let max = self.lex.max_len().min(input.len().saturating_sub(start));
+        for len in 1..=max {
+            key.push(input[start + len - 1].toneless().raw());
+            for &eid in self.lex.lookup(&key) {
+                let e = self.lex.entry(eid);
+                let ok = (0..len).all(|j| {
+                    let t = input[start + j].tone();
+                    t == 0 || t == e.reading[j].tone()
+                });
+                if ok {
+                    let score = self.lm.log_prob(ctx.0, ctx.1, e.word) + e.lp_reading;
+                    out.push((len, self.lex.word_str(e.word).to_string(), score));
+                }
+            }
+        }
+        out
+    }
+
+    /// Add a user word and boost it. `weight` is a pseudo-frequency.
+    /// Returns false if the word or reading is empty. Call
+    /// [`Engine::finish_user_words`] after a batch.
+    pub fn add_user_word(&mut self, word: &str, reading: Vec<Syllable>, weight: f64) -> bool {
+        if word.is_empty() || reading.is_empty() || reading.len() != word.chars().count() {
+            return false;
+        }
+        self.lex.add(word, reading, 1.0);
+        if let Some(id) = self.lex.word_id(word) {
+            self.lm.add_boost(id, weight);
+        }
+        true
+    }
+
+    /// Recompute lexicon statistics after adding user words.
+    pub fn finish_user_words(&mut self) {
+        self.lex.finalize();
+    }
+
+    /// Load user words: `word[<TAB>reading[<TAB>weight]]` per line. When the
+    /// reading is missing it is derived from the most frequent reading of each
+    /// character. Lines already loaded are skipped. Returns (added, rejected).
+    pub fn load_user_words<R: BufRead>(&mut self, r: R) -> io::Result<(usize, usize)> {
+        let (mut added, mut rejected) = (0, 0);
+        for line in r.lines() {
+            let line = line?;
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if !self.user_words_seen.insert(t.to_string()) {
+                continue;
+            }
+            let mut it = t.split('\t');
+            let word = it.next().unwrap_or("").trim();
+            let reading_s = it.next().map(str::trim).unwrap_or("");
+            let weight = it.next().and_then(|w| w.trim().parse().ok()).unwrap_or(20000.0);
+            let reading = if reading_s.is_empty() {
+                self.lex.auto_reading(word)
+            } else {
+                Some(crate::bopomofo::parse_reading(reading_s))
+            };
+            let ok = match reading {
+                Some(r) => self.add_user_word(word, r, weight),
+                None => false,
+            };
+            if ok {
+                added += 1;
+            } else {
+                rejected += 1;
+            }
+        }
+        if added > 0 {
+            self.finish_user_words();
+        }
+        Ok((added, rejected))
     }
 
     /// Learn from a committed sentence (list of words the user accepted).

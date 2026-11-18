@@ -8,12 +8,14 @@ pub mod keyboard;
 pub mod lexicon;
 pub mod lm;
 pub mod model;
+pub mod session;
 pub mod train;
 
 pub use bopomofo::Syllable;
 pub use engine::{Candidate, Engine, Options};
 pub use lexicon::Lexicon;
 pub use lm::{Lm, LmBuilder, Prune};
+pub use session::{Key, Session};
 
 use std::fs::File;
 use std::io::{self, BufReader};
