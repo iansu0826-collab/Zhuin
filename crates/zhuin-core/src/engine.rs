@@ -10,8 +10,8 @@ use std::io::{self, BufRead, Write};
 #[derive(Clone, Debug)]
 pub struct Options {
     pub beam: usize,
-    /// Max hypotheses kept per (position, last word).
-    pub per_word: usize,
+    /// Max hypotheses kept per (position, last two words).
+    pub per_state: usize,
     /// Penalty for emitting raw Bopomofo when no word matches.
     pub unk_penalty: f64,
     /// Pseudo-count added when the user commits a word / word pair.
@@ -20,7 +20,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { beam: 64, per_word: 2, unk_penalty: 15.0, user_weight: 5.0 }
+        Options { beam: 64, per_state: 2, unk_penalty: 15.0, user_weight: 5.0 }
     }
 }
 
@@ -59,7 +59,7 @@ pub struct Engine {
     pub lex: Lexicon,
     pub lm: Lm,
     pub opts: Options,
-    user_log: Vec<(String, String)>,
+    user_log: Vec<(String, String, String)>,
 }
 
 impl Engine {
@@ -115,21 +115,29 @@ impl Engine {
         let mut beams: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
         beams[0].push(0);
 
-        let last_word = |hyps: &[Hyp], h: u32| -> u32 {
+        let word_of = |hyps: &[Hyp], h: u32| -> u32 {
+            if h == NO_NODE {
+                return BOS;
+            }
             let nd = hyps[h as usize].node;
             if nd == NO_NODE { BOS } else { nodes[nd as usize].word }
+        };
+        // (two-words-back, last word) of a hypothesis
+        let ctx_of = |hyps: &[Hyp], h: u32| -> (u32, u32) {
+            let prev = hyps[h as usize].prev;
+            (word_of(hyps, prev), word_of(hyps, h))
         };
 
         for pos in 0..=n {
             let mut list = std::mem::take(&mut beams[pos]);
             list.sort_by(|&a, &b| hyps[b as usize].score.total_cmp(&hyps[a as usize].score));
-            let per_word = if pos == n { usize::MAX } else { self.opts.per_word };
+            let per_state = if pos == n { usize::MAX } else { self.opts.per_state };
             let limit = if pos == n { self.opts.beam.max(n_best * 8) } else { self.opts.beam };
-            let mut seen: HashMap<u32, usize> = HashMap::new();
+            let mut seen: HashMap<(u32, u32), usize> = HashMap::new();
             list.retain(|&h| {
-                let c = seen.entry(last_word(&hyps, h)).or_default();
+                let c = seen.entry(ctx_of(&hyps, h)).or_default();
                 *c += 1;
-                *c <= per_word
+                *c <= per_state
             });
             list.truncate(limit);
             if pos == n {
@@ -138,10 +146,10 @@ impl Engine {
             }
             for &h in &list {
                 let hy = hyps[h as usize];
-                let prev_w = last_word(&hyps, h);
+                let (pw2, pw1) = ctx_of(&hyps, h);
                 for &ni in &starts[pos] {
                     let nd = &nodes[ni as usize];
-                    let score = hy.score + self.lm.log_prob(prev_w, nd.word) + nd.emit;
+                    let score = hy.score + self.lm.log_prob(pw2, pw1, nd.word) + nd.emit;
                     let id = hyps.len() as u32;
                     hyps.push(Hyp { score, node: ni, prev: h });
                     beams[nd.end].push(id);
@@ -174,23 +182,30 @@ impl Engine {
 
     /// Learn from a committed sentence (list of words the user accepted).
     pub fn learn(&mut self, words: &[&str]) {
-        let mut prev = BOS;
+        let (mut u, mut v) = (BOS, BOS);
         for w in words {
             match self.lex.word_id(w) {
                 Some(id) if id > UNK => {
-                    self.lm.add_unigram(id, self.opts.user_weight);
-                    self.lm.add_bigram(prev, id, self.opts.user_weight);
-                    self.user_log.push((self.lex.word_str(prev).to_string(), w.to_string()));
-                    prev = id;
+                    self.lm.add_observation(u, v, id, self.opts.user_weight);
+                    self.user_log.push((
+                        self.lex.word_str(u).to_string(),
+                        self.lex.word_str(v).to_string(),
+                        w.to_string(),
+                    ));
+                    u = v;
+                    v = id;
                 }
-                _ => prev = UNK,
+                _ => {
+                    u = v;
+                    v = UNK;
+                }
             }
         }
     }
 
     pub fn save_user<W: Write>(&self, mut w: W) -> io::Result<()> {
-        for (a, b) in &self.user_log {
-            writeln!(w, "{}\t{}", a, b)?;
+        for (a, b, c) in &self.user_log {
+            writeln!(w, "{}\t{}\t{}", a, b, c)?;
         }
         Ok(())
     }
@@ -200,12 +215,15 @@ impl Engine {
         for line in r.lines() {
             let line = line?;
             let mut it = line.split('\t');
-            let (Some(a), Some(b)) = (it.next(), it.next()) else { continue };
-            let (Some(ia), Some(ib)) = (self.lex.word_id(a), self.lex.word_id(b)) else { continue };
-            if ib > UNK {
-                self.lm.add_unigram(ib, self.opts.user_weight);
-                self.lm.add_bigram(ia, ib, self.opts.user_weight);
-                self.user_log.push((a.to_string(), b.to_string()));
+            let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) else { continue };
+            let (Some(ia), Some(ib), Some(ic)) =
+                (self.lex.word_id(a), self.lex.word_id(b), self.lex.word_id(c))
+            else {
+                continue;
+            };
+            if ic > UNK {
+                self.lm.add_observation(ia, ib, ic, self.opts.user_weight);
+                self.user_log.push((a.to_string(), b.to_string(), c.to_string()));
                 n += 1;
             }
         }

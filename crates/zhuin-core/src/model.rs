@@ -1,16 +1,18 @@
 //! Compact binary model (`model.bin`): lexicon + bigrams in one file.
 //!
-//! Layout (little endian): magic `ZHN1`, then
+//! Layout (little endian): magic `ZHN2`, then
 //! `u32 n_strings` + (`u32 len`, utf8)*, `u32 n_entries` + (`u32 word`, `f64 count`,
-//! `u8 n_syl`, `u16`*)*, `u32 n_bigrams` + (`u32 a`, `u32 b`, `f64 count`)*.
+//! `u8 n_syl`, `u16`*)*, then the language model (see `Lm::write_to`).
 //! String ids 0/1 are the reserved `<s>`/`<unk>`.
 
 use crate::bopomofo::Syllable;
 use crate::lexicon::Lexicon;
 use crate::lm::Lm;
+#[cfg(test)]
+use crate::lm::LmBuilder;
 use std::io::{self, Read, Write};
 
-const MAGIC: &[u8; 4] = b"ZHN1";
+const MAGIC: &[u8; 4] = b"ZHN2";
 
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
@@ -33,12 +35,7 @@ pub fn write_bin<W: Write>(lex: &Lexicon, lm: &Lm, mut w: W) -> io::Result<()> {
             w.write_all(&s.raw().to_le_bytes())?;
         }
     }
-    w.write_all(&(lm.num_bigrams() as u32).to_le_bytes())?;
-    for (a, b, c) in lm.bigrams() {
-        w.write_all(&a.to_le_bytes())?;
-        w.write_all(&b.to_le_bytes())?;
-        w.write_all(&c.to_le_bytes())?;
-    }
+    lm.write_to(&mut w)?;
     Ok(())
 }
 
@@ -88,12 +85,7 @@ pub fn read_bin<R: Read>(mut r: R) -> io::Result<(Lexicon, Lm)> {
         lex.add(w, reading, count);
     }
     lex.finalize();
-    let mut lm = Lm::from_lexicon(&lex);
-    let n = u32_(&mut r)?;
-    for _ in 0..n {
-        let (a, b, c) = (u32_(&mut r)?, u32_(&mut r)?, f64_(&mut r)?);
-        lm.add_bigram(a, b, c);
-    }
+    let lm = Lm::read_from(&mut r, &lex)?;
     Ok((lex, lm))
 }
 
@@ -112,15 +104,19 @@ mod tests {
         lex.add("你好", parse_reading("ㄋㄧˇ ㄏㄠˇ"), 3.0);
         lex.add("你", parse_reading("ㄋㄧˇ"), 2.0);
         lex.finalize();
-        let mut lm = Lm::from_lexicon(&lex);
         let (a, b) = (lex.word_id("你").unwrap(), lex.word_id("你好").unwrap());
-        lm.add_bigram(a, b, 4.0);
+        let mut builder = LmBuilder::new();
+        builder.add_clause(&[a, b]);
+        builder.add_clause(&[a, b, a]);
+        let lm = builder.build(&lex, 1.0);
         let mut buf = Vec::new();
         write_bin(&lex, &lm, &mut buf).unwrap();
         let (lex2, lm2) = read_bin(buf.as_slice()).unwrap();
         assert_eq!(lex2.num_entries(), 2);
         assert_eq!(lex2.word_id("你好"), Some(b));
-        assert_eq!(lm2.num_bigrams(), 1);
-        assert!((lm.log_prob(a, b) - lm2.log_prob(a, b)).abs() < 1e-12);
+        assert_eq!(lm2.num_trigrams(), lm.num_trigrams());
+        for (u, v, w) in [(0, 0, a), (0, a, b), (a, b, a), (b, a, b)] {
+            assert!((lm.log_prob(u, v, w) - lm2.log_prob(u, v, w)).abs() < 1e-12);
+        }
     }
 }

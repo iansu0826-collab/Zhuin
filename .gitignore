@@ -1,6 +1,6 @@
 /target
 /data/raw/
 /data/build/
-/model/
+/model*/
 *.user.tsv
 __pycache__/

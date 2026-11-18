@@ -10,14 +10,14 @@
 |---|---|
 | 注音音節解析、大千鍵盤映射（`bopomofo.rs`、`keyboard.rs`） | ✅ |
 | 詞庫（讀音→詞、計數）與最大匹配斷詞 | ✅ |
-| 詞級 bigram 語言模型（內插平滑） | ✅ |
+| 詞級 trigram 語言模型（內插式 Kneser–Ney 平滑，可剪除低頻 trigram） | ✅ |
 | 整句轉換：詞網格 + beam search，輸出 n-best | ✅ |
 | 聲調可省略（未輸入聲調則任何聲調皆可匹配） | ✅ |
 | 使用者學習（選字後提高該詞與前後文權重，可存檔） | ✅ 初版 |
 | 語料訓練 CLI（`zhuin train`），輸出 TSV 與二進位 `model.bin`（載入時優先使用） | ✅ |
 | 評測 CLI（`zhuin eval`）：句準確率、字準確率、每百字選字次數 | ✅ |
-| 真實資料管線（教育部辭典／維基／維基新聞）與基線評測 | ✅ 見 [docs/BASELINE.md](docs/BASELINE.md)：top1 句準確率 52.4%，每百字選字 6.57 次 |
-| trigram、神經網路重排、模糊音 | ⏳ |
+| 真實資料管線（教育部辭典／維基／維基新聞）與基線評測 | ✅ 見 [docs/BASELINE.md](docs/BASELINE.md)：bigram v0 為每百字選字 6.57 次；trigram＋KN 降到 4.67 次（top1 句準確率 63.5%） |
+| 更好的斷詞、更多語料、神經網路重排、模糊音 | ⏳ |
 | Windows TSF 殼、候選字視窗、安裝程式 | ⏳ |
 
 ## 使用
@@ -26,7 +26,7 @@
 cargo build --release
 # 訓練（範例資料，僅供冒煙測試）
 target/release/zhuin train --lexicon data/sample/lexicon.tsv --corpus data/sample/corpus.txt --out model
-# 評測；--order 1 為 unigram 基線，--no-tone 模擬省略聲調
+# 評測；--order 1|2|3 選語言模型階數（預設 3），--no-tone 模擬省略聲調
 target/release/zhuin eval --model model --test data/sample/test.tsv --verbose
 # 轉換（大千鍵盤按鍵或直接給注音）
 target/release/zhuin convert --model model --keys "su3cl3"

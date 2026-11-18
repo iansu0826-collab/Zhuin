@@ -30,9 +30,9 @@ python3 tools/prepare_corpus.py --s2t --heldout-every 200 --heldout-out data/bui
 python3 tools/make_testset.py data/build/heldout.txt > data/build/test_all.tsv
 shuf -n 3000 data/build/test_all.tsv > data/build/test.tsv
 # 4. 訓練與評測
-target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus.txt --out model
+target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus.txt --out model --trigram-min 2   # 1=不剪除(模型較大、略準)
 target/release/zhuin eval  --model model --test data/build/test.tsv --verbose
-target/release/zhuin eval  --model model --test data/build/test.tsv --order 1   # 基線對照
+target/release/zhuin eval  --model model --test data/build/test.tsv --order 2   # bigram 對照
 ```
 
 ## 已知限制（之後要改進）
