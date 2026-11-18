@@ -30,6 +30,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist/x64, dist/x86 | Out-Null
           Copy-Item build/x64/Release/zhuin_tip.dll dist/x64/
+          Copy-Item build/x64/Release/zhuin_settings.exe dist/x64/
           Copy-Item target/x86_64-pc-windows-msvc/release/zhuin_ffi.dll dist/x64/
           Copy-Item build/x86/Release/zhuin_tip.dll dist/x86/
           Copy-Item target/i686-pc-windows-msvc/release/zhuin_ffi.dll dist/x86/

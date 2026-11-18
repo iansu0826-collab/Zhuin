@@ -52,7 +52,8 @@ STDAPI DllRegisterServer() {
   if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
                                  IID_ITfInputProcessorProfileMgr, reinterpret_cast<void**>(&mgr)))) {
     hr = mgr->RegisterProfile(c_clsidZhuin, kLangId, c_guidProfile, ZHUIN_PROFILE_NAME,
-                              static_cast<ULONG>(wcslen(ZHUIN_PROFILE_NAME)), nullptr, 0, 0, nullptr, 0, TRUE, 0);
+                              static_cast<ULONG>(wcslen(ZHUIN_PROFILE_NAME)), path, static_cast<ULONG>(wcslen(path)), 0,
+                              nullptr, 0, TRUE, 0);
     mgr->Release();
   }
 

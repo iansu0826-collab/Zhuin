@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(zhuin_tip CXX)
+project(zhuin_tip CXX RC)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,6 +18,7 @@ add_library(zhuin_tip SHARED
   src/settings.cpp
   src/candidate_window.cpp
   src/engine_host.cpp
+  src/zhuin.rc
   src/zhuin_tip.def)
 
 target_include_directories(zhuin_tip PRIVATE include src)
@@ -29,4 +30,14 @@ if(MSVC)
 else()
   target_compile_options(zhuin_tip PRIVATE -Wall -Wextra)
   target_link_options(zhuin_tip PRIVATE -static -static-libgcc -static-libstdc++)
+endif()
+
+# Settings program (x64 build is installed once; both TIP DLLs launch it).
+add_executable(zhuin_settings WIN32 src/settings_app.cpp src/settings.cpp src/zhuin.rc)
+target_include_directories(zhuin_settings PRIVATE src)
+target_compile_definitions(zhuin_settings PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(zhuin_settings PRIVATE comctl32 user32 gdi32 shell32 ole32 advapi32)
+if(MSVC)
+  target_compile_options(zhuin_settings PRIVATE /utf-8 /W4 /EHsc)
+  target_link_options(zhuin_settings PRIVATE /ENTRY:wWinMainCRTStartup)
 endif()

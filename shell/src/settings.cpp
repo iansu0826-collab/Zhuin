@@ -57,3 +57,33 @@ unsigned long long FileStamp(const std::wstring& path) {
   if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return 0;
   return (static_cast<unsigned long long>(d.ftLastWriteTime.dwHighDateTime) << 32) | d.ftLastWriteTime.dwLowDateTime;
 }
+
+#include <shellapi.h>
+#include <cstring>
+
+void OpenUserWordsFile() {
+  std::wstring path = UserWordsPath();
+  if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    // UTF-8 (no BOM) help text. Written as bytes so the source encoding does not matter.
+    const char* tmpl =
+        "# \xE8\x87\xAA\xE8\xA8\x82\xE8\xA9\x9E\xE5\xBD\x99 / Custom words\n"
+        "# \xE6\xA0\xBC\xE5\xBC\x8F: \xE8\xA9\x9E<Tab>\xE8\xAE\x80\xE9\x9F\xB3(\xE5\x8F\xAF\xE7\x9C\x81\xE7\x95\xA5)<Tab>\xE6\xAC\x8A\xE9\x87\x8D(\xE5\x8F\xAF\xE7\x9C\x81\xE7\x95\xA5)\n"
+        "# Format: word<Tab>bopomofo(optional, e.g. \xE3\x84\x8B\xE3\x84\xA7\xCB\x87 \xE3\x84\x8F\xE3\x84\xA0\xCB\x87)<Tab>weight(optional, default 20000)\n"
+        "# \xE5\x84\xB2\xE5\xad\x98\xE5\xBE\x8C\xE5\x88\x87\xE6\x8F\x9B\xE8\xA6\x96\xE7\xAA\x97\xE5\x8D\xB3\xE7\x94\x9F\xE6\x95\x88 / Takes effect when you switch windows.\n"
+        "# \xE4\xBE\x8B / Example (remove the leading #):\n"
+        "# \xE7\x8F\xAD\xE8\xA9\x9E\n";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+      DWORD written = 0;
+      WriteFile(h, tmpl, static_cast<DWORD>(strlen(tmpl)), &written, nullptr);
+      CloseHandle(h);
+    }
+  }
+  std::wstring args = L"\"" + path + L"\"";
+  ShellExecuteW(nullptr, L"open", L"notepad.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+}
+
+void OpenUserDataFolder() {
+  std::wstring dir = UserDataDir();
+  ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}

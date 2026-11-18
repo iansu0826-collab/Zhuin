@@ -22,3 +22,8 @@ bool SaveSettings(const ZhuinSettings& s);
 
 // Last-write time of a file as a 64-bit value (0 if it does not exist).
 unsigned long long FileStamp(const std::wstring& path);
+
+// Creates user_words.tsv with a help header if missing, then opens it in Notepad.
+void OpenUserWordsFile();
+// Opens %APPDATA%\Zhuin in Explorer.
+void OpenUserDataFolder();
