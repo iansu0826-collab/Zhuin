@@ -16,8 +16,9 @@
 | 使用者學習（選字後提高該詞與前後文權重，可存檔） | ✅ 初版 |
 | 語料訓練 CLI（`zhuin train`），輸出 TSV 與二進位 `model.bin`（載入時優先使用） | ✅ |
 | 評測 CLI（`zhuin eval`）：句準確率、字準確率、每百字選字次數 | ✅ |
-| 真實資料管線（教育部辭典／維基／維基新聞）與基線評測 | ✅ 見 [docs/BASELINE.md](docs/BASELINE.md)：bigram v0 為每百字選字 6.57 次；trigram＋KN 降到 4.67 次（top1 句準確率 63.5%） |
-| 更好的斷詞、更多語料、神經網路重排、模糊音 | ⏳ |
+| 真實資料管線（教育部辭典／維基／維基新聞）與基線評測 | ✅ 見 [docs/BASELINE.md](docs/BASELINE.md)：bigram v0 為每百字選字 6.57 次；trigram＋KN 降到 4.67 次，再加 jieba 斷詞為 4.52 次（top1 句準確率 64.3%） |
+| jieba 斷詞前處理（`tools/segment_corpus.py`） | ✅ |
+| 擴大詞庫與語料、神經網路重排、模糊音 | ⏳ |
 | Windows TSF 殼、候選字視窗、安裝程式 | ⏳ |
 
 ## 使用

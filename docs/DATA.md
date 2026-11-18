@@ -29,14 +29,19 @@ python3 tools/prepare_corpus.py --s2t --heldout-every 200 --heldout-out data/bui
 # 3. 以 held-out 產生評測集（pypinyin 讀音有雜訊，建議抽查）
 python3 tools/make_testset.py data/build/heldout.txt > data/build/test_all.tsv
 shuf -n 3000 data/build/test_all.tsv > data/build/test.tsv
-# 4. 訓練與評測
-target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus.txt --out model --trigram-min 2   # 1=不剪除(模型較大、略準)
+# 3b. jieba 斷詞（效果較好；詞庫最大匹配也可，但略差）
+curl -o data/raw/dict.txt.big https://raw.githubusercontent.com/fxsjy/jieba/master/extra_dict/dict.txt.big
+pip install jieba   # 若 setup.py 建置失敗，可下載 sdist 解壓後用 PYTHONPATH 指向（純 Python）
+python3 tools/segment_corpus.py --dict data/raw/dict.txt.big --lexicon data/build/lexicon.tsv \
+    data/build/corpus.txt > data/build/corpus_seg.txt
+# 4. 訓練與評測（--corpus 可換成斷詞後的 corpus_seg.txt）
+target/release/zhuin train --lexicon data/build/lexicon.tsv --corpus data/build/corpus_seg.txt --out model --trigram-min 2   # 1=不剪除(模型較大、略準)
 target/release/zhuin eval  --model model --test data/build/test.tsv --verbose
 target/release/zhuin eval  --model model --test data/build/test.tsv --order 2   # bigram 對照
 ```
 
 ## 已知限制（之後要改進）
 
-- 斷詞用詞庫最大匹配，品質有限；可改用 jieba 等先斷詞，再以空格分隔詞餵給 `train`（含空格的行會被視為已斷詞）。
+- 斷詞：訓練時若行內含空格即視為已斷詞（`tools/segment_corpus.py` 產出）；否則用詞庫最大匹配。
 - 多音詞的各讀音以平均分攤語料次數；要正確分配需「帶讀音標註」的語料。
 - 詞庫不含新詞與專有名詞，需從語料或使用者詞典補充。

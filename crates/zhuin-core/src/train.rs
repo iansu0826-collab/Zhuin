@@ -11,8 +11,9 @@ fn is_cjk(c: char) -> bool {
 
 /// Train from a plain-text corpus (one paragraph/sentence per line).
 ///
-/// A line containing ASCII spaces is treated as already word-segmented;
-/// otherwise greedy maximum matching against the lexicon is used. Any
+/// A line containing ASCII spaces is treated as already word-segmented
+/// (e.g. by `tools/segment_corpus.py`); otherwise greedy maximum matching
+/// against the lexicon is used. Any
 /// non-CJK character ends a clause. Lexicon counts are updated in place.
 pub fn train<R: BufRead>(lex: &mut Lexicon, corpus: R) -> io::Result<Lm> {
     train_with(lex, corpus, 1.0)
@@ -39,11 +40,24 @@ pub fn train_with<R: BufRead>(lex: &mut Lexicon, corpus: R, min_tri: f32) -> io:
             continue;
         }
         if line.contains(' ') {
-            let toks: Vec<u32> = line
-                .split_whitespace()
-                .map(|t| lex.word_id(t).filter(|&id| id > UNK).unwrap_or(UNK))
-                .collect();
-            handle_clause(toks);
+            // Pre-segmented: any token with a non-CJK character ends the
+            // clause; tokens missing from the lexicon are re-segmented by
+            // maximum matching so their known sub-words still count.
+            let mut toks: Vec<u32> = Vec::new();
+            for t in line.split_whitespace() {
+                if !t.chars().all(is_cjk) {
+                    if !toks.is_empty() {
+                        handle_clause(std::mem::take(&mut toks));
+                    }
+                } else if let Some(id) = lex.word_id(t).filter(|&id| id > UNK && lex.has_entries(id)) {
+                    toks.push(id);
+                } else {
+                    toks.extend(lex.segment(t));
+                }
+            }
+            if !toks.is_empty() {
+                handle_clause(toks);
+            }
         } else {
             let mut clause = String::new();
             for c in line.chars().chain(std::iter::once('\n')) {
