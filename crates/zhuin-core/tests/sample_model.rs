@@ -51,3 +51,15 @@ fn unknown_syllable_falls_back_to_bopomofo() {
     assert!(c.text.starts_with('我'));
     assert!(c.text.contains("ㄌㄩㄝˋ"));
 }
+
+#[test]
+fn presegmented_corpus_matches_plain_on_sample() {
+    // The same sentences, pre-segmented by spaces, must train and decode too.
+    let mut lex = Lexicon::new();
+    lex.load_tsv(BufReader::new(File::open(sample("lexicon.tsv")).unwrap())).unwrap();
+    let seg = "我們 一起 去 吃飯\n這 是 一個 測試\n他 喜歡 看 電影 ， 明天 要 上班\n";
+    let lm = train::train(&mut lex, seg.as_bytes()).unwrap();
+    let engine = Engine::new(lex, lm);
+    let r = zhuin_core::bopomofo::parse_reading("ㄓㄜˋ ㄕˋ ㄧˊ ㄍㄜˋ ㄘㄜˋ ㄕˋ");
+    assert_eq!(engine.convert(&r, 1)[0].text, "這是一個測試");
+}

@@ -55,6 +55,10 @@ impl Lexicon {
     pub fn word_id(&self, s: &str) -> Option<u32> {
         self.string_ids.get(s).copied()
     }
+    /// True if `id` has at least one reading (is a real vocabulary word).
+    pub fn has_entries(&self, id: u32) -> bool {
+        !self.word_entries[id as usize].is_empty()
+    }
     pub fn word_str(&self, id: u32) -> &str {
         &self.strings[id as usize]
     }
