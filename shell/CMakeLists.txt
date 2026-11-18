@@ -4,6 +4,11 @@ project(zhuin_tip CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# Static CRT: the IME is injected into arbitrary processes and must not require the VC++ Redistributable.
+if(MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
 add_library(zhuin_tip SHARED
   src/dllmain.cpp
   src/register.cpp

@@ -35,6 +35,17 @@ jobs:
           Copy-Item target/i686-pc-windows-msvc/release/zhuin_ffi.dll dist/x86/
           Copy-Item shell/scripts/*.ps1 dist/
           Get-ChildItem -Recurse dist | Select-Object FullName, Length
+      - name: Developer tools (dumpbin)
+        uses: ilammy/msvc-dev-cmd@v1
+      - name: Show DLL dependencies (must be system DLLs only)
+        shell: pwsh
+        run: |
+          foreach ($f in 'dist/x64/zhuin_tip.dll','dist/x64/zhuin_ffi.dll','dist/x86/zhuin_tip.dll','dist/x86/zhuin_ffi.dll') {
+            Write-Host "=== $f"
+            $deps = dumpbin /dependents $f | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
+            $deps
+            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$f depends on the VC++ runtime" }
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: zhuin-windows
