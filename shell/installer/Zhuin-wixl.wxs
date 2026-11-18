@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Zhuin MSI for wixl (msitools, runs on Linux). Same product/upgrade code and layout as Zhuin.wxs (WiX v4),
+  so either installer upgrades the other. wixl 0.103 crashes on non-ASCII Product/Feature/Shortcut
+  names, so those are in English here (descriptions and messages may be Chinese). Build with installer/build-msi-linux.sh.
+  Preprocessor variables: Version, DistDir (contains x64/ x86/), ModelDir (contains model.bin), SrcDir (this folder).
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Zhuin Bopomofo IME" Manufacturer="Zhuin" Version="$(var.Version)"
+           UpgradeCode="6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10" Language="1028" Codepage="65001">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" Description="Zhuin 注音輸入法" />
+    <MajorUpgrade DowngradeErrorMessage="已安裝較新版本的 Zhuin，無法安裝舊版。" />
+    <Media Id="1" Cabinet="zhuin.cab" EmbedCab="yes" />
+
+    <Icon Id="ZhuinIcon" SourceFile="$(var.SrcDir)/../res/zhuin.ico" />
+    <Property Id="ARPPRODUCTICON" Value="ZhuinIcon" />
+    <!-- Do not let Restart Manager close applications that have the IME loaded; replace files at restart. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Zhuin">
+          <Directory Id="X64DIR" Name="x64">
+            <Component Id="TipX64" Guid="*" Win64="yes">
+              <File Id="TipX64Dll" Source="$(var.DistDir)/x64/zhuin_tip.dll" KeyPath="yes" />
+            </Component>
+            <Component Id="FfiX64" Guid="*" Win64="yes">
+              <File Id="FfiX64Dll" Source="$(var.DistDir)/x64/zhuin_ffi.dll" KeyPath="yes" />
+            </Component>
+            <Component Id="SettingsExe" Guid="*" Win64="yes">
+              <File Id="SettingsExeFile" Source="$(var.DistDir)/x64/zhuin_settings.exe" KeyPath="yes" />
+            </Component>
+          </Directory>
+          <Directory Id="X86DIR" Name="x86">
+            <Component Id="TipX86" Guid="*" Win64="no">
+              <File Id="TipX86Dll" Source="$(var.DistDir)/x86/zhuin_tip.dll" KeyPath="yes" />
+            </Component>
+            <Component Id="FfiX86" Guid="*" Win64="no">
+              <File Id="FfiX86Dll" Source="$(var.DistDir)/x86/zhuin_ffi.dll" KeyPath="yes" />
+            </Component>
+          </Directory>
+          <Directory Id="MODELDIR" Name="model">
+            <Component Id="ModelBin" Guid="*" Win64="yes">
+              <File Id="ModelBinFile" Source="$(var.ModelDir)/model.bin" KeyPath="yes" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Directory Id="StartMenuDir" Name="Zhuin">
+          <Component Id="StartMenuShortcut" Guid="*" Win64="yes">
+            <Shortcut Id="SettingsShortcut" Name="Zhuin Settings" Target="[X64DIR]zhuin_settings.exe" WorkingDirectory="X64DIR" />
+            <RemoveFolder Id="RemoveStartMenuDir" On="uninstall" />
+            <RegistryValue Root="HKCU" Key="Software\Zhuin" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="Main" Title="Zhuin" Level="1">
+      <ComponentRef Id="TipX64" />
+      <ComponentRef Id="FfiX64" />
+      <ComponentRef Id="SettingsExe" />
+      <ComponentRef Id="TipX86" />
+      <ComponentRef Id="FfiX86" />
+      <ComponentRef Id="ModelBin" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <!-- Register / unregister the COM server and TSF profile: regsvr32 calls DllRegisterServer.
+         wixl has no "Directory + ExeCommand" actions, so the regsvr32 paths go through properties. -->
+    <CustomAction Id="SetRegsvr64" Property="REGSVR64" Value="[System64Folder]regsvr32.exe" />
+    <CustomAction Id="SetRegsvr32" Property="REGSVR32" Value="[SystemFolder]regsvr32.exe" />
+    <CustomAction Id="RegTip64" Property="REGSVR64" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="/s &quot;[X64DIR]zhuin_tip.dll&quot;" />
+    <CustomAction Id="RegTip86" Property="REGSVR32" Execute="deferred" Impersonate="no" Return="check"
+                  ExeCommand="/s &quot;[X86DIR]zhuin_tip.dll&quot;" />
+    <CustomAction Id="UnregTip64" Property="REGSVR64" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="/s /u &quot;[X64DIR]zhuin_tip.dll&quot;" />
+    <CustomAction Id="UnregTip86" Property="REGSVR32" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="/s /u &quot;[X86DIR]zhuin_tip.dll&quot;" />
+
+    <InstallExecuteSequence>
+      <!-- Explicit sequence numbers: wixl resolves Before=/After= against standard actions incorrectly.
+           Deferred actions must sit between InstallInitialize (1500) and InstallFinalize (6600).
+           RemoveFiles = 3500, InstallFiles = 4000. -->
+      <Custom Action="SetRegsvr64" Sequence="1010" />
+      <Custom Action="SetRegsvr32" Sequence="1011" />
+      <Custom Action="UnregTip64" Sequence="3490">REMOVE="ALL"</Custom>
+      <Custom Action="UnregTip86" Sequence="3491">REMOVE="ALL"</Custom>
+      <Custom Action="RegTip64" Sequence="4010">NOT REMOVE</Custom>
+      <Custom Action="RegTip86" Sequence="4011">NOT REMOVE</Custom>
+    </InstallExecuteSequence>
+  </Product>
+</Wix>

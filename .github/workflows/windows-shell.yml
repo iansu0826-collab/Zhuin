@@ -6,6 +6,9 @@ on:
     paths: ['shell/**', 'crates/**', 'Cargo.toml', '.github/workflows/windows-shell.yml']
   workflow_dispatch:
 
+permissions:
+  contents: write   # the build job publishes the compiled binaries to the windows-build branch
+
 jobs:
   build:
     runs-on: windows-latest
@@ -70,3 +73,59 @@ jobs:
         with:
           name: zhuin-windows
           path: dist
+      - name: Publish binaries to the windows-build branch (so MSIs can also be built on Linux)
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'windows-build'
+          New-Item -ItemType Directory -Force "$out/x64", "$out/x86" | Out-Null
+          Copy-Item dist/x64/*.dll, dist/x64/*.exe "$out/x64/"
+          Copy-Item dist/x86/*.dll "$out/x86/"
+          "source commit: $env:GITHUB_SHA`nsource branch: $env:GITHUB_REF_NAME`nrun: $env:GITHUB_RUN_ID" | Set-Content "$out/BUILD_INFO.txt"
+          Set-Location $out
+          git init -q -b windows-build
+          git config user.name 'github-actions'
+          git config user.email 'github-actions@users.noreply.github.com'
+          git add -A
+          git commit -q -m "Windows binaries for $env:GITHUB_SHA"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" windows-build
+
+  # MSI built on Linux with wixl (same layout as Zhuin.wxs), then installed and tested on Windows.
+  wixl-msi:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zhuin-windows
+          path: dist
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q wixl msitools
+      - name: Sample model
+        run: |
+          cargo build --release -p zhuin-cli
+          target/release/zhuin train --lexicon data/sample/lexicon.tsv --corpus data/sample/corpus.txt --out build/samplemodel
+      - name: Build MSI with wixl
+        run: |
+          shell/installer/build-msi-linux.sh dist build/samplemodel "0.4.$GITHUB_RUN_NUMBER" Zhuin-wixl-sample.msi
+          msiinfo export Zhuin-wixl-sample.msi InstallExecuteSequence | sort -t$'\t' -k3 -n
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zhuin-wixl-sample-msi
+          path: Zhuin-wixl-sample.msi
+          retention-days: 7
+
+  wixl-smoke:
+    needs: wixl-msi
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zhuin-wixl-sample-msi
+          path: msi
+      - name: Install / smoke test / uninstall the wixl-built MSI
+        shell: pwsh
+        run: ./shell/installer/smoke-test.ps1 -Msi msi/Zhuin-wixl-sample.msi
+
