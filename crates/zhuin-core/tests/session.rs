@@ -1,0 +1,260 @@
+use std::fs::File;
+use std::io::BufReader;
+use std::path::PathBuf;
+use zhuin_core::session::Options;
+use zhuin_core::{train, Engine, Key, Lexicon, Session};
+
+fn sample(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/sample").join(name)
+}
+
+fn engine() -> Engine {
+    let mut lex = Lexicon::new();
+    lex.load_tsv(BufReader::new(File::open(sample("lexicon.tsv")).unwrap())).unwrap();
+    let lm = train::train(&mut lex, BufReader::new(File::open(sample("corpus.txt")).unwrap())).unwrap();
+    Engine::new(lex, lm)
+}
+
+fn typ(s: &mut Session, e: &mut Engine, keys: &str) {
+    for c in keys.chars() {
+        s.handle_key(e, Key::Char(c), false);
+    }
+}
+
+#[test]
+fn typing_shows_converted_sentence_and_commits() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3cl3"); // 你好 = ㄋㄧˇ ㄏㄠˇ
+    assert!(s.is_composing());
+    assert_eq!(s.preedit(), "你好");
+    assert_eq!(s.cursor_utf16(), 2);
+    assert!(s.handle_key(&mut e, Key::Enter, false));
+    assert_eq!(s.take_commit(), "你好");
+    assert!(!s.is_composing());
+}
+
+#[test]
+fn pending_syllable_is_shown_as_bopomofo() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3c");
+    assert_eq!(s.preedit(), "你ㄏ");
+    assert_eq!(s.cursor_utf16(), 2);
+}
+
+#[test]
+fn space_is_first_tone_then_opens_candidates() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "w8 "); // 他 ㄊㄚ + space(first tone)
+    assert_eq!(s.preedit(), "他");
+    assert!(!s.is_choosing());
+    s.handle_key(&mut e, Key::Char(' '), false); // nothing pending -> candidates
+    assert!(s.is_choosing());
+}
+
+#[test]
+fn idle_keys_are_not_handled() {
+    let (mut e, mut s) = (engine(), Session::new());
+    assert!(!s.handle_key(&mut e, Key::Char(' '), false));
+    assert!(!s.handle_key(&mut e, Key::Enter, false));
+    assert!(!s.handle_key(&mut e, Key::Char('a'), true)); // Shift+A
+    assert!(!s.handle_key(&mut e, Key::Backspace, false));
+    assert!(!s.is_composing());
+}
+
+#[test]
+fn chinese_punctuation_idle_and_composing() {
+    let (mut e, mut s) = (engine(), Session::new());
+    assert!(s.handle_key(&mut e, Key::Char(','), true)); // Shift+, = ，
+    assert_eq!(s.take_commit(), "，");
+    typ(&mut s, &mut e, "su3cl3");
+    assert!(s.handle_key(&mut e, Key::Char('.'), true)); // Shift+. = 。 commits with the sentence
+    assert_eq!(s.take_commit(), "你好。");
+    assert!(!s.is_composing());
+
+    s.set_options(Options { commit_on_punct: false, ..Options::default() });
+    typ(&mut s, &mut e, "su3");
+    s.handle_key(&mut e, Key::Char('/'), true); // ？ stays in the buffer
+    assert_eq!(s.preedit(), "你？");
+    typ(&mut s, &mut e, "cl3");
+    assert_eq!(s.preedit(), "你？好");
+}
+
+#[test]
+fn punctuation_off_passes_keys_through() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { chinese_punct: false, ..Options::default() });
+    assert!(!s.handle_key(&mut e, Key::Char(','), true));
+    typ(&mut s, &mut e, "su3");
+    assert!(!s.handle_key(&mut e, Key::Char(','), true));
+    assert_eq!(s.take_commit(), "你"); // composition committed before the key passes
+}
+
+#[test]
+fn cursor_movement_and_editing() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3cl3"); // 你好
+    s.handle_key(&mut e, Key::Left, false);
+    assert_eq!(s.cursor_utf16(), 1);
+    s.handle_key(&mut e, Key::Backspace, false); // delete 你
+    assert_eq!(s.preedit(), "好");
+    assert_eq!(s.cursor_utf16(), 0);
+    typ(&mut s, &mut e, "g4"); // insert ㄕˋ at the cursor, before 好
+    assert_eq!(s.cursor_utf16(), 1);
+    assert!(s.preedit().ends_with('好'));
+    s.handle_key(&mut e, Key::End, false);
+    assert_eq!(s.cursor_utf16(), s.preedit().encode_utf16().count());
+    s.handle_key(&mut e, Key::Home, false);
+    s.handle_key(&mut e, Key::Delete, false);
+    assert_eq!(s.preedit(), "好");
+    s.handle_key(&mut e, Key::Esc, false);
+    assert!(!s.is_composing());
+    assert_eq!(s.take_commit(), "");
+}
+
+#[test]
+fn backspace_edits_pending_keys_first() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3c");
+    s.handle_key(&mut e, Key::Backspace, false); // removes the pending ㄏ, keeps 你
+    assert_eq!(s.preedit(), "你");
+    s.handle_key(&mut e, Key::Backspace, false);
+    assert!(!s.is_composing());
+}
+
+#[test]
+fn choose_a_word_for_the_syllable_at_the_cursor() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "g4"); // ㄕˋ: 是/事/市/式/試
+    let first = s.preedit().to_string();
+    s.handle_key(&mut e, Key::Down, false);
+    assert!(s.is_choosing());
+    let cands: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.to_string()).collect();
+    assert!(cands.len() >= 4, "{cands:?}");
+    let pick = cands.iter().position(|t| *t != first).unwrap();
+    let label = s.page_candidates()[pick].0;
+    s.handle_key(&mut e, Key::Char(label), false);
+    assert!(!s.is_choosing());
+    assert_eq!(s.preedit(), cands[pick]);
+    assert_ne!(s.preedit(), first);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), cands[pick]);
+}
+
+#[test]
+fn pin_survives_cursor_moves_but_not_edits() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "g4g4"); // two ㄕˋ
+    s.handle_key(&mut e, Key::Home, false);
+    s.handle_key(&mut e, Key::Down, false);
+    let cands: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.to_string()).collect();
+    let before = s.preedit().to_string();
+    let idx = cands.iter().position(|t| t.chars().count() == 1 && !before.starts_with(t.as_str())).unwrap();
+    s.handle_key(&mut e, Key::Char(s.page_candidates()[idx].0), false);
+    let pinned = s.preedit().to_string();
+    assert!(pinned.starts_with(&cands[idx]));
+    s.handle_key(&mut e, Key::Right, false);
+    s.handle_key(&mut e, Key::Left, false);
+    assert_eq!(s.preedit(), pinned);
+    typ(&mut s, &mut e, "g4"); // an edit resets pins
+    assert_eq!(s.preedit().chars().count(), 3);
+}
+
+#[test]
+fn paging_and_selection_keys() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { select_keys: "asd".chars().collect(), per_page: 3, ..Options::default() });
+    typ(&mut s, &mut e, "g4");
+    s.handle_key(&mut e, Key::Down, false);
+    assert_eq!(s.page_candidates().len(), 3);
+    assert_eq!(s.page_candidates()[0].0, 'a');
+    assert!(s.page_count() >= 2);
+    let page0: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.to_string()).collect();
+    s.handle_key(&mut e, Key::PageDown, false);
+    assert_eq!(s.page(), 1);
+    let page1: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.to_string()).collect();
+    assert_ne!(page0, page1);
+    s.handle_key(&mut e, Key::PageUp, false);
+    assert_eq!(s.page(), 0);
+    s.handle_key(&mut e, Key::Down, false);
+    assert_eq!(s.selected(), 1);
+    s.handle_key(&mut e, Key::Enter, false); // highlighted row
+    assert_eq!(s.preedit(), page0[1]);
+}
+
+#[test]
+fn esc_closes_candidates_first() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "g4");
+    s.handle_key(&mut e, Key::Down, false);
+    s.handle_key(&mut e, Key::Esc, false);
+    assert!(!s.is_choosing());
+    assert!(s.is_composing());
+}
+
+#[test]
+fn typing_while_choosing_closes_the_list_and_continues() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { select_keys: "asd".chars().collect(), per_page: 3, ..Options::default() });
+    typ(&mut s, &mut e, "g4");
+    s.handle_key(&mut e, Key::Down, false);
+    s.handle_key(&mut e, Key::Char('u'), false); // not a select key: closes list, starts ㄧ
+    assert!(!s.is_choosing());
+    assert!(s.preedit().ends_with('ㄧ'));
+}
+
+#[test]
+fn light_tone_prefix_syllable() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "7a8"); // ˙ㄇㄚ = 嗎
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "嗎");
+}
+
+#[test]
+fn unknown_syllable_falls_back_to_bopomofo_and_has_no_candidates() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "xm4"); // ㄌㄩˋ not in the sample lexicon
+    assert!(s.preedit().contains('ㄌ'));
+    s.handle_key(&mut e, Key::Down, false);
+    assert!(!s.is_choosing());
+}
+
+#[test]
+fn commit_teaches_the_engine() {
+    let (mut e, mut s) = (engine(), Session::new());
+    for _ in 0..30 {
+        typ(&mut s, &mut e, "g4");
+        s.handle_key(&mut e, Key::Down, false);
+        let idx = s.page_candidates().iter().position(|(_, t)| *t == "市").unwrap();
+        let label = s.page_candidates()[idx].0;
+        s.handle_key(&mut e, Key::Char(label), false);
+        s.handle_key(&mut e, Key::Enter, false);
+        s.take_commit();
+    }
+    typ(&mut s, &mut e, "g4");
+    assert_eq!(s.preedit(), "市");
+}
+
+#[test]
+fn user_words_with_auto_reading() {
+    let mut e = engine();
+    // 愛台 is not in the lexicon; its reading is derived from 愛 + 台.
+    let (added, rejected) = e.load_user_words("愛台\n# comment\n\n灣台\tㄨㄢ ㄊㄞˊ\t50000\n未知字Z\n".as_bytes()).unwrap();
+    assert_eq!((added, rejected), (2, 1));
+    // reload skips lines already loaded
+    assert_eq!(e.load_user_words("愛台\n".as_bytes()).unwrap(), (0, 0));
+    let mut s = Session::new();
+    typ(&mut s, &mut e, "94w96"); // ㄞˋ ㄊㄞˊ
+    assert_eq!(s.preedit(), "愛台");
+    s.handle_key(&mut e, Key::Esc, false);
+    typ(&mut s, &mut e, "j0 w96"); // ㄨㄢ ㄊㄞˊ -> user word 灣台
+    assert_eq!(s.preedit(), "灣台");
+}
+
+#[test]
+fn max_items_is_enforced() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { max_items: 3, ..Options::default() });
+    typ(&mut s, &mut e, "g4g4g4g4g4");
+    assert_eq!(s.preedit().chars().count(), 3);
+}

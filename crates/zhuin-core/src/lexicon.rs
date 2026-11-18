@@ -171,6 +171,28 @@ impl Lexicon {
         Ok(())
     }
 
+    /// Reading for `word`: the whole word's most frequent reading if known,
+    /// otherwise the concatenation of each character's most frequent reading.
+    pub fn auto_reading(&self, word: &str) -> Option<Vec<Syllable>> {
+        let best = |w: &str| -> Option<Vec<Syllable>> {
+            let id = self.word_id(w)?;
+            self.word_entries[id as usize]
+                .iter()
+                .map(|&e| &self.entries[e as usize])
+                .max_by(|a, b| a.count.total_cmp(&b.count))
+                .map(|e| e.reading.clone())
+        };
+        if let Some(r) = best(word) {
+            return Some(r);
+        }
+        let mut out = Vec::new();
+        for c in word.chars() {
+            let r = best(&c.to_string())?;
+            out.extend(r);
+        }
+        if out.is_empty() { None } else { Some(out) }
+    }
+
     /// Greedy forward-maximum-match segmentation of `text` into word ids
     /// (`UNK` for characters that start no known word).
     pub fn segment(&self, text: &str) -> Vec<u32> {
