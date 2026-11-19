@@ -255,6 +255,35 @@ fn split_syllable_keys(keys: &str) -> Vec<String> {
     out
 }
 
+/// A tone key typed at the end of an English word: if the keys just before it spell one Chinese
+/// syllable with that tone (release + 2jo4 = release對), return where those keys start. The
+/// longest such run wins. A single letter key is not enough (mp3, gpt4 stay English); a single
+/// non-letter key is (iPhone + -4 = iPhone二).
+fn trailing_syllable_start(eng: &Engine, word: &str, tone: char) -> Option<usize> {
+    let mut best = None;
+    for (i, _) in word.char_indices().rev() {
+        if i == 0 {
+            break; // the whole word would be Chinese: keep it as typed
+        }
+        let suffix = &word[i..];
+        if !suffix.chars().all(|c| dachen_key(c).is_some() && !is_terminator(c) && c != '7') {
+            break;
+        }
+        let keys = format!("{suffix}{tone}");
+        let syl = parse_stream(&keys_to_bopomofo(&keys), 0);
+        let [one] = syl.as_slice() else { continue };
+        let single_letter = suffix.len() == 1 && suffix.chars().all(|c| c.is_ascii_alphabetic());
+        let real = eng.lex.lookup(&[one.toneless().raw()]).iter().any(|&id| {
+            let e = eng.lex.entry(id);
+            !e.is_alias() && e.reading.first().map(|r| r.tone()) == Some(one.tone())
+        });
+        if real && !single_letter {
+            best = Some(i);
+        }
+    }
+    best
+}
+
 /// The character a US-layout key produces with Shift.
 fn shifted(c: char) -> char {
     match c {
@@ -728,6 +757,28 @@ impl Session {
             Key::Char('`') if !shift => {
                 self.eng_item = None;
                 None
+            }
+            Key::Char(c) if !shift && self.opts.mixed_english && matches!(c, '3' | '4' | '6' | '7') => {
+                // Chinese typed straight after an English word: its syllable ends with a tone key.
+                let split = match self.items.get(i) {
+                    Some(Item::Eng(t)) => trailing_syllable_start(eng, t, c).map(|at| (at, t.clone())),
+                    _ => None,
+                };
+                match split {
+                    Some((at, word)) => {
+                        self.items[i] = Item::Eng(word[..at].to_string());
+                        self.eng_item = None;
+                        self.pins_insert(self.cursor);
+                        self.items.insert(self.cursor, Item::Syl(format!("{}{}", &word[at..], c)));
+                        self.cursor += 1;
+                    }
+                    None => {
+                        if let Some(Item::Eng(t)) = self.items.get_mut(i) {
+                            t.push(c);
+                        }
+                    }
+                }
+                Some(true)
             }
             Key::Char(c) => {
                 if let Some(Item::Eng(t)) = self.items.get_mut(i) {
