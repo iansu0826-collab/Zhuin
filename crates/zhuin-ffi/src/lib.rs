@@ -58,6 +58,9 @@ pub unsafe extern "C" fn zhuin_open(model_dir: *const c_char, user_file: *const 
         if let Some(f) = user_file.as_ref().and_then(|p| std::fs::File::open(p.with_file_name("picks.tsv")).ok()) {
             let _ = engine.load_picks(BufReader::new(f));
         }
+        if let Some(f) = user_file.as_ref().and_then(|p| std::fs::File::open(p.with_file_name("last_choice.tsv")).ok()) {
+            let _ = engine.load_last_choices(BufReader::new(f));
+        }
         let mut e = ZhuinEngine { engine, user_file, user_words };
         load_words(&mut e);
         Box::into_raw(Box::new(e))
@@ -241,9 +244,11 @@ fn append(path: &std::path::Path, text: &str) {
 fn persist(eng: &mut ZhuinEngine) {
     let lines = eng.engine.take_unsaved_user_lines();
     let picks = eng.engine.take_unsaved_picks();
+    let last = eng.engine.take_unsaved_last_choices();
     if let Some(p) = eng.user_file.clone() {
         append(&p, &lines);
         append(&p.with_file_name("picks.tsv"), &picks);
+        append(&p.with_file_name("last_choice.tsv"), &last);
     }
 }
 
@@ -751,6 +756,7 @@ mod tests {
             zhuin_session_key(s, ZHUIN_KEY_ENTER, 0);
             zhuin_session_commit(s);
             assert_eq!(std::fs::read_to_string(user.with_file_name("picks.tsv")).unwrap().lines().count(), 1);
+            assert_eq!(std::fs::read_to_string(user.with_file_name("last_choice.tsv")).unwrap().lines().count(), 1);
             zhuin_set_learning(e, 0);
             type_keys(s, "g4");
             zhuin_session_key(s, ZHUIN_KEY_DOWN, 0);

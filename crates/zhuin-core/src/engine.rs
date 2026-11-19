@@ -93,12 +93,15 @@ pub struct Engine {
     /// How often the user picked each candidate text from the list (for ordering).
     picks: HashMap<String, u32>,
     unsaved_picks: Vec<String>,
+    /// Last character the user chose for a single syllable (keyed by the syllable as typed).
+    last_choice: HashMap<u16, String>,
+    unsaved_last_choice: Vec<(u16, String)>,
     learning: bool,
 }
 
 impl Engine {
     pub fn new(lex: Lexicon, lm: Lm) -> Self {
-        Engine { lex, lm, opts: Options::default(), user_log: Vec::new(), user_saved: 0, user_words_seen: HashSet::new(), picks: HashMap::new(), unsaved_picks: Vec::new(), learning: true }
+        Engine { lex, lm, opts: Options::default(), user_log: Vec::new(), user_saved: 0, user_words_seen: HashSet::new(), picks: HashMap::new(), unsaved_picks: Vec::new(), last_choice: HashMap::new(), unsaved_last_choice: Vec::new(), learning: true }
     }
 
     fn build_nodes(&self, input: &[Syllable]) -> Vec<Node> {
@@ -369,6 +372,44 @@ impl Engine {
     pub fn pick_bonus(&self, text: &str) -> f64 {
         3.0 * (1.0 + self.pick_count(text) as f64).ln()
     }
+    /// The user chose `text` for the single syllable `syl` and committed it: next time that
+    /// syllable is typed alone, `text` is the default.
+    pub fn record_last_choice(&mut self, syl: Syllable, text: &str) {
+        if !self.learning {
+            return;
+        }
+        self.last_choice.insert(syl.raw(), text.to_string());
+        self.unsaved_last_choice.push((syl.raw(), text.to_string()));
+    }
+    pub fn last_choice(&self, syl: Syllable) -> Option<&str> {
+        if !self.learning {
+            return None;
+        }
+        self.last_choice.get(&syl.raw()).map(|s| s.as_str())
+    }
+    /// New last-choice records as `syllable<TAB>text` lines (syllable = packed number); marks them saved.
+    pub fn take_unsaved_last_choices(&mut self) -> String {
+        let mut out = String::new();
+        for (k, t) in self.unsaved_last_choice.drain(..) {
+            out.push_str(&format!("{}\t{}\n", k, t));
+        }
+        out
+    }
+    /// Load last-choice records; later lines win.
+    pub fn load_last_choices<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
+        let mut n = 0;
+        for line in r.lines() {
+            let line = line?;
+            if let Some((k, t)) = line.trim_end_matches(['\r', '\n']).split_once('\t') {
+                if let (Ok(k), false) = (k.parse::<u16>(), t.is_empty()) {
+                    self.last_choice.insert(k, t.to_string());
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
     /// New picks as lines to append to the picks file; marks them saved.
     pub fn take_unsaved_picks(&mut self) -> String {
         let mut out = String::new();
