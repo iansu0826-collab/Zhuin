@@ -515,3 +515,92 @@ fn mouse_click_picks_a_word_candidate() {
     assert!(!s.is_choosing());
     assert_eq!(s.preedit(), cands[2]);
 }
+
+fn open_list(s: &mut Session, e: &mut Engine, keys: &str) -> Vec<String> {
+    s.reset();
+    typ(s, e, keys);
+    s.handle_key(e, Key::Down, false);
+    s.page_candidates().iter().map(|(_, t)| t.clone()).collect()
+}
+
+fn pick(s: &mut Session, e: &mut Engine, text: &str) {
+    let idx = s.page_candidates().iter().position(|(_, t)| t == text).unwrap();
+    s.select_row(e, idx);
+}
+
+#[test]
+fn picked_candidates_move_up() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { emoji: false, ..Options::default() });
+    let before = open_list(&mut s, &mut e, "g4"); // ㄕˋ: 是 事 市 式 試
+    let target = before.last().unwrap().clone();
+    assert_ne!(before[0], target);
+    for _ in 0..3 {
+        open_list(&mut s, &mut e, "g4");
+        pick(&mut s, &mut e, &target);
+    }
+    let after = open_list(&mut s, &mut e, "g4");
+    assert_eq!(after[0], target, "{before:?} -> {after:?}");
+}
+
+#[test]
+fn learning_off_ignores_and_records_nothing() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { emoji: false, ..Options::default() });
+    let before = open_list(&mut s, &mut e, "g4");
+    let target = before.last().unwrap().clone();
+    for _ in 0..3 {
+        open_list(&mut s, &mut e, "g4");
+        pick(&mut s, &mut e, &target);
+    }
+    e.set_learning(false);
+    assert_eq!(open_list(&mut s, &mut e, "g4"), before); // learned order is ignored
+    open_list(&mut s, &mut e, "g4");
+    pick(&mut s, &mut e, &before[1]);
+    assert_eq!(e.take_unsaved_picks().lines().count(), 3); // only the 3 picks made while learning
+    e.set_learning(true);
+    assert_eq!(open_list(&mut s, &mut e, "g4")[0], target); // and it comes back
+}
+
+#[test]
+fn emoji_for_the_word_at_the_cursor_on_the_first_page() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let list = open_list(&mut s, &mut e, "su3cl3"); // 你好, cursor after 好
+    assert!(list.contains(&"👍".to_string()), "{list:?}");
+    assert!(list.iter().position(|t| t == "👍").unwrap() >= 1); // under the word candidates
+    pick(&mut s, &mut e, "👍");
+    assert_eq!(s.preedit(), "你👍"); // the emoji replaces the word
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你👍");
+
+    s.set_options(Options { emoji: false, ..Options::default() });
+    let list = open_list(&mut s, &mut e, "su3cl3");
+    assert!(!list.iter().any(|t| t == "👍" || t == "👌"));
+}
+
+#[test]
+fn picked_emoji_move_up() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let list = open_list(&mut s, &mut e, "cl3"); // 好 -> 👍 👌 ...
+    let pos = |l: &Vec<String>, t: &str| l.iter().position(|x| x == t).unwrap();
+    assert!(pos(&list, "👍") < pos(&list, "👌"));
+    pick(&mut s, &mut e, "👌");
+    let list = open_list(&mut s, &mut e, "cl3");
+    assert!(pos(&list, "👌") < pos(&list, "👍"), "{list:?}");
+}
+
+#[test]
+fn picks_persist_through_the_picks_file() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { emoji: false, ..Options::default() });
+    let before = open_list(&mut s, &mut e, "g4");
+    let target = before.last().unwrap().clone();
+    for _ in 0..3 {
+        open_list(&mut s, &mut e, "g4");
+        pick(&mut s, &mut e, &target);
+    }
+    let saved = e.take_unsaved_picks();
+    let mut e2 = engine();
+    e2.load_picks(saved.as_bytes()).unwrap();
+    assert_eq!(open_list(&mut s, &mut e2, "g4")[0], target);
+}

@@ -50,6 +50,8 @@ pub struct Options {
     pub max_items: usize,
     /// Full-width (true) or half-width (false) punctuation and symbols.
     pub full_width: bool,
+    /// Offer emoji related to the word at the cursor in the candidate list.
+    pub emoji: bool,
 }
 
 impl Default for Options {
@@ -61,6 +63,7 @@ impl Default for Options {
             chinese_punct: true,
             max_items: 40,
             full_width: true,
+            emoji: true,
         }
     }
 }
@@ -364,7 +367,7 @@ impl Session {
         if let Some(ch) = &self.choosing {
             let idx = ch.page * pp + row;
             if idx < ch.cands.len() {
-                self.select(idx);
+                self.select(eng, idx);
             }
             self.refresh(eng);
             return true;
@@ -689,6 +692,10 @@ impl Session {
         let cur_len = seg.end - seg.start;
 
         let mut raw = eng.word_candidates(&run.input, seg.start, (u, v));
+        // Words the user picked before move up (when learning is on).
+        for c in raw.iter_mut() {
+            c.2 += eng.pick_bonus(&c.1);
+        }
         // Current length first, then longer words, then shorter; best score first within each.
         raw.sort_by(|a, b| {
             let rank = |len: usize| if len == cur_len { (0, 0) } else if len > cur_len { (1, usize::MAX - len) } else { (2, usize::MAX - len) };
@@ -700,15 +707,41 @@ impl Session {
             .filter(|(len, text, _)| seen.insert((*len, text.clone())))
             .map(|(len, text, _)| Cand { text, len })
             .collect();
+        let mut cands = cands;
+        if self.opts.emoji {
+            // Emoji for the word at the cursor first, then for the other words of the sentence
+            // (nearest first). They replace the word at the cursor when chosen.
+            let mut order: Vec<usize> = (0..run.best.len()).collect();
+            order.sort_by_key(|&i| (i as isize - k as isize).abs());
+            let mut emojis: Vec<&str> = Vec::new();
+            for i in order {
+                for e in crate::emoji::lookup(&run.best[i].text) {
+                    if !emojis.contains(e) {
+                        emojis.push(e);
+                    }
+                }
+                if emojis.len() >= 6 {
+                    break;
+                }
+            }
+            emojis.truncate(6);
+            // stable: emoji the user picked before come first
+            emojis.sort_by_key(|e| std::cmp::Reverse(eng.pick_count(e)));
+            let at = cands.len().min(5); // shown on the first page, under the best words
+            for (j, e) in emojis.into_iter().enumerate() {
+                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len });
+            }
+        }
         if cands.is_empty() {
             return;
         }
         self.choosing = Some(Choosing { cands, page: 0, sel: 0, first_item: run.first + seg.start });
     }
 
-    fn select(&mut self, idx: usize) {
+    fn select(&mut self, eng: &mut Engine, idx: usize) {
         let Some(ch) = self.choosing.take() else { return };
         let Some(c) = ch.cands.get(idx) else { return };
+        eng.record_pick(&c.text);
         let (start, end) = (ch.first_item, (ch.first_item + c.len).min(self.items.len()));
         self.pins.retain(|p| p.end <= start || end <= p.start);
         self.pins.push(Pin { start, end, text: c.text.clone() });
@@ -728,7 +761,7 @@ impl Session {
                 let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
                 let idx = page * pp + k;
                 if idx < len {
-                    self.select(idx);
+                    self.select(eng, idx);
                 }
                 true
             }
@@ -759,7 +792,7 @@ impl Session {
                 true
             }
             Key::Enter => {
-                self.select(page * pp + sel);
+                self.select(eng, page * pp + sel);
                 true
             }
             Key::Esc => {
