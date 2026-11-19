@@ -606,10 +606,13 @@ impl Session {
                     self.type_key(eng, c);
                     return true;
                 }
-                // Shift+letter while composing starts an English word (capitalised).
+                // Shift+letter while composing starts an English word (capitalised). Keys typed
+                // just before it without a tone belong to the same word (iPhone, eBay): a Chinese
+                // syllable always ends with a tone key or Space.
                 if shift && c.is_ascii_alphabetic() && composing && self.opts.mixed_english {
-                    self.finalize_pending();
-                    self.to_english(c.to_ascii_uppercase().to_string());
+                    let mut word = std::mem::take(&mut self.pending);
+                    word.push(c.to_ascii_uppercase());
+                    self.to_english(word);
                     return true;
                 }
                 // Symbol keys follow the full/half-width mode: full-width ones are typed by us,

@@ -16,7 +16,7 @@ USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
                 [--prior <word freq file> [--prior-weight W]]
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--verbose]
-  zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end)
+  zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
 ";
 
@@ -132,8 +132,10 @@ fn main() -> std::io::Result<()> {
             let mut engine = load_model(Path::new(&req(rest, "--model")))?;
             let keys = req(rest, "--keys");
             let mut s = zhuin_core::Session::new();
+            // An uppercase letter is typed as Shift+letter.
             for c in keys.chars() {
-                s.handle_key(&mut engine, zhuin_core::Key::Char(c), false);
+                let shift = c.is_ascii_uppercase();
+                s.handle_key(&mut engine, zhuin_core::Key::Char(c.to_ascii_lowercase()), shift);
             }
             println!("preedit: {}", s.preedit());
             s.handle_key(&mut engine, zhuin_core::Key::Down, false);
