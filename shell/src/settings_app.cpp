@@ -14,11 +14,11 @@
 namespace {
 
 enum Id {
-  kKeys = 101, kPerPage, kFont, kCommitPunct, kChinesePunct, kStartChinese, kWords, kFolder, kOk, kCancel
+  kKeys = 101, kPerPage, kFont, kCommitPunct, kChinesePunct, kStartChinese, kStartFull, kWords, kFolder, kOk, kCancel
 };
 
 HFONT g_font = nullptr;
-HWND g_keys, g_perPage, g_fontSize, g_commitPunct, g_chinesePunct, g_startChinese;
+HWND g_keys, g_perPage, g_fontSize, g_commitPunct, g_chinesePunct, g_startChinese, g_startFull;
 int g_dpi = 96;
 
 int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -56,6 +56,7 @@ void Load() {
   SendMessageW(g_commitPunct, BM_SETCHECK, s.commitOnPunct ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_chinesePunct, BM_SETCHECK, s.chinesePunct ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_startChinese, BM_SETCHECK, s.startChinese ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(g_startFull, BM_SETCHECK, s.startFullWidth ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 bool Save(HWND hwnd) {
@@ -66,6 +67,7 @@ bool Save(HWND hwnd) {
   s.commitOnPunct = SendMessageW(g_commitPunct, BM_GETCHECK, 0, 0) == BST_CHECKED;
   s.chinesePunct = SendMessageW(g_chinesePunct, BM_GETCHECK, 0, 0) == BST_CHECKED;
   s.startChinese = SendMessageW(g_startChinese, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  s.startFullWidth = SendMessageW(g_startFull, BM_GETCHECK, 0, 0) == BST_CHECKED;
   if (s.perPage > static_cast<int>(s.selectKeys.size())) s.perPage = static_cast<int>(s.selectKeys.size());
   if (!SaveSettings(s)) {
     MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);  // 無法寫入設定檔。
@@ -94,13 +96,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                            BS_AUTOCHECKBOX | WS_TABSTOP, 16, 158, 344, 22, kChinesePunct);
       g_startChinese = Add(hwnd, L"BUTTON", L"預設為中文模式",  // 預設為中文模式
                            BS_AUTOCHECKBOX | WS_TABSTOP, 16, 186, 344, 22, kStartChinese);
+      g_startFull = Add(hwnd, L"BUTTON", L"預設為全形 (Shift+空白 切換)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 214, 344, 22, kStartFull);
 
-      Add(hwnd, L"BUTTON", L"編輯自訂詞彙…", BS_PUSHBUTTON | WS_TABSTOP, 16, 224, 168, 28, kWords);  // 編輯自訂詞彙…
-      Add(hwnd, L"BUTTON", L"開啟使用者資料夾", BS_PUSHBUTTON | WS_TABSTOP, 192, 224, 168, 28, kFolder);  // 開啟使用者資料夾
-      Add(hwnd, L"STATIC", L"設定會在切換視窗後生效。", 0, 16, 266, 344, 20);  // 設定會在切換視窗後生效。
+      Add(hwnd, L"BUTTON", L"編輯自訂詞彙…", BS_PUSHBUTTON | WS_TABSTOP, 16, 252, 168, 28, kWords);  // 編輯自訂詞彙…
+      Add(hwnd, L"BUTTON", L"開啟使用者資料夾", BS_PUSHBUTTON | WS_TABSTOP, 192, 252, 168, 28, kFolder);  // 開啟使用者資料夾
+      Add(hwnd, L"STATIC", L"設定會在切換視窗後生效。", 0, 16, 294, 344, 20);  // 設定會在切換視窗後生效。
 
-      Add(hwnd, L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 192, 300, 80, 28, kOk);      // 確定
-      Add(hwnd, L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 280, 300, 80, 28, kCancel);  // 取消
+      Add(hwnd, L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 192, 328, 80, 28, kOk);      // 確定
+      Add(hwnd, L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 280, 328, 80, 28, kCancel);  // 取消
       Load();
       return 0;
     }
@@ -142,7 +145,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   wc.lpszClassName = L"ZhuinSettings";
   RegisterClassExW(&wc);
 
-  RECT r = {0, 0, S(376), S(344)};
+  RECT r = {0, 0, S(376), S(372)};
   DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
   AdjustWindowRect(&r, style, FALSE);
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Zhuin 注音輸入法 設定", style, CW_USEDEFAULT,

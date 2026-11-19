@@ -10,6 +10,7 @@ struct ZhuinSettings {
   bool commitOnPunct = true;               // typing punctuation also commits the buffer
   bool chinesePunct = true;                // full-width Chinese punctuation
   bool startChinese = true;                // start in Chinese mode
+  bool startFullWidth = true;              // start in full-width mode (punctuation; letters in English mode)
   int fontSize = 14;                       // candidate window font size (pt)
 };
 

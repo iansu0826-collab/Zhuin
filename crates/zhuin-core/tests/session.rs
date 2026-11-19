@@ -111,17 +111,81 @@ fn ctrl_punctuation_while_composing() {
     assert_eq!(s.preedit(), "你？好");
 }
 
+fn half(s: &mut Session) {
+    s.set_options(Options { full_width: false, ..Options::default() });
+}
+
 #[test]
-fn shift_symbols_are_left_to_the_application() {
-    // ASUS: plain/Shift symbol keys give half-width symbols, i.e. they are not ours.
+fn half_width_shift_symbols_are_left_to_the_application() {
+    // Half-width: Shift+symbol keys give the application's own half-width symbols.
     let (mut e, mut s) = (engine(), Session::new());
+    half(&mut s);
     assert!(!s.would_handle(Key::Char(','), true));
     assert!(!s.handle_key(&mut e, Key::Char(','), true));
-    assert!(!s.handle_key(&mut e, Key::Char('1'), true));
+    assert!(!s.handle_key(&mut e, Key::Char('9'), true));
+    assert!(!s.handle_key(&mut e, Key::Char('['), false));
     assert_eq!(s.take_commit(), "");
     typ(&mut s, &mut e, "su3");
     assert!(!s.handle_key(&mut e, Key::Char('/'), true)); // composition committed, key passes through
     assert_eq!(s.take_commit(), "你");
+}
+
+#[test]
+fn full_width_symbol_keys_are_typed_full_width() {
+    let (mut e, mut s) = (engine(), Session::new()); // full width is the default
+    for (c, shift, want) in [('9', true, "（"), ('0', true, "）"), ('/', true, "？"), ('1', true, "！"),
+                             (',', true, "＜"), ('[', false, "［"), (']', true, "｝"), ('=', false, "＝"),
+                             ('\'', true, "＂"), ('`', true, "～"), ('2', true, "＠")] {
+        assert!(s.would_handle(Key::Char(c), shift), "{c} {shift}");
+        assert!(s.handle_key(&mut e, Key::Char(c), shift), "{c} {shift}");
+        assert_eq!(s.take_commit(), want, "{c} {shift}");
+    }
+    // letters are not symbols: Shift+A stays with the application
+    assert!(!s.would_handle(Key::Char('a'), true));
+    assert!(!s.handle_key(&mut e, Key::Char('a'), true));
+    // while composing, a full-width symbol commits the sentence with it
+    typ(&mut s, &mut e, "su3cl3");
+    assert!(s.handle_key(&mut e, Key::Char('9'), true));
+    assert_eq!(s.take_commit(), "你好（");
+}
+
+#[test]
+fn half_width_ctrl_punctuation_is_ascii() {
+    let (mut e, mut s) = (engine(), Session::new());
+    half(&mut s);
+    for (c, shift, want) in [(',', false, ","), ('.', false, "."), ('\'', false, ","), (';', false, ";"),
+                             (';', true, ":"), ('/', true, "?"), ('1', true, "!"), ('[', false, "\""),
+                             (']', false, "\""), ('[', true, "'"), (']', true, "'"), ('9', true, "("),
+                             ('0', true, ")"), ('-', true, "-")] {
+        assert!(s.ctrl_key(&mut e, c, shift), "{c} {shift}");
+        assert_eq!(s.take_commit(), want, "{c} {shift}");
+    }
+}
+
+#[test]
+fn half_width_symbol_menu_shows_and_types_half_width_forms() {
+    let (mut e, mut s) = (engine(), Session::new());
+    half(&mut s);
+    s.handle_key(&mut e, Key::Char('`'), false);
+    assert_eq!(s.page_candidates()[0].1, ","); // ， in full width
+    s.handle_key(&mut e, Key::Tab, false); // brackets
+    s.handle_key(&mut e, Key::Tab, false); // math
+    assert_eq!(s.page_candidates()[0].1, "+"); // ＋
+    s.handle_key(&mut e, Key::Char('1'), false);
+    assert_eq!(s.take_commit(), "+");
+    // symbols without a half-width form are unchanged
+    s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::Tab, false);
+    let brackets: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    assert!(brackets.contains(&"【".to_string()));
+    assert!(brackets.contains(&"(".to_string()));
+}
+
+#[test]
+fn width_helpers() {
+    assert_eq!(zhuin_core::session::to_half("（你好，世界）「ＡＢＣ」　"), "(你好,世界)\"ABC\" ");
+    assert_eq!(zhuin_core::session::to_full('('), '（');
+    assert_eq!(zhuin_core::session::to_full(' '), '　');
 }
 
 #[test]
@@ -136,11 +200,11 @@ fn punctuation_off_passes_ctrl_keys_through() {
 fn backtick_opens_the_symbol_menu_and_enter_picks_a_symbol() {
     let (mut e, mut s) = (engine(), Session::new());
     assert!(s.would_handle(Key::Char('`'), false));
-    assert!(!s.would_handle(Key::Char('`'), true)); // Shift+` (~) is not ours
+    assert!(s.would_handle(Key::Char('`'), true)); // Shift+` types a full-width ～ (default full width)
     assert!(s.handle_key(&mut e, Key::Char('`'), false));
     assert!(s.is_choosing());
     assert_eq!(s.title(), "常用標點 (1/8)");
-    assert_eq!(s.page_candidates()[0], ('1', "，"));
+    assert_eq!(s.page_candidates()[0], ('1', "，".to_string()));
     // arrows move, Enter picks the highlighted symbol
     s.handle_key(&mut e, Key::Down, false);
     assert_eq!(s.selected(), 1);
@@ -207,7 +271,7 @@ fn quick_text_is_the_last_symbol_category() {
     s.handle_key(&mut e, Key::Char('`'), false);
     s.handle_key(&mut e, Key::PageUp, false); // wraps to the last
     assert!(s.title().starts_with("快捷文字"));
-    assert_eq!(s.page_candidates()[0], ('1', "【】"));
+    assert_eq!(s.page_candidates()[0], ('1', "【】".to_string()));
     s.handle_key(&mut e, Key::Char('1'), false);
     assert_eq!(s.take_commit(), "【】");
 }

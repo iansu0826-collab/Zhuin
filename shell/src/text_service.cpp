@@ -106,6 +106,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   settings_ = LoadSettings();
   settingsStamp_ = FileStamp(SettingsPath());
   chinese_ = settings_.startChinese;
+  fullWidth_ = settings_.startFullWidth;
+  engine_.SetFullWidth(fullWidth_);
   window_.SetFontSize(settings_.fontSize);
   window_.SetOnPick([this](int row) { OnPick(row); });
 
@@ -265,10 +267,6 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
     *key = k;
     return Act::Engine;
   }
-  if (fullWidth_ && vk == VK_SPACE && !engine_.Composing()) {
-    *wide = ToFull(L' ');
-    return Act::WidthChar;
-  }
   return Act::None;
 }
 
@@ -346,6 +344,7 @@ void TextService::TogglePunct() {
 
 void TextService::ToggleFullWidth() {
   fullWidth_ = !fullWidth_;
+  engine_.SetFullWidth(fullWidth_);
   if (langBar_) langBar_->Update();
 }
 

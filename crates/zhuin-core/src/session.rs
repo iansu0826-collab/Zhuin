@@ -48,6 +48,8 @@ pub struct Options {
     pub chinese_punct: bool,
     /// Maximum syllables/punctuation in the buffer.
     pub max_items: usize,
+    /// Full-width (true) or half-width (false) punctuation and symbols.
+    pub full_width: bool,
 }
 
 impl Default for Options {
@@ -58,6 +60,7 @@ impl Default for Options {
             commit_on_punct: true,
             chinese_punct: true,
             max_items: 40,
+            full_width: true,
         }
     }
 }
@@ -149,6 +152,61 @@ pub fn ctrl_punct_for(c: char, shift: bool) -> Option<&'static str> {
     })
 }
 
+/// Half-width form of punctuation / symbols (used in half-width mode).
+/// Chinese punctuation becomes ordinary ASCII punctuation; full-width ASCII variants
+/// (U+FF01..U+FF5E) become ASCII; anything without a half-width form is unchanged.
+pub fn to_half(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            '，' | '、' => ',',
+            '。' => '.',
+            '；' => ';',
+            '：' => ':',
+            '？' => '?',
+            '！' => '!',
+            '「' | '」' | '“' | '”' => '"',
+            '『' | '』' | '‘' | '’' => '\'',
+            '（' => '(',
+            '）' => ')',
+            '—' => '-',
+            '～' => '~',
+            '　' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// Full-width form of a printable ASCII character.
+pub fn to_full(c: char) -> char {
+    match c {
+        ' ' => '　',
+        '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
+        _ => c,
+    }
+}
+
+/// The character a US-layout key produces with Shift.
+fn shifted(c: char) -> char {
+    match c {
+        '1' => '!', '2' => '@', '3' => '#', '4' => '$', '5' => '%', '6' => '^', '7' => '&', '8' => '*',
+        '9' => '(', '0' => ')', '-' => '_', '=' => '+', '[' => '{', ']' => '}', '\\' => '|', ';' => ':',
+        '\'' => '"', ',' => '<', '.' => '>', '/' => '?', '`' => '~',
+        c => c.to_ascii_uppercase(),
+    }
+}
+
+/// The symbol a key types in Chinese mode when it is not a Bopomofo key (`None` for letters,
+/// space and the `` ` `` menu key). In full-width mode these are typed as full-width symbols.
+fn symbol_key(c: char, shift: bool) -> Option<char> {
+    let ch = if shift { shifted(c) } else { c };
+    if ch.is_ascii_punctuation() && !(ch == '`' && !shift) {
+        Some(ch)
+    } else {
+        None
+    }
+}
+
 /// Symbol categories of the `` ` `` menu: (title, symbols).
 const SYMBOL_CATEGORIES: &[(&str, &[&str])] = &[
     ("常用標點", &["，", "。", "、", "；", "：", "？", "！", "…", "—", "～", "·", "‧", "﹏", "＿", "／", "＼", "｜", "＆", "＠", "＃", "＊"]),
@@ -226,16 +284,20 @@ impl Session {
         self.opts.per_page.min(self.opts.select_keys.len()).max(1)
     }
 
-    fn symbol_categories(&self) -> Vec<(&str, Vec<&str>)> {
-        let mut v: Vec<(&str, Vec<&str>)> = SYMBOL_CATEGORIES.iter().map(|(t, syms)| (*t, syms.to_vec())).collect();
+    /// Symbol menu categories; in half-width mode symbols with a half-width form are shown
+    /// (and typed) in that form. Quick text is never converted.
+    fn symbol_categories(&self) -> Vec<(&str, Vec<String>)> {
+        let conv = |s: &str| if self.opts.full_width { s.to_string() } else { to_half(s) };
+        let mut v: Vec<(&str, Vec<String>)> =
+            SYMBOL_CATEGORIES.iter().map(|(t, syms)| (*t, syms.iter().map(|s| conv(s)).collect())).collect();
         if !self.quick_text.is_empty() {
-            v.push(("快捷文字", self.quick_text.iter().map(|s| s.as_str()).collect()));
+            v.push(("快捷文字", self.quick_text.clone()));
         }
         v
     }
 
     /// Candidates on the current page as `(select key, text)`.
-    pub fn page_candidates(&self) -> Vec<(char, &str)> {
+    pub fn page_candidates(&self) -> Vec<(char, String)> {
         let pp = self.per_page();
         if let Some(m) = &self.symbols {
             let cats = self.symbol_categories();
@@ -245,7 +307,7 @@ impl Session {
                 .skip(m.page * pp)
                 .take(pp)
                 .enumerate()
-                .map(|(i, t)| (self.opts.select_keys[i], *t))
+                .map(|(i, t)| (self.opts.select_keys[i], t.clone()))
                 .collect();
         }
         let Some(ch) = &self.choosing else { return Vec::new() };
@@ -254,7 +316,7 @@ impl Session {
             .skip(ch.page * pp)
             .take(pp)
             .enumerate()
-            .map(|(i, c)| (self.opts.select_keys[i], c.text.as_str()))
+            .map(|(i, c)| (self.opts.select_keys[i], c.text.clone()))
             .collect()
     }
     /// Highlighted row within the current page.
@@ -337,8 +399,10 @@ impl Session {
         }
         match key {
             Key::Char(' ') => false,
-            Key::Char('`') => !shift, // opens the symbol menu
-            Key::Char(c) => !shift && dachen_key(c).is_some(),
+            Key::Char('`') if !shift => true, // opens the symbol menu
+            Key::Char(c) => {
+                (!shift && dachen_key(c).is_some()) || (self.opts.full_width && symbol_key(c, shift).is_some())
+            }
             _ => false,
         }
     }
@@ -358,7 +422,8 @@ impl Session {
         }
         self.choosing = None;
         let p = ctrl_punct_for(c, shift).unwrap();
-        self.punct(eng, p);
+        let p = if self.opts.full_width { p.to_string() } else { to_half(p) };
+        self.punct(eng, &p);
         self.refresh(eng);
         true
     }
@@ -405,7 +470,14 @@ impl Session {
                     self.type_key(c);
                     return true;
                 }
-                // Anything else (Shift+symbol, ...) is typed as-is by the application.
+                // Symbol keys follow the full/half-width mode: full-width ones are typed by us,
+                // half-width ones (and Shift+letters) are left to the application.
+                if self.opts.full_width {
+                    if let Some(ch) = symbol_key(c, shift) {
+                        self.punct(eng, &to_full(ch).to_string());
+                        return true;
+                    }
+                }
                 if composing {
                     self.commit_all(eng);
                 }

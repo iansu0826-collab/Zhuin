@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 4
+#define ZHUIN_ABI_VERSION 5
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -59,6 +59,8 @@ void zhuin_session_set_options(ZhuinSession*, const char* select_keys, uint32_t 
 int32_t zhuin_session_key(ZhuinSession*, uint32_t key, int32_t shift);
 /* Would zhuin_session_key consume this key now? No side effects (use in key *tests*). */
 int32_t zhuin_session_would_handle(ZhuinSession*, uint32_t key, int32_t shift);
+/* Full-width (1, default) or half-width (0): Ctrl punctuation, symbol keys and the symbol menu follow it. */
+void zhuin_session_set_full_width(ZhuinSession*, int32_t on);
 /* Ctrl(+Shift)+key: Chinese punctuation (ASUS/MS style). `key` = US-layout key without Shift
  * (',' '.' '\'' ';' '[' ']' and with shift '/' '1' '9' '0' '-' ';' '[' ']'). Returns 1 if consumed. */
 int32_t zhuin_session_ctrl_key(ZhuinSession*, uint32_t key, int32_t shift);
