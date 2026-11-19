@@ -255,6 +255,27 @@ fn split_syllable_keys(keys: &str) -> Vec<String> {
     out
 }
 
+/// The keys (ending with a tone key or Space) spell exactly one syllable that a real word has,
+/// with that tone.
+fn real_syllable(eng: &Engine, keys: &str) -> bool {
+    let syl = parse_stream(&keys_to_bopomofo(keys), 0);
+    let [one] = syl.as_slice() else { return false };
+    eng.lex.lookup(&[one.toneless().raw()]).iter().any(|&id| {
+        let e = eng.lex.entry(id);
+        !e.is_alias() && e.reading.first().map(|r| r.tone()) == Some(one.tone())
+    })
+}
+
+/// Only digits 0-9.
+fn is_digits(t: &str) -> bool {
+    !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
+}
+
+/// A number typed in Chinese mode (digits, with . or , inside: 3.14, 1,000).
+fn is_number_word(t: &str) -> bool {
+    t.starts_with(|c: char| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+}
+
 /// A tone key typed at the end of an English word: if the keys just before it spell one Chinese
 /// syllable with that tone (release + 2jo4 = release對), return where those keys start. The
 /// longest such run wins. A single letter key is not enough (mp3, gpt4 stay English); a single
@@ -269,15 +290,9 @@ fn trailing_syllable_start(eng: &Engine, word: &str, tone: char) -> Option<usize
         if !suffix.chars().all(|c| dachen_key(c).is_some() && !is_terminator(c) && c != '7') {
             break;
         }
-        let keys = format!("{suffix}{tone}");
-        let syl = parse_stream(&keys_to_bopomofo(&keys), 0);
-        let [one] = syl.as_slice() else { continue };
-        let single_letter = suffix.len() == 1 && suffix.chars().all(|c| c.is_ascii_alphabetic());
-        let real = eng.lex.lookup(&[one.toneless().raw()]).iter().any(|&id| {
-            let e = eng.lex.entry(id);
-            !e.is_alias() && e.reading.first().map(|r| r.tone()) == Some(one.tone())
-        });
-        if real && !single_letter {
+        // One key is not enough when it is a letter (mp3, gpt4) or a digit (1994, 2004).
+        let single_key = suffix.len() == 1 && suffix.chars().all(|c| c.is_ascii_alphanumeric());
+        if !single_key && real_syllable(eng, &format!("{suffix}{tone}")) {
             best = Some(i);
         }
     }
@@ -615,6 +630,11 @@ impl Session {
                 }
                 if self.pending.is_empty() {
                     self.open_choosing(eng);
+                } else if is_digits(&self.pending) && !real_syllable(eng, &format!("{} ", self.pending)) {
+                    // e.g. '1' + Space: ㄅ alone is not a syllable -> the number 1
+                    let t = std::mem::take(&mut self.pending);
+                    self.to_english(t);
+                    self.eng_item = None;
                 } else if self.opts.mixed_english && looks_english(eng, &self.pending, true) {
                     // e.g. 'e' + Space: ㄍ alone is not a syllable -> the English word "e "
                     let t = std::mem::take(&mut self.pending);
@@ -712,16 +732,25 @@ impl Session {
     }
 
     fn type_key(&mut self, eng: &Engine, c: char) {
-        if self.pending.is_empty() && matches!(c, '3' | '4' | '6' | ' ') {
-            return; // stray tone / space with nothing to attach to
+        if self.pending.is_empty() && c == ' ' {
+            return; // stray space with nothing to attach to
         }
         if self.items.len() >= self.opts.max_items {
             return;
         }
+        if self.pending.is_empty() && matches!(c, '3' | '4' | '6') {
+            // A tone key with no Bopomofo before it types the digit (starts a number).
+            self.to_english(c.to_string());
+            return;
+        }
         let mut test = self.pending.clone();
         test.push(c);
-        if self.opts.mixed_english && !is_terminator(c) && c != '7' && looks_english(eng, &test, false) {
-            self.to_english(test);
+        if (self.opts.mixed_english || is_digits(&test)) && !is_terminator(c) && c != '7' && looks_english(eng, &test, false) {
+            self.to_english(test); // 2025, 100: digits that cannot be one syllable are a number
+            return;
+        }
+        if matches!(c, '3' | '4' | '6' | '7') && is_digits(&self.pending) && !real_syllable(eng, &test) {
+            self.to_english(test); // 13, 24: Bopomofo digits + a tone that make no syllable
             return;
         }
         if parse_stream(&keys_to_bopomofo(&test), 0).len() >= 2 {
@@ -758,7 +787,11 @@ impl Session {
                 self.eng_item = None;
                 None
             }
-            Key::Char(c) if !shift && self.opts.mixed_english && matches!(c, '3' | '4' | '6' | '7') => {
+            Key::Char(c)
+                if !shift
+                    && matches!(c, '3' | '4' | '6' | '7')
+                    && (self.opts.mixed_english || matches!(self.items.get(i), Some(Item::Eng(t)) if is_number_word(t))) =>
+            {
                 // Chinese typed straight after an English word: its syllable ends with a tone key.
                 let split = match self.items.get(i) {
                     Some(Item::Eng(t)) => trailing_syllable_start(eng, t, c).map(|at| (at, t.clone())),
@@ -783,7 +816,9 @@ impl Session {
             Key::Char(c) => {
                 if let Some(Item::Eng(t)) = self.items.get_mut(i) {
                     if c == ' ' {
-                        t.push(' '); // the word ends with a space
+                        if !is_number_word(t) {
+                            t.push(' '); // the word ends with a space (a number does not)
+                        }
                         self.eng_item = None;
                     } else {
                         t.push(if shift { shifted(c) } else { c });
@@ -797,7 +832,7 @@ impl Session {
                     t.pop();
                     if t.is_empty() {
                         remove = true;
-                    } else if self.opts.mixed_english && is_bopomofo_keys(t) && !looks_english(eng, t, false) {
+                    } else if self.opts.mixed_english && !is_digits(t) && is_bopomofo_keys(t) && !looks_english(eng, t, false) {
                         revert = Some(t.clone()); // what is left can be Bopomofo again
                     }
                 }
@@ -877,12 +912,24 @@ impl Session {
         self.cursor += 1;
     }
 
+    /// Like [`Session::finalize_pending`], but keys that are only digits (typed without a tone)
+    /// become a number: 5 + Enter types 5.
+    fn finalize_pending_or_number(&mut self) {
+        if is_digits(&self.pending) {
+            let t = std::mem::take(&mut self.pending);
+            self.to_english(t);
+            self.eng_item = None;
+        } else {
+            self.finalize_pending();
+        }
+    }
+
     fn punct(&mut self, eng: &mut Engine, p: &str) {
         if !self.is_composing() {
             self.commit.push_str(p);
             return;
         }
-        self.finalize_pending();
+        self.finalize_pending_or_number();
         self.pins_insert(self.cursor);
         self.items.insert(self.cursor, Item::Punct(p.to_string()));
         self.cursor += 1;
@@ -892,7 +939,7 @@ impl Session {
     }
 
     fn commit_all(&mut self, eng: &mut Engine) {
-        self.finalize_pending();
+        self.finalize_pending_or_number();
         // A single character chosen from the list becomes the default for that syllable typed alone.
         for p in &self.pins {
             if p.end == p.start + 1 && p.text.chars().count() == 1 && p.text.chars().all(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)) {
@@ -1117,6 +1164,19 @@ impl Session {
             if SHORT_ENGLISH.contains(&word) {
                 let text = if typed.ends_with(' ') { format!("{word} ") } else { word.to_string() };
                 cands.insert(cands.len().min(5), Cand { text, len: cur_len, english: true });
+            }
+        }
+        {
+            // Bopomofo digits that also spell a syllable (94 = 愛, 0 = 安): offer the number too.
+            let typed: String = (run.first + seg.start..run.first + seg.end)
+                .filter_map(|i| match self.items.get(i) {
+                    Some(Item::Syl(k)) => Some(k.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let digits = typed.trim_end_matches(' ');
+            if is_digits(digits) {
+                cands.insert(cands.len().min(1), Cand { text: digits.to_string(), len: cur_len, english: true });
             }
         }
         if self.opts.emoji {

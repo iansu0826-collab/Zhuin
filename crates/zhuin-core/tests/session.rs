@@ -793,6 +793,43 @@ fn chinese_typed_straight_after_an_english_word() {
 }
 
 #[test]
+fn number_keys_type_digits_when_they_cannot_be_bopomofo() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let commit = |s: &mut Session, e: &mut Engine, keys: &str| {
+        typ(s, e, keys);
+        s.handle_key(e, Key::Enter, false);
+        s.take_commit()
+    };
+    assert_eq!(commit(&mut s, &mut e, "3"), "3"); // a tone key with nothing before it
+    assert_eq!(commit(&mut s, &mut e, "46"), "46");
+    assert_eq!(commit(&mut s, &mut e, "2025"), "2025"); // cannot be one syllable
+    assert_eq!(commit(&mut s, &mut e, "1994"), "1994"); // a lone 9 + tone is not split off
+    assert_eq!(commit(&mut s, &mut e, "3.14"), "3.14");
+    assert_eq!(commit(&mut s, &mut e, "13"), "13"); // ㄅˇ is no syllable
+    assert_eq!(commit(&mut s, &mut e, "5"), "5"); // Bopomofo digit + Enter
+    assert_eq!(commit(&mut s, &mut e, "1 "), "1"); // ㄅ + Space is no syllable: no space added
+    assert_eq!(commit(&mut s, &mut e, "su330"), "你30");
+    assert_eq!(commit(&mut s, &mut e, "30su3"), "30你"); // Chinese after a number
+    // Bopomofo still works where the digits spell a syllable
+    assert_eq!(commit(&mut s, &mut e, "1j4"), "不");
+}
+
+#[test]
+fn digits_that_spell_a_syllable_offer_the_number_in_the_list() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "1j4"); // ㄅㄨˋ: 不 ...
+    assert_eq!(s.preedit(), "不");
+    s.reset();
+    typ(&mut s, &mut e, "18 "); // ㄅㄚ: digits only
+    s.handle_key(&mut e, Key::Down, false);
+    let list: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    let idx = list.iter().position(|t| t == "18").expect("number offered");
+    s.select_row(&mut e, idx);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "18");
+}
+
+#[test]
 fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English

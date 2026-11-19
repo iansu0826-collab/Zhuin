@@ -72,12 +72,18 @@ const NO_NODE: u32 = u32::MAX;
 /// * an exact match costs nothing;
 /// * a light-tone entry (5) also matches a typed first tone (space), since many
 ///   people end neutral-tone syllables like 的/了/嗎 with Space; this costs a little
-///   so exact matches still win.
+///   so exact matches still win;
+/// * a light-tone entry also matches the other typed tones, at a higher cost.
 fn tone_match(typed: u8, entry: u8) -> Option<f64> {
     if typed == 0 || typed == entry {
         Some(0.0)
     } else if entry == 5 && typed == 1 {
         Some(-0.7)
+    } else if entry == 5 {
+        // Many people type a light-tone syllable with the character's own tone (這個 as
+        // ㄓㄜˋ ㄍㄜˋ, 桌子 with ㄗˇ). Measured on held-out text typed that way: 6.89 -> 3.34
+        // selections per 100 characters, and the ordinary test sets improve too.
+        Some(-1.5)
     } else {
         None
     }
