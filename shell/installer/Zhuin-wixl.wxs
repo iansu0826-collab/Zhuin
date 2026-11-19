@@ -50,6 +50,9 @@
         <Directory Id="StartMenuDir" Name="Zhuin">
           <Component Id="StartMenuShortcut" Guid="*" Win64="yes">
             <Shortcut Id="SettingsShortcut" Name="Zhuin Settings" Target="[X64DIR]zhuin_settings.exe" WorkingDirectory="X64DIR" />
+            <!-- Uninstall entry next to the settings shortcut (also available in Settings > Apps). -->
+            <Shortcut Id="UninstallShortcut" Name="Uninstall Zhuin" Target="[System64Folder]msiexec.exe"
+                      Arguments="/x [ProductCode]" Description="Uninstall Zhuin (learned words are kept)" />
             <RemoveFolder Id="RemoveStartMenuDir" On="uninstall" />
             <RegistryValue Root="HKCU" Key="Software\Zhuin" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
           </Component>

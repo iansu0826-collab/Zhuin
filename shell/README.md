@@ -79,7 +79,13 @@ msiexec /i Zhuin.msi /qn /l*v install.log
 MSI 會安裝到 `C:\Program Files\Zhuin\`（x64、x86、model 三個子資料夾），自動執行 `regsvr32` 註冊 64 與 32 位元版本，並在開始功能表建立「Zhuin 設定」。
 安裝後到「設定 > 時間與語言 > 語言與地區 > 中文（臺灣）> 鍵盤選項 > 新增鍵盤」加入「注音 (Zhuin)」，用 Win+Space 切換。
 
-升級：版本號必須變大（`-Version`）；同一個 UpgradeCode 會自動取代舊版。移除：設定 > 應用程式，或 `msiexec /x Zhuin.msi`；使用者資料 `%APPDATA%\Zhuin` 會保留。
+升級：版本號必須變大（`-Version`）；同一個 UpgradeCode 會自動取代舊版。
+
+解除安裝（任選一種，使用者資料 `%APPDATA%\Zhuin` 都會保留）：
+- 開始功能表 > Zhuin > 「解除安裝 Zhuin」（wixl 版名稱為 Uninstall Zhuin）
+- Zhuin 設定程式左下角的「解除安裝 Zhuin…」按鈕（會先確認）
+- 設定 > 應用程式 > 已安裝的應用程式 > Zhuin Bopomofo IME
+- 命令列：`msiexec /x Zhuin.msi`
 
 **重要**：輸入法 DLL 會被許多正在執行的程式載入。為了不強制關閉你的程式，升級／移除時被佔用的檔案會在**下次重新啟動**才替換，所以升級後請登出再登入（或重開機）。
 
@@ -93,7 +99,7 @@ shell/installer/build-msi-linux.sh /tmp/winbuild /path/to/model 0.3.2 Zhuin-0.3.
 ```
 
 `Zhuin-wixl.wxs` 與 `Zhuin.wxs`（WiX v4）的升級代碼與安裝位置相同，可以互相升級。CI 的 `wixl-smoke` 會在 Windows 上實際安裝／測試／解除安裝 wixl 版 MSI。
-限制：wixl 版的產品名稱與捷徑名稱是英文（Zhuin Bopomofo IME、Zhuin Settings），因為 wixl 遇到中文名稱會當掉，而 Windows Installer 不接受 UTF-8 字碼頁。
+限制：wixl 版的產品名稱與捷徑名稱是英文（Zhuin Bopomofo IME、Zhuin Settings、Uninstall Zhuin），因為 wixl 遇到中文名稱會當掉，而 Windows Installer 不接受 UTF-8 字碼頁。
 
 ### 不用 MSI（開發用）
 `scripts\install.ps1` / `uninstall.ps1`（以 regsvr32 直接註冊）。
