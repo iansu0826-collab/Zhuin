@@ -87,6 +87,11 @@ fn ctrl_punctuation_follows_the_asus_table() {
         let (mut e, mut s) = (engine(), Session::new());
         assert!(s.would_handle_ctrl(*c, *shift), "{c} {shift}");
         assert!(ctrl(&mut s, &mut e, *c, *shift), "{c} {shift}");
+        if *c == '[' || *c == ']' {
+            // brackets open a list with the default already in place; Enter keeps it
+            assert!(s.is_choosing());
+            s.handle_key(&mut e, Key::Enter, false);
+        }
         assert_eq!(s.take_commit(), *want, "{c} {shift}");
     }
     // keys that are not in the table are left to the application
@@ -158,6 +163,9 @@ fn half_width_ctrl_punctuation_is_ascii() {
                              (']', false, "\""), ('[', true, "'"), (']', true, "'"), ('9', true, "("),
                              ('0', true, ")"), ('-', true, "-")] {
         assert!(s.ctrl_key(&mut e, c, shift), "{c} {shift}");
+        if c == '[' || c == ']' {
+            s.handle_key(&mut e, Key::Esc, false); // Esc keeps the default too
+        }
         assert_eq!(s.take_commit(), want, "{c} {shift}");
     }
 }
@@ -603,4 +611,113 @@ fn picks_persist_through_the_picks_file() {
     let mut e2 = engine();
     e2.load_picks(saved.as_bytes()).unwrap();
     assert_eq!(open_list(&mut s, &mut e2, "g4")[0], target);
+}
+
+#[test]
+fn ctrl_bracket_opens_a_list_of_all_brackets_and_punctuation() {
+    let (mut e, mut s) = (engine(), Session::new());
+    assert!(s.ctrl_key(&mut e, '[', false));
+    assert_eq!(s.title(), "標點符號");
+    assert_eq!(s.preedit(), "「"); // the default is already there
+    let list: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    assert_eq!(list[0], "「");
+    assert!(list.contains(&"《".to_string()) && list.contains(&"【".to_string()));
+    // the rest of the Chinese punctuation is on later pages
+    let mut all = list.clone();
+    for _ in 1..s.page_count() {
+        s.handle_key(&mut e, Key::PageDown, false);
+        all.extend(s.page_candidates().iter().map(|(_, t)| t.clone()));
+    }
+    assert!(all.contains(&"，".to_string()) && all.contains(&"…".to_string()));
+    while s.page() != 0 {
+        s.handle_key(&mut e, Key::PageUp, false);
+    }
+    let idx = s.page_candidates().iter().position(|(_, t)| t == "《").unwrap();
+    s.select_row(&mut e, idx);
+    assert_eq!(s.take_commit(), "《");
+
+    assert!(s.ctrl_key(&mut e, ']', false));
+    let idx = s.page_candidates().iter().position(|(_, t)| t == "》").unwrap();
+    let label = s.page_candidates()[idx].0;
+    s.handle_key(&mut e, Key::Char(label), false);
+    assert_eq!(s.take_commit(), "》");
+}
+
+#[test]
+fn typing_after_ctrl_bracket_keeps_the_default() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { commit_on_punct: false, ..Options::default() });
+    s.ctrl_key(&mut e, '[', false);
+    typ(&mut s, &mut e, "su3cl3"); // list closes, 「 stays, typing continues
+    assert!(!s.is_choosing());
+    s.ctrl_key(&mut e, ']', false);
+    s.ctrl_key(&mut e, '.', false); // another Ctrl key also keeps the default
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "「你好」。");
+}
+
+#[test]
+fn half_width_bracket_list_is_half_width() {
+    let (mut e, mut s) = (engine(), Session::new());
+    half(&mut s);
+    s.ctrl_key(&mut e, '[', true); // 『 -> '
+    assert_eq!(s.page_candidates()[0].1, "'");
+    assert!(s.page_candidates().iter().any(|(_, t)| t == "("));
+    s.handle_key(&mut e, Key::Esc, false);
+    assert_eq!(s.take_commit(), "'");
+}
+
+#[test]
+fn chosen_single_character_becomes_the_default_for_that_syllable() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { emoji: false, ..Options::default() });
+    let list = open_list(&mut s, &mut e, "g4"); // ㄕˋ alone
+    let first = list[0].clone();
+    let other = list.iter().find(|t| **t != first && t.chars().count() == 1).unwrap().clone();
+    pick(&mut s, &mut e, &other);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), other);
+    // next time the syllable alone is that character, and Enter outputs it directly
+    typ(&mut s, &mut e, "g4");
+    assert_eq!(s.preedit(), other);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), other);
+    // persisted and reloaded
+    let saved = e.take_unsaved_last_choices();
+    let mut e2 = engine();
+    e2.load_last_choices(saved.as_bytes()).unwrap();
+    typ(&mut s, &mut e2, "g4");
+    assert_eq!(s.preedit(), other);
+    s.reset();
+    // learning off: back to the normal default
+    e2.set_learning(false);
+    typ(&mut s, &mut e2, "g4");
+    assert_eq!(s.preedit(), first);
+}
+
+#[test]
+fn choice_survives_typing_more_and_is_remembered() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { emoji: false, ..Options::default() });
+    let list = open_list(&mut s, &mut e, "g4");
+    let other = list.iter().find(|t| **t != list[0] && t.chars().count() == 1).unwrap().clone();
+    pick(&mut s, &mut e, &other);
+    typ(&mut s, &mut e, "cl3"); // keep typing: the chosen character must stay
+    assert!(s.preedit().starts_with(&other), "{}", s.preedit());
+    s.handle_key(&mut e, Key::Enter, false);
+    s.take_commit();
+    typ(&mut s, &mut e, "g4");
+    assert_eq!(s.preedit(), other);
+}
+
+#[test]
+fn emoji_is_never_made_the_default() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let list = open_list(&mut s, &mut e, "cl3"); // 好 ... 👍
+    assert!(list.contains(&"👍".to_string()));
+    pick(&mut s, &mut e, "👍");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "👍");
+    typ(&mut s, &mut e, "cl3");
+    assert_eq!(s.preedit(), "好");
 }

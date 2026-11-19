@@ -110,6 +110,16 @@ struct View {
     runs: Vec<RunView>,
 }
 
+/// The list opened by Ctrl+[ / Ctrl+]: the default bracket is already in the buffer at `item`;
+/// picking another one replaces it.
+#[derive(Debug)]
+struct PunctMenu {
+    item: usize,
+    cands: Vec<String>,
+    page: usize,
+    sel: usize,
+}
+
 #[derive(Debug, Default)]
 struct SymbolMenu {
     cat: usize,
@@ -119,6 +129,7 @@ struct SymbolMenu {
 
 #[derive(Default)]
 pub struct Session {
+    punct_menu: Option<PunctMenu>,
     symbols: Option<SymbolMenu>,
     quick_text: Vec<String>,
     opts: Options,
@@ -210,6 +221,12 @@ fn symbol_key(c: char, shift: bool) -> Option<char> {
     }
 }
 
+/// Choices offered after Ctrl+[ (opening brackets) and Ctrl+] (closing brackets); the rest of the
+/// Chinese punctuation follows the brackets in both lists.
+const OPEN_BRACKETS: &[&str] = &["「", "『", "《", "〈", "（", "【", "〔", "〖", "｛", "［", "“", "‘", "﹁", "﹃"];
+const CLOSE_BRACKETS: &[&str] = &["」", "』", "》", "〉", "）", "】", "〕", "〗", "｝", "］", "”", "’", "﹂", "﹄"];
+const OTHER_PUNCT: &[&str] = &["，", "。", "、", "；", "：", "？", "！", "…", "—", "～", "·", "‧", "﹏"];
+
 /// Symbol categories of the `` ` `` menu: (title, symbols).
 const SYMBOL_CATEGORIES: &[(&str, &[&str])] = &[
     ("常用標點", &["，", "。", "、", "；", "：", "？", "！", "…", "—", "～", "·", "‧", "﹏", "＿", "／", "＼", "｜", "＆", "＠", "＃", "＊"]),
@@ -247,11 +264,14 @@ impl Session {
     }
     /// True while a candidate list or the symbol menu is open.
     pub fn is_choosing(&self) -> bool {
-        self.choosing.is_some() || self.symbols.is_some()
+        self.choosing.is_some() || self.symbols.is_some() || self.punct_menu.is_some()
     }
 
     /// Title of the open list (the symbol category), empty for ordinary candidates.
     pub fn title(&self) -> String {
+        if self.punct_menu.is_some() {
+            return "標點符號".to_string();
+        }
         match &self.symbols {
             Some(m) => {
                 let cats = self.symbol_categories();
@@ -302,6 +322,16 @@ impl Session {
     /// Candidates on the current page as `(select key, text)`.
     pub fn page_candidates(&self) -> Vec<(char, String)> {
         let pp = self.per_page();
+        if let Some(m) = &self.punct_menu {
+            return m
+                .cands
+                .iter()
+                .skip(m.page * pp)
+                .take(pp)
+                .enumerate()
+                .map(|(i, t)| (self.opts.select_keys[i], t.clone()))
+                .collect();
+        }
         if let Some(m) = &self.symbols {
             let cats = self.symbol_categories();
             let items = &cats[m.cat].1;
@@ -324,12 +354,18 @@ impl Session {
     }
     /// Highlighted row within the current page.
     pub fn selected(&self) -> usize {
+        if let Some(m) = &self.punct_menu {
+            return m.sel;
+        }
         match &self.symbols {
             Some(m) => m.sel,
             None => self.choosing.as_ref().map_or(0, |c| c.sel),
         }
     }
     pub fn page(&self) -> usize {
+        if let Some(m) = &self.punct_menu {
+            return m.page;
+        }
         match &self.symbols {
             Some(m) => m.page,
             None => self.choosing.as_ref().map_or(0, |c| c.page),
@@ -337,6 +373,9 @@ impl Session {
     }
     pub fn page_count(&self) -> usize {
         let pp = self.per_page();
+        if let Some(m) = &self.punct_menu {
+            return (m.cands.len() + pp - 1) / pp;
+        }
         if let Some(m) = &self.symbols {
             let n = self.symbol_categories()[m.cat].1.len();
             return (n + pp - 1) / pp;
@@ -350,6 +389,14 @@ impl Session {
         let pp = self.per_page();
         if row >= pp {
             return self.is_choosing();
+        }
+        if let Some(m) = &self.punct_menu {
+            let chosen = m.cands.get(m.page * pp + row).cloned();
+            if chosen.is_some() {
+                self.close_punct_menu(eng, chosen);
+            }
+            self.refresh(eng);
+            return true;
         }
         if let Some(m) = &self.symbols {
             let idx = m.page * pp + row;
@@ -383,6 +430,7 @@ impl Session {
         self.pins.clear();
         self.choosing = None;
         self.symbols = None;
+        self.punct_menu = None;
         self.view = None;
     }
 
@@ -397,7 +445,7 @@ impl Session {
     /// While composing every key is taken; when idle only keys that start
     /// Bopomofo input or type Chinese punctuation are.
     pub fn would_handle(&self, key: Key, shift: bool) -> bool {
-        if self.is_composing() || self.choosing.is_some() || self.symbols.is_some() {
+        if self.is_composing() || self.choosing.is_some() || self.symbols.is_some() || self.punct_menu.is_some() {
             return true;
         }
         match key {
@@ -420,13 +468,31 @@ impl Session {
         if !self.would_handle_ctrl(c, shift) {
             return false;
         }
-        if self.symbols.is_some() {
-            self.symbols = None;
+        if self.punct_menu.is_some() {
+            self.close_punct_menu(eng, None); // keep the previous default
         }
+        self.symbols = None;
         self.choosing = None;
         let p = ctrl_punct_for(c, shift).unwrap();
-        let p = if self.opts.full_width { p.to_string() } else { to_half(p) };
-        self.punct(eng, &p);
+        let conv = |x: &str| if self.opts.full_width { x.to_string() } else { to_half(x) };
+        if c == '[' || c == ']' {
+            // Brackets: put the default in the buffer and offer every other bracket / punctuation.
+            let brackets = if c == '[' { OPEN_BRACKETS } else { CLOSE_BRACKETS };
+            let mut cands: Vec<String> = Vec::new();
+            for x in std::iter::once(&p).chain(brackets.iter()).chain(OTHER_PUNCT.iter()) {
+                let x = conv(x);
+                if !cands.contains(&x) {
+                    cands.push(x);
+                }
+            }
+            self.finalize_pending();
+            self.pins_insert(self.cursor);
+            self.items.insert(self.cursor, Item::Punct(cands[0].clone()));
+            self.cursor += 1;
+            self.punct_menu = Some(PunctMenu { item: self.cursor - 1, cands, page: 0, sel: 0 });
+        } else {
+            self.punct(eng, &conv(p));
+        }
         self.refresh(eng);
         true
     }
@@ -435,7 +501,9 @@ impl Session {
     /// application should handle it (any text in [`Session::take_commit`]
     /// must be inserted first).
     pub fn handle_key(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
-        let handled = if self.symbols.is_some() {
+        let handled = if self.punct_menu.is_some() {
+            self.dispatch_punct_menu(eng, key, shift)
+        } else if self.symbols.is_some() {
             self.dispatch_symbols(eng, key, shift)
         } else if self.choosing.is_some() {
             self.dispatch_choosing(eng, key, shift)
@@ -500,15 +568,15 @@ impl Session {
                     self.pending.pop();
                 } else if self.cursor > 0 {
                     self.items.remove(self.cursor - 1);
+                    self.pins_remove(self.cursor - 1);
                     self.cursor -= 1;
-                    self.pins.clear();
                 }
                 true
             }
             Key::Delete => {
                 if self.pending.is_empty() && self.cursor < self.items.len() {
                     self.items.remove(self.cursor);
-                    self.pins.clear();
+                    self.pins_remove(self.cursor);
                 }
                 true
             }
@@ -561,6 +629,28 @@ impl Session {
         }
     }
 
+    /// An item was inserted at `pos`: later choices move right; a choice split by it is dropped.
+    fn pins_insert(&mut self, pos: usize) {
+        self.pins.retain(|p| !(p.start < pos && pos < p.end));
+        for p in self.pins.iter_mut() {
+            if p.start >= pos {
+                p.start += 1;
+                p.end += 1;
+            }
+        }
+    }
+
+    /// The item at `pos` was removed: a choice covering it is dropped, later ones move left.
+    fn pins_remove(&mut self, pos: usize) {
+        self.pins.retain(|p| !(p.start <= pos && pos < p.end));
+        for p in self.pins.iter_mut() {
+            if p.start > pos {
+                p.start -= 1;
+                p.end -= 1;
+            }
+        }
+    }
+
     fn finalize_pending(&mut self) {
         if self.pending.is_empty() {
             return;
@@ -569,9 +659,9 @@ impl Session {
         if parse_stream(&keys_to_bopomofo(&p), 0).is_empty() {
             return; // only a lone light-tone mark
         }
+        self.pins_insert(self.cursor);
         self.items.insert(self.cursor, Item::Syl(p));
         self.cursor += 1;
-        self.pins.clear();
     }
 
     fn punct(&mut self, eng: &mut Engine, p: &str) {
@@ -580,9 +670,9 @@ impl Session {
             return;
         }
         self.finalize_pending();
+        self.pins_insert(self.cursor);
         self.items.insert(self.cursor, Item::Punct(p.to_string()));
         self.cursor += 1;
-        self.pins.clear();
         if self.opts.commit_on_punct {
             self.commit_all(eng);
         }
@@ -590,6 +680,14 @@ impl Session {
 
     fn commit_all(&mut self, eng: &mut Engine) {
         self.finalize_pending();
+        // A single character chosen from the list becomes the default for that syllable typed alone.
+        for p in &self.pins {
+            if p.end == p.start + 1 && p.text.chars().count() == 1 && p.text.chars().all(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)) {
+                if let Some(Item::Syl(k)) = self.items.get(p.start) {
+                    eng.record_last_choice(item_syllable(k), &p.text);
+                }
+            }
+        }
         self.refresh(eng);
         if let Some(v) = self.view.take() {
             for run in &v.runs {
@@ -599,6 +697,73 @@ impl Session {
             self.commit.push_str(&v.text);
         }
         self.reset();
+    }
+
+    // ------------------------------------------------------- bracket menu
+
+    /// Close the Ctrl+[ / Ctrl+] list, replacing the default with `chosen` if given.
+    fn close_punct_menu(&mut self, eng: &mut Engine, chosen: Option<String>) {
+        let Some(m) = self.punct_menu.take() else { return };
+        if let (Some(t), Some(Item::Punct(p))) = (chosen, self.items.get_mut(m.item)) {
+            *p = t;
+        }
+        if self.opts.commit_on_punct {
+            self.commit_all(eng);
+        }
+    }
+
+    fn dispatch_punct_menu(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        let pp = self.per_page();
+        let (n, page, sel) = {
+            let m = self.punct_menu.as_ref().unwrap();
+            (m.cands.len(), m.page, m.sel)
+        };
+        let pages = (n + pp - 1) / pp;
+        let on_page = pp.min(n - page * pp);
+        let pick = |s: &Self, i: usize| s.punct_menu.as_ref().unwrap().cands.get(i).cloned();
+        match key {
+            Key::Char(c) if !shift && self.opts.select_keys.contains(&c) => {
+                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+                if let Some(t) = pick(self, page * pp + k) {
+                    self.close_punct_menu(eng, Some(t));
+                }
+                true
+            }
+            Key::Enter => {
+                let t = pick(self, page * pp + sel);
+                self.close_punct_menu(eng, t);
+                true
+            }
+            Key::Esc => {
+                self.close_punct_menu(eng, None); // keep the default
+                true
+            }
+            Key::Down => {
+                self.punct_menu.as_mut().unwrap().sel = (sel + 1) % on_page;
+                true
+            }
+            Key::Up => {
+                self.punct_menu.as_mut().unwrap().sel = (sel + on_page - 1) % on_page;
+                true
+            }
+            Key::Right | Key::PageDown | Key::Char(' ') => {
+                let m = self.punct_menu.as_mut().unwrap();
+                m.page = (page + 1) % pages;
+                m.sel = 0;
+                true
+            }
+            Key::Left | Key::PageUp => {
+                let m = self.punct_menu.as_mut().unwrap();
+                m.page = (page + pages - 1) % pages;
+                m.sel = 0;
+                true
+            }
+            _ => {
+                // Typing on: keep the default bracket and handle the key normally.
+                self.close_punct_menu(eng, None);
+                self.dispatch_normal(eng, key, shift)
+            }
+        }
     }
 
     // ------------------------------------------------------------ symbol menu
@@ -825,12 +990,18 @@ impl Session {
                     input.push(item_syllable(k));
                     i += 1;
                 }
-                let pins: Vec<(usize, usize, String)> = self
+                let mut pins: Vec<(usize, usize, String)> = self
                     .pins
                     .iter()
                     .filter(|p| p.start >= first && p.end <= i)
                     .map(|p| (p.start - first, p.end - first, p.text.clone()))
                     .collect();
+                // A single character typed alone defaults to the one the user last chose for it.
+                if input.len() == 1 && pins.is_empty() {
+                    if let Some(t) = eng.last_choice(input[0]) {
+                        pins.push((0, 1, t.to_string()));
+                    }
+                }
                 let best = eng.convert_pinned(&input, 1, &pins).into_iter().next().map(|c| c.segments).unwrap_or_default();
                 runs.push(RunView { first, input, best });
             } else {

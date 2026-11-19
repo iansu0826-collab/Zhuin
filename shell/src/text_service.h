@@ -67,7 +67,7 @@ class TextService : public ITfTextInputProcessorEx,
   // ModeController (language-bar menu and hotkeys)
   bool IsChinese() const override { return chinese_; }
   bool IsChinesePunct() const override { return settings_.chinesePunct; }
-  bool IsFullWidth() const override { return fullWidth_; }
+  bool IsFullWidth() const override { return chinese_ ? fullWidthZh_ : fullWidthEn_; }
   void ToggleChinese() override;
   void TogglePunct() override;
   void ToggleFullWidth() override;
@@ -112,7 +112,8 @@ class TextService : public ITfTextInputProcessorEx,
   ZhuinSettings settings_;
   unsigned long long settingsStamp_ = ~0ULL, wordsStamp_ = ~0ULL;
   bool chinese_ = true;
-  bool fullWidth_ = false;
+  bool fullWidthZh_ = true;   // Chinese mode: punctuation / symbols
+  bool fullWidthEn_ = false;  // English mode: every printable key
   bool shiftAlone_ = false;
   bool asyncEdit_ = false;  // edit sessions requested outside key events must be asynchronous
   RECT anchor_ = {};

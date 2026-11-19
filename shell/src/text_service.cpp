@@ -106,8 +106,9 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   settings_ = LoadSettings();
   settingsStamp_ = FileStamp(SettingsPath());
   chinese_ = settings_.startChinese;
-  fullWidth_ = settings_.startFullWidth;
-  engine_.SetFullWidth(fullWidth_);
+  fullWidthZh_ = settings_.startFullWidth;
+  fullWidthEn_ = settings_.startFullWidthEnglish;
+  engine_.SetFullWidth(fullWidthZh_);
   window_.SetFontSize(settings_.fontSize);
   window_.SetOnPick([this](int row) { OnPick(row); });
 
@@ -251,7 +252,7 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
   if (ctrl || alt || win) return Act::None;
 
   if (!chinese_) {
-    if (fullWidth_) {
+    if (fullWidthEn_) {
       wchar_t ch = ToChar(vk, lp);
       if (ch >= 0x20 && ch <= 0x7e) {
         *wide = ToFull(ch);
@@ -343,8 +344,13 @@ void TextService::TogglePunct() {
 }
 
 void TextService::ToggleFullWidth() {
-  fullWidth_ = !fullWidth_;
-  engine_.SetFullWidth(fullWidth_);
+  // Each mode has its own width: toggle the one in use.
+  if (chinese_) {
+    fullWidthZh_ = !fullWidthZh_;
+    engine_.SetFullWidth(fullWidthZh_);
+  } else {
+    fullWidthEn_ = !fullWidthEn_;
+  }
   if (langBar_) langBar_->Update();
 }
 
