@@ -33,6 +33,7 @@ ZhuinSettings LoadSettings() {
   s.startFullWidthEnglish = GetInt(L"StartFullWidthEnglish", 0, path) != 0;
   s.learn = GetInt(L"Learn", 1, path) != 0;
   s.emoji = GetInt(L"Emoji", 1, path) != 0;
+  s.mixedEnglish = GetInt(L"MixedEnglish", 1, path) != 0;
   s.fontSize = GetInt(L"FontSize", s.fontSize, path);
   if (s.perPage < 3) s.perPage = 3;
   if (s.perPage > static_cast<int>(s.selectKeys.size())) s.perPage = static_cast<int>(s.selectKeys.size());
@@ -56,6 +57,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"StartFullWidthEnglish", s.startFullWidthEnglish);
   putInt(L"Learn", s.learn);
   putInt(L"Emoji", s.emoji);
+  putInt(L"MixedEnglish", s.mixedEnglish);
   putInt(L"FontSize", s.fontSize);
   return ok;
 }

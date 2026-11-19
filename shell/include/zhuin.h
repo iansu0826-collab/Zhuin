@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 6
+#define ZHUIN_ABI_VERSION 7
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -63,6 +63,8 @@ void zhuin_session_set_options(ZhuinSession*, const char* select_keys, uint32_t 
 int32_t zhuin_session_key(ZhuinSession*, uint32_t key, int32_t shift);
 /* Would zhuin_session_key consume this key now? No side effects (use in key *tests*). */
 int32_t zhuin_session_would_handle(ZhuinSession*, uint32_t key, int32_t shift);
+/* Mixed Chinese/English (1, default): letters typed without tone keys that cannot be Bopomofo become English. */
+void zhuin_session_set_mixed_english(ZhuinSession*, int32_t on);
 /* Emoji related to the word at the cursor in the candidate list (1, default) or not (0). */
 void zhuin_session_set_emoji(ZhuinSession*, int32_t on);
 /* Full-width (1, default) or half-width (0): Ctrl punctuation, symbol keys and the symbol menu follow it. */

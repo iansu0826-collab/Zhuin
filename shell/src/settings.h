@@ -12,6 +12,7 @@ struct ZhuinSettings {
   bool startChinese = true;                // start in Chinese mode
   bool learn = true;                       // reorder candidates by the user's choices (learning)
   bool emoji = true;                       // emoji in the candidate list
+  bool mixedEnglish = true;                // letters that cannot be Bopomofo become English
   bool startFullWidth = true;              // Chinese mode starts full-width (punctuation and symbols)
   bool startFullWidthEnglish = false;      // English mode starts full-width (every printable key)
   int fontSize = 14;                       // candidate window font size (pt)
