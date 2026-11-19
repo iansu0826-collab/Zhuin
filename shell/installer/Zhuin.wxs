@@ -41,9 +41,10 @@
       <Component Id="SettingsExe">
         <File Id="SettingsExeFile" Source="$(DistDir)\x64\zhuin_settings.exe">
           <Shortcut Id="SettingsShortcut" Directory="StartMenuDir" Name="Zhuin 設定" WorkingDirectory="X64DIR" />
-          <Shortcut Id="UninstallShortcut" Directory="StartMenuDir" Name="解除安裝 Zhuin" Target="[System64Folder]msiexec.exe"
-                    Arguments="/x [ProductCode]" Description="解除安裝 Zhuin（保留學習資料）" />
         </File>
+        <!-- Not nested in the File: WiX v4 only allows Target on a component-level shortcut. -->
+        <Shortcut Id="UninstallShortcut" Directory="StartMenuDir" Name="解除安裝 Zhuin" Target="[System64Folder]msiexec.exe"
+                  Arguments="/x [ProductCode]" Description="解除安裝 Zhuin（保留學習資料）" />
         <RemoveFolder Id="RemoveStartMenuDir" Directory="StartMenuDir" On="uninstall" />
       </Component>
     </ComponentGroup>
