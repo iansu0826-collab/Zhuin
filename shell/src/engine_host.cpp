@@ -53,6 +53,7 @@ bool EngineHost::Ensure() {
   ZHUIN_LOAD(zhuin_session_new)
   ZHUIN_LOAD(zhuin_session_free)
   ZHUIN_LOAD(zhuin_session_set_options)
+  ZHUIN_LOAD(zhuin_session_set_full_width)
   ZHUIN_LOAD(zhuin_session_would_handle)
   ZHUIN_LOAD(zhuin_session_key)
   ZHUIN_LOAD(zhuin_session_ctrl_key)
@@ -84,6 +85,7 @@ bool EngineHost::Ensure() {
   session_ = zhuin_session_new_(engine_);
   if (!session_) return false;
   ApplySettings(LoadSettings());
+  zhuin_session_set_full_width_(session_, fullWidth_ ? 1 : 0);
   return true;
 }
 
@@ -91,6 +93,11 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   if (!session_) return;
   zhuin_session_set_options_(session_, ToUtf8(s.selectKeys).c_str(), static_cast<uint32_t>(s.perPage),
                              s.commitOnPunct ? 1 : 0, s.chinesePunct ? 1 : 0);
+}
+
+void EngineHost::SetFullWidth(bool on) {
+  fullWidth_ = on;
+  if (session_) zhuin_session_set_full_width_(session_, on ? 1 : 0);
 }
 
 void EngineHost::ReloadUserWords() {

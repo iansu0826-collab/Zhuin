@@ -181,7 +181,7 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    4
+    5
 }
 
 // ---------------------------------------------------------------- sessions
@@ -216,7 +216,7 @@ impl ZhuinSession {
     fn sync(&mut self) {
         self.preedit = CString::new(self.session.preedit().replace('\0', "")).unwrap_or_default();
         let page = self.session.page_candidates();
-        self.cands = page.iter().map(|(_, t)| CString::new(*t).unwrap_or_default()).collect();
+        self.cands = page.iter().map(|(_, t)| CString::new(t.as_str()).unwrap_or_default()).collect();
         self.labels = page.iter().map(|(k, _)| CString::new(k.to_string()).unwrap_or_default()).collect();
         self.title = CString::new(self.session.title().replace('\0', "")).unwrap_or_default();
     }
@@ -371,6 +371,22 @@ pub unsafe extern "C" fn zhuin_session_would_handle(s: *mut ZhuinSession, key: u
     guard(0, || {
         let Some(s) = sess(s) else { return 0 };
         to_key(key).map_or(0, |k| s.session.would_handle(k, shift != 0) as i32)
+    })
+}
+
+/// Full-width (1, default) or half-width (0) punctuation and symbols.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_set_full_width(s: *mut ZhuinSession, on: i32) {
+    guard((), || {
+        if let Some(s) = sess(s) {
+            let mut o = s.session.options().clone();
+            o.full_width = on != 0;
+            s.session.set_options(o);
+            s.sync();
+        }
     })
 }
 
@@ -678,7 +694,13 @@ mod tests {
             assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 0), 1);
             assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 1), 0);
             assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 0);
-            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 0); // Shift+, : left to the application
+            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 1); // full width (default): Shift+, types ＜
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "＜");
+            zhuin_session_set_full_width(s, 0);
+            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 0); // half width: left to the application
+            assert_eq!(zhuin_session_ctrl_key(s, ',' as u32, 0), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), ",");
+            zhuin_session_set_full_width(s, 1);
             assert_eq!(zhuin_session_would_handle_ctrl(s, ',' as u32, 0), 1);
             assert_eq!(zhuin_session_ctrl_key(s, ',' as u32, 0), 1);
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "，");

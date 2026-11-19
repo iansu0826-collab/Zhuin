@@ -19,6 +19,7 @@ class EngineHost {
   bool Ensure();  // loads library + model + session on first use
 
   void ApplySettings(const ZhuinSettings& s);
+  void SetFullWidth(bool on);  // remembered and applied when the engine loads
   void ReloadUserWords();
 
   bool WouldHandle(unsigned key, bool shift);
@@ -44,6 +45,7 @@ class EngineHost {
 
  private:
   bool tried_ = false;
+  bool fullWidth_ = true;
   HMODULE lib_ = nullptr;
   ZhuinEngine* engine_ = nullptr;
   ZhuinSession* session_ = nullptr;
@@ -56,6 +58,7 @@ class EngineHost {
   ZHUIN_FN(zhuin_session_new)
   ZHUIN_FN(zhuin_session_free)
   ZHUIN_FN(zhuin_session_set_options)
+  ZHUIN_FN(zhuin_session_set_full_width)
   ZHUIN_FN(zhuin_session_would_handle)
   ZHUIN_FN(zhuin_session_key)
   ZHUIN_FN(zhuin_session_ctrl_key)

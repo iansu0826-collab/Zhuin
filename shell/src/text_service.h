@@ -21,8 +21,9 @@
 //   Enter commit, Esc cancel, Backspace/Delete edit
 //   Ctrl+, . ' ; [ ]  and Ctrl+Shift+: ? ! { } ( ) _   Chinese punctuation (same as ASUS Smart Input)
 //   `  (the grave-accent key)   symbol menu: Tab/PageUp/PageDown change category, arrows move, Enter picks
-//   Shift (tap)  Chinese/English     Shift+Space  full/half width
-//   Shift+symbol keys are typed as ordinary half-width symbols by the application.
+//   Shift (tap)  Chinese/English     Shift+Space  full/half width (default full)
+//   Full width: Ctrl punctuation, symbol keys (Shift+9 -> （) and the symbol menu are full-width, and in
+//   English mode every printable key is. Half width: all of them are ordinary ASCII.
 class TextService : public ITfTextInputProcessorEx,
                     public ITfThreadMgrEventSink,
                     public ITfKeyEventSink,
