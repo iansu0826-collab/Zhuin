@@ -53,6 +53,8 @@ struct Node {
     word: u32,
     emit: f64,
     text: Option<String>,
+    /// Text chosen by the user that is not a lexicon word (e.g. an emoji): not "unknown".
+    custom: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -88,11 +90,15 @@ pub struct Engine {
     user_log: Vec<(String, String, String)>,
     user_saved: usize,
     user_words_seen: HashSet<String>,
+    /// How often the user picked each candidate text from the list (for ordering).
+    picks: HashMap<String, u32>,
+    unsaved_picks: Vec<String>,
+    learning: bool,
 }
 
 impl Engine {
     pub fn new(lex: Lexicon, lm: Lm) -> Self {
-        Engine { lex, lm, opts: Options::default(), user_log: Vec::new(), user_saved: 0, user_words_seen: HashSet::new() }
+        Engine { lex, lm, opts: Options::default(), user_log: Vec::new(), user_saved: 0, user_words_seen: HashSet::new(), picks: HashMap::new(), unsaved_picks: Vec::new(), learning: true }
     }
 
     fn build_nodes(&self, input: &[Syllable]) -> Vec<Node> {
@@ -122,6 +128,7 @@ impl Engine {
                             word: e.word,
                             emit: e.lp_reading + penalty + gamma * self.lm.log_prior(e.word),
                             text: None,
+                            custom: false,
                         });
                     }
                 }
@@ -133,6 +140,7 @@ impl Engine {
                 word: UNK,
                 emit: -self.opts.unk_penalty,
                 text: Some(input[s].to_string()),
+                custom: false,
             });
         }
         nodes
@@ -162,6 +170,13 @@ impl Engine {
                     nd.start == *ps && nd.end == *pe && text == pt && nd.text.is_none()
                 })
             });
+            // A pin whose text is not a lexicon word for that span (an emoji, say) becomes its own node.
+            for (ps, pe, pt) in pins {
+                let have = nodes.iter().any(|nd| nd.start == *ps && nd.end == *pe);
+                if !have && *pe <= n && ps < pe {
+                    nodes.push(Node { start: *ps, end: *pe, word: UNK, emit: 0.0, text: Some(pt.clone()), custom: true });
+                }
+            }
         }
         let mut starts: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
         for (i, nd) in nodes.iter().enumerate() {
@@ -222,7 +237,7 @@ impl Engine {
             while hyps[cur as usize].node != NO_NODE {
                 let nd = &nodes[hyps[cur as usize].node as usize];
                 let text = nd.text.clone().unwrap_or_else(|| self.lex.word_str(nd.word).to_string());
-                segs.push(Segment { start: nd.start, end: nd.end, text, unk: nd.text.is_some() });
+                segs.push(Segment { start: nd.start, end: nd.end, text, unk: nd.text.is_some() && !nd.custom });
                 cur = hyps[cur as usize].prev;
             }
             segs.reverse();
@@ -328,7 +343,59 @@ impl Engine {
     }
 
     /// Learn from a committed sentence (list of words the user accepted).
+    /// Turn learning from the user's choices on or off. Off: nothing new is learned and what was
+    /// learned before (n-gram overlay, pick counts) is ignored until it is turned back on.
+    /// User-defined words are not affected.
+    pub fn set_learning(&mut self, on: bool) {
+        self.learning = on;
+        self.lm.use_overlay = on;
+    }
+    pub fn learning(&self) -> bool {
+        self.learning
+    }
+
+    /// The user picked `text` from a candidate list.
+    pub fn record_pick(&mut self, text: &str) {
+        if !self.learning {
+            return;
+        }
+        *self.picks.entry(text.to_string()).or_default() += 1;
+        self.unsaved_picks.push(text.to_string());
+    }
+    pub fn pick_count(&self, text: &str) -> u32 {
+        if self.learning { self.picks.get(text).copied().unwrap_or(0) } else { 0 }
+    }
+    /// Ordering bonus (log scale) for candidates the user picked before.
+    pub fn pick_bonus(&self, text: &str) -> f64 {
+        3.0 * (1.0 + self.pick_count(text) as f64).ln()
+    }
+    /// New picks as lines to append to the picks file; marks them saved.
+    pub fn take_unsaved_picks(&mut self) -> String {
+        let mut out = String::new();
+        for p in self.unsaved_picks.drain(..) {
+            out.push_str(&p);
+            out.push('\n');
+        }
+        out
+    }
+    /// Load a picks file (one picked text per line).
+    pub fn load_picks<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
+        let mut n = 0;
+        for line in r.lines() {
+            let line = line?;
+            let t = line.trim_end_matches(['\r', '\n']);
+            if !t.is_empty() {
+                *self.picks.entry(t.to_string()).or_default() += 1;
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
     pub fn learn(&mut self, words: &[&str]) {
+        if !self.learning {
+            return;
+        }
         let (mut u, mut v) = (BOS, BOS);
         for w in words {
             match self.lex.word_id(w) {

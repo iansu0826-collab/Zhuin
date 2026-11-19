@@ -16,6 +16,7 @@ USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
                 [--prior <word freq file> [--prior-weight W]]
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--verbose]
+  zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
 ";
 
@@ -126,6 +127,18 @@ fn main() -> std::io::Result<()> {
             let cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
             let rep = evaluate(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"));
             println!("{}", rep);
+        }
+        "candidates" => {
+            let mut engine = load_model(Path::new(&req(rest, "--model")))?;
+            let keys = req(rest, "--keys");
+            let mut s = zhuin_core::Session::new();
+            for c in keys.chars() {
+                s.handle_key(&mut engine, zhuin_core::Key::Char(c), false);
+            }
+            println!("preedit: {}", s.preedit());
+            s.handle_key(&mut engine, zhuin_core::Key::Down, false);
+            let page: Vec<String> = s.page_candidates().iter().map(|(k, t)| format!("{k}.{t}")).collect();
+            println!("page 1/{}: {}", s.page_count(), page.join("  "));
         }
         "convert" => {
             let mut engine = load_model(Path::new(&req(rest, "--model")))?;

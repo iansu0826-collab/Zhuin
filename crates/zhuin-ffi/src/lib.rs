@@ -55,6 +55,9 @@ pub unsafe extern "C" fn zhuin_open(model_dir: *const c_char, user_file: *const 
             }
         }
         let user_words = user_file.as_ref().map(|p| p.with_file_name("user_words.tsv"));
+        if let Some(f) = user_file.as_ref().and_then(|p| std::fs::File::open(p.with_file_name("picks.tsv")).ok()) {
+            let _ = engine.load_picks(BufReader::new(f));
+        }
         let mut e = ZhuinEngine { engine, user_file, user_words };
         load_words(&mut e);
         Box::into_raw(Box::new(e))
@@ -181,7 +184,7 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    5
+    6
 }
 
 // ---------------------------------------------------------------- sessions
@@ -222,15 +225,25 @@ impl ZhuinSession {
     }
 }
 
+fn append(path: &std::path::Path, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+/// Append what the engine learned (n-grams, picks) to the user files.
 fn persist(eng: &mut ZhuinEngine) {
     let lines = eng.engine.take_unsaved_user_lines();
-    if let (Some(p), false) = (&eng.user_file, lines.is_empty()) {
-        if let Some(dir) = p.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-            let _ = f.write_all(lines.as_bytes());
-        }
+    let picks = eng.engine.take_unsaved_picks();
+    if let Some(p) = eng.user_file.clone() {
+        append(&p, &lines);
+        append(&p.with_file_name("picks.tsv"), &picks);
     }
 }
 
@@ -347,16 +360,7 @@ pub unsafe extern "C" fn zhuin_session_key(s: *mut ZhuinSession, key: u32, shift
         let Some(k) = to_key(key) else { return 0 };
         let eng = &mut (*s.engine);
         let handled = s.session.handle_key(&mut eng.engine, k, shift != 0);
-        // Persist what the engine learned from commits.
-        let lines = eng.engine.take_unsaved_user_lines();
-        if let (Some(p), false) = (&eng.user_file, lines.is_empty()) {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-                let _ = f.write_all(lines.as_bytes());
-            }
-        }
+        persist(eng);
         s.sync();
         handled as i32
     })
@@ -371,6 +375,36 @@ pub unsafe extern "C" fn zhuin_session_would_handle(s: *mut ZhuinSession, key: u
     guard(0, || {
         let Some(s) = sess(s) else { return 0 };
         to_key(key).map_or(0, |k| s.session.would_handle(k, shift != 0) as i32)
+    })
+}
+
+/// Learn from the user's choices (1, default) or not (0). Off also ignores what was learned
+/// before (it is kept on disk and used again when turned back on). User words are unaffected.
+///
+/// # Safety
+/// `e` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_set_learning(e: *mut ZhuinEngine, on: i32) {
+    guard((), || {
+        if let Some(e) = e.as_mut() {
+            e.engine.set_learning(on != 0);
+        }
+    })
+}
+
+/// Show emoji related to the word at the cursor in the candidate list (1, default) or not (0).
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_set_emoji(s: *mut ZhuinSession, on: i32) {
+    guard((), || {
+        if let Some(s) = sess(s) {
+            let mut o = s.session.options().clone();
+            o.emoji = on != 0;
+            s.session.set_options(o);
+            s.sync();
+        }
     })
 }
 
@@ -402,6 +436,7 @@ pub unsafe extern "C" fn zhuin_session_ctrl_key(s: *mut ZhuinSession, key: u32, 
         let Some(c) = char::from_u32(key).filter(|c| c.is_ascii_graphic()) else { return 0 };
         let eng = &mut (*s.engine);
         let handled = s.session.ctrl_key(&mut eng.engine, c, shift != 0);
+        persist(eng);
         s.sync();
         handled as i32
     })
@@ -456,12 +491,7 @@ pub unsafe extern "C" fn zhuin_session_flush(s: *mut ZhuinSession) {
         let Some(s) = sess(s) else { return };
         let eng = &mut (*s.engine);
         s.session.flush(&mut eng.engine);
-        let lines = eng.engine.take_unsaved_user_lines();
-        if let (Some(p), false) = (&eng.user_file, lines.is_empty()) {
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
-                let _ = f.write_all(lines.as_bytes());
-            }
-        }
+        persist(eng);
         s.sync();
     })
 }
@@ -714,6 +744,22 @@ mod tests {
             assert_eq!(zhuin_session_choosing(s), 0);
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "「");
             assert_eq!(zhuin_session_select_row(s, 0), 0); // nothing open any more
+            // picking a word candidate is remembered in picks.tsv
+            type_keys(s, "g4");
+            zhuin_session_key(s, ZHUIN_KEY_DOWN, 0);
+            assert_eq!(zhuin_session_select_row(s, 1), 1);
+            zhuin_session_key(s, ZHUIN_KEY_ENTER, 0);
+            zhuin_session_commit(s);
+            assert_eq!(std::fs::read_to_string(user.with_file_name("picks.tsv")).unwrap().lines().count(), 1);
+            zhuin_set_learning(e, 0);
+            type_keys(s, "g4");
+            zhuin_session_key(s, ZHUIN_KEY_DOWN, 0);
+            zhuin_session_select_row(s, 1);
+            zhuin_session_key(s, ZHUIN_KEY_ENTER, 0);
+            zhuin_session_commit(s);
+            assert_eq!(std::fs::read_to_string(user.with_file_name("picks.tsv")).unwrap().lines().count(), 1); // off: not recorded
+            zhuin_set_learning(e, 1);
+            zhuin_session_set_emoji(s, 0);
 
             // User word from user_words.tsv is active.
             type_keys(s, "94w96");

@@ -30,6 +30,8 @@ ZhuinSettings LoadSettings() {
   s.chinesePunct = GetInt(L"ChinesePunct", 1, path) != 0;
   s.startChinese = GetInt(L"StartChinese", 1, path) != 0;
   s.startFullWidth = GetInt(L"StartFullWidth", 1, path) != 0;
+  s.learn = GetInt(L"Learn", 1, path) != 0;
+  s.emoji = GetInt(L"Emoji", 1, path) != 0;
   s.fontSize = GetInt(L"FontSize", s.fontSize, path);
   if (s.perPage < 3) s.perPage = 3;
   if (s.perPage > static_cast<int>(s.selectKeys.size())) s.perPage = static_cast<int>(s.selectKeys.size());
@@ -50,6 +52,8 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"ChinesePunct", s.chinesePunct);
   putInt(L"StartChinese", s.startChinese);
   putInt(L"StartFullWidth", s.startFullWidth);
+  putInt(L"Learn", s.learn);
+  putInt(L"Emoji", s.emoji);
   putInt(L"FontSize", s.fontSize);
   return ok;
 }

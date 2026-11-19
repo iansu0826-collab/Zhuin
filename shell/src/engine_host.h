@@ -59,6 +59,8 @@ class EngineHost {
   ZHUIN_FN(zhuin_session_free)
   ZHUIN_FN(zhuin_session_set_options)
   ZHUIN_FN(zhuin_session_set_full_width)
+  ZHUIN_FN(zhuin_set_learning)
+  ZHUIN_FN(zhuin_session_set_emoji)
   ZHUIN_FN(zhuin_session_would_handle)
   ZHUIN_FN(zhuin_session_key)
   ZHUIN_FN(zhuin_session_ctrl_key)

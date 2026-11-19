@@ -54,6 +54,8 @@ bool EngineHost::Ensure() {
   ZHUIN_LOAD(zhuin_session_free)
   ZHUIN_LOAD(zhuin_session_set_options)
   ZHUIN_LOAD(zhuin_session_set_full_width)
+  ZHUIN_LOAD(zhuin_set_learning)
+  ZHUIN_LOAD(zhuin_session_set_emoji)
   ZHUIN_LOAD(zhuin_session_would_handle)
   ZHUIN_LOAD(zhuin_session_key)
   ZHUIN_LOAD(zhuin_session_ctrl_key)
@@ -93,6 +95,8 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   if (!session_) return;
   zhuin_session_set_options_(session_, ToUtf8(s.selectKeys).c_str(), static_cast<uint32_t>(s.perPage),
                              s.commitOnPunct ? 1 : 0, s.chinesePunct ? 1 : 0);
+  zhuin_set_learning_(engine_, s.learn ? 1 : 0);
+  zhuin_session_set_emoji_(session_, s.emoji ? 1 : 0);
 }
 
 void EngineHost::SetFullWidth(bool on) {

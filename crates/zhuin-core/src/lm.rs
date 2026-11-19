@@ -126,6 +126,10 @@ pub struct Lm {
     n_tri: usize,
     off: [usize; 6], // ctx2, cont1, bioff, bi, ctx3, tri
     ov: Overlay,
+    /// Boosts for user-defined words (independent of learning; always applied).
+    user_boost: FastMap<u32, f64>,
+    /// Apply what was learned from the user's choices (the overlay). Off = the stored model only.
+    pub use_overlay: bool,
 }
 
 #[inline]
@@ -178,6 +182,8 @@ impl Lm {
             start,
             len,
             ov: Overlay::default(),
+            user_boost: FastMap::default(),
+            use_overlay: true,
         };
         let mut lm = lm;
         lm.prior_off = lm.off[5] + 8 * lm.n_tri;
@@ -220,7 +226,7 @@ impl Lm {
             let s = self.s();
             c = Ctx2 { raw_tot: f32_at(s, o), cont_tot: f32_at(s, o + 4), types: f32_at(s, o + 8) };
         }
-        if let Some(&(a, b, t)) = self.ov.ctx2.get(&v) {
+        if let Some(&(a, b, t)) = self.ov.ctx2.get(&v).filter(|_| self.use_overlay) {
             c.raw_tot += a;
             c.cont_tot += b;
             c.types += t;
@@ -233,7 +239,7 @@ impl Lm {
         if (w as usize) < self.n_words {
             c = f32_at(self.s(), self.off[1] + 4 * w as usize) as f64;
         }
-        c + self.ov.cont1.get(&w).copied().unwrap_or(0.0) as f64
+        c + if self.use_overlay { self.ov.cont1.get(&w).copied().unwrap_or(0.0) as f64 } else { 0.0 }
     }
 
     fn bi(&self, v: u32, w: u32) -> Bi {
@@ -256,7 +262,7 @@ impl Lm {
                 }
             }
         }
-        if let Some(&(c, cont)) = self.ov.bi.get(&(v, w)) {
+        if let Some(&(c, cont)) = self.ov.bi.get(&(v, w)).filter(|_| self.use_overlay) {
             b.c += c;
             b.cont += cont;
         }
@@ -285,7 +291,7 @@ impl Lm {
                 break;
             }
         }
-        if let Some(&(t, ty)) = self.ov.ctx3.get(&(u, v)) {
+        if let Some(&(t, ty)) = self.ov.ctx3.get(&(u, v)).filter(|_| self.use_overlay) {
             c.tot += t;
             c.types += ty;
         }
@@ -309,7 +315,7 @@ impl Lm {
                 break;
             }
         }
-        c + self.ov.tri.get(&(u, v, w)).copied().unwrap_or(0.0)
+        c + if self.use_overlay { self.ov.tri.get(&(u, v, w)).copied().unwrap_or(0.0) } else { 0.0 }
     }
 
     /// ln of the word's share of the frequency prior (0 when the model has no prior).
@@ -331,8 +337,10 @@ impl Lm {
     }
 
     fn p1(&self, w: u32) -> f64 {
-        let c = self.cont1(w) + self.prior1(w) + self.ov.boost.get(&w).copied().unwrap_or(0.0);
-        (c + self.alpha) / (self.cont1_total + self.prior_total + self.ov.cont1_total + self.alpha * self.vocab)
+        let learned = if self.use_overlay { self.ov.boost.get(&w).copied().unwrap_or(0.0) } else { 0.0 };
+        let learned_total = if self.use_overlay { self.ov.cont1_total } else { 0.0 };
+        let c = self.cont1(w) + self.prior1(w) + self.user_boost.get(&w).copied().unwrap_or(0.0) + learned;
+        (c + self.alpha) / (self.cont1_total + self.prior_total + learned_total + self.alpha * self.vocab)
     }
 
     fn p2_cont(&self, v: u32, w: u32) -> f64 {
@@ -387,7 +395,7 @@ impl Lm {
 
     /// Add a unigram boost (pseudo-frequency) for a word, e.g. a user word.
     pub fn add_boost(&mut self, w: u32, weight: f64) {
-        *self.ov.boost.entry(w).or_default() += weight;
+        *self.user_boost.entry(w).or_default() += weight;
     }
 
     /// Record a user-committed word with its two-word history.
