@@ -721,3 +721,101 @@ fn emoji_is_never_made_the_default() {
     typ(&mut s, &mut e, "cl3");
     assert_eq!(s.preedit(), "好");
 }
+
+#[test]
+fn letters_that_cannot_be_bopomofo_become_english() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "hello"); // ㄘㄍ... cannot be one syllable without a tone key
+    assert_eq!(s.preedit(), "hello");
+    typ(&mut s, &mut e, " "); // Space ends the word and keeps a space
+    typ(&mut s, &mut e, "su3"); // back to Chinese
+    assert_eq!(s.preedit(), "hello 你");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "hello 你");
+}
+
+#[test]
+fn english_inside_a_chinese_sentence() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3iphone");
+    assert_eq!(s.preedit(), "你iphone");
+    s.handle_key(&mut e, Key::Char('i'), true); // Shift+i in an English word: capital
+    typ(&mut s, &mut e, "s.3");               // digits and symbols are literal in an English word
+    assert_eq!(s.preedit(), "你iphoneIs.3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你iphoneIs.3");
+}
+
+#[test]
+fn shift_letter_while_composing_starts_a_capitalised_word() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3");
+    assert!(s.handle_key(&mut e, Key::Char('p'), true));
+    typ(&mut s, &mut e, "hone");
+    assert_eq!(s.preedit(), "你Phone");
+}
+
+#[test]
+fn backspace_can_turn_english_back_into_bopomofo() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English
+    assert_eq!(s.preedit(), "he");
+    s.handle_key(&mut e, Key::Backspace, false); // "h" = ㄘ is a syllable again
+    assert_eq!(s.preedit(), "ㄘ");
+    typ(&mut s, &mut e, "4");
+    assert!(!s.preedit().contains('h'));
+}
+
+#[test]
+fn an_invalid_lone_syllable_plus_space_is_english() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "e "); // ㄍ alone is not a syllable
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "e ");
+}
+
+#[test]
+fn chinese_typed_with_tones_is_never_english() {
+    let (mut e, mut s) = (engine(), Session::new());
+    // every syllable ends with a tone key or space, as Bopomofo typists do
+    typ(&mut s, &mut e, "su3cl3g4w8 ji3a8 ");
+    assert!(s.preedit().chars().all(|c| !c.is_ascii_alphabetic()), "{}", s.preedit());
+}
+
+#[test]
+fn mixed_english_can_be_turned_off() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { mixed_english: false, ..Options::default() });
+    typ(&mut s, &mut e, "hello");
+    assert!(!s.preedit().contains("hello"));
+}
+
+#[test]
+fn down_on_an_english_word_offers_the_bopomofo_reading() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3cl3"); // 你好 typed normally
+    s.reset();
+    typ(&mut s, &mut e, "sucl"); // the same keys without tones look like English
+    assert_eq!(s.preedit(), "sucl");
+    s.handle_key(&mut e, Key::Down, false);
+    assert_eq!(s.title(), "英文 / 注音");
+    let list: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    assert_eq!(list[0], "sucl");
+    assert_eq!(list.len(), 2);
+    s.select_row(&mut e, 1);
+    assert_eq!(s.preedit(), list[1]);
+    assert!(!s.preedit().contains('s'));
+}
+
+#[test]
+fn short_english_words_are_offered_as_candidates() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "so "); // ㄋㄟ: valid Bopomofo, so it stays Chinese ...
+    assert_ne!(s.preedit(), "so ");
+    s.handle_key(&mut e, Key::Down, false); // ... but "so" is in the list
+    let idx = s.page_candidates().iter().position(|(_, t)| t.trim() == "so").unwrap();
+    s.select_row(&mut e, idx);
+    typ(&mut s, &mut e, "su3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "so 你");
+}

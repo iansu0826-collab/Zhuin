@@ -187,7 +187,7 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    6
+    7
 }
 
 // ---------------------------------------------------------------- sessions
@@ -407,6 +407,23 @@ pub unsafe extern "C" fn zhuin_session_set_emoji(s: *mut ZhuinSession, on: i32) 
         if let Some(s) = sess(s) {
             let mut o = s.session.options().clone();
             o.emoji = on != 0;
+            s.session.set_options(o);
+            s.sync();
+        }
+    })
+}
+
+/// Mixed Chinese/English typing (1, default): letters typed without tone keys that cannot be
+/// Bopomofo become English automatically. 0 = always Bopomofo.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_set_mixed_english(s: *mut ZhuinSession, on: i32) {
+    guard((), || {
+        if let Some(s) = sess(s) {
+            let mut o = s.session.options().clone();
+            o.mixed_english = on != 0;
             s.session.set_options(o);
             s.sync();
         }
@@ -766,6 +783,16 @@ mod tests {
             assert_eq!(std::fs::read_to_string(user.with_file_name("picks.tsv")).unwrap().lines().count(), 1); // off: not recorded
             zhuin_set_learning(e, 1);
             zhuin_session_set_emoji(s, 0);
+            // mixed English
+            zhuin_session_reset(s);
+            type_keys(s, "hello");
+            assert_eq!(CStr::from_ptr(zhuin_session_preedit(s)).to_str().unwrap(), "hello");
+            zhuin_session_reset(s);
+            zhuin_session_set_mixed_english(s, 0);
+            type_keys(s, "hello");
+            assert_ne!(CStr::from_ptr(zhuin_session_preedit(s)).to_str().unwrap(), "hello");
+            zhuin_session_reset(s);
+            zhuin_session_set_mixed_english(s, 1);
 
             // User word from user_words.tsv is active.
             type_keys(s, "94w96");

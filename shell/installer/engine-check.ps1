@@ -21,7 +21,7 @@ public static class Zhuin {
   public static string Str(IntPtr p) { return p == IntPtr.Zero ? null : Marshal.PtrToStringUTF8(p); }
 }
 "@
-Check 'engine ABI version = 6' ([Zhuin]::zhuin_abi_version() -eq 6)
+Check 'engine ABI version = 7' ([Zhuin]::zhuin_abi_version() -eq 7)
 $e = [Zhuin]::zhuin_open("$Dest\model", $UserFile)
 Check 'engine opens the installed model' ($e -ne [IntPtr]::Zero)
 if ($e -ne [IntPtr]::Zero) {

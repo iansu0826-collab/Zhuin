@@ -52,6 +52,8 @@ pub struct Options {
     pub full_width: bool,
     /// Offer emoji related to the word at the cursor in the candidate list.
     pub emoji: bool,
+    /// Mixed Chinese/English: letters that cannot be Bopomofo typed without tones become English.
+    pub mixed_english: bool,
 }
 
 impl Default for Options {
@@ -64,6 +66,7 @@ impl Default for Options {
             max_items: 40,
             full_width: true,
             emoji: true,
+            mixed_english: true,
         }
     }
 }
@@ -73,6 +76,8 @@ enum Item {
     /// Typed keys of one finished syllable, e.g. `"su3"`.
     Syl(String),
     Punct(String),
+    /// English typed in Chinese mode (mixed input), shown and committed as is.
+    Eng(String),
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +92,8 @@ pub struct Cand {
     pub text: String,
     /// Number of syllables the word covers.
     pub len: usize,
+    /// An English word: choosing it replaces the syllables with English text.
+    pub english: bool,
 }
 
 #[derive(Debug)]
@@ -118,6 +125,8 @@ struct PunctMenu {
     cands: Vec<String>,
     page: usize,
     sel: usize,
+    /// For an English word: its keys, so the second choice can turn it back into Bopomofo.
+    english_keys: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -129,6 +138,8 @@ struct SymbolMenu {
 
 #[derive(Default)]
 pub struct Session {
+    /// Index of the English item being typed, if any.
+    eng_item: Option<usize>,
     punct_menu: Option<PunctMenu>,
     symbols: Option<SymbolMenu>,
     quick_text: Vec<String>,
@@ -200,6 +211,50 @@ pub fn to_full(c: char) -> char {
     }
 }
 
+/// Common short English words that are also valid Bopomofo (so they cannot be detected while
+/// typing); offered in the candidate list instead. Picked from the most frequent English words
+/// (FrequencyWords, OpenSubtitles 2018, CC BY-SA 4.0).
+const SHORT_ENGLISH: &[&str] = &[
+    "i", "no", "so", "go", "up", "yo", "sup", "ai", "dj", "hk", "jp", "fm", "ap", "co", "el", "al", "jo",
+];
+
+/// Mixed input rule: Chinese syllables are always ended by a tone key or Space, so keys typed in
+/// a row that split into two or more syllables, or into a syllable that does not exist, are English.
+/// `complete`: the run has ended (Space), so a partial syllable (ㄍ alone) counts as invalid too.
+fn looks_english(eng: &Engine, keys: &str, complete: bool) -> bool {
+    let syl = parse_stream(&keys_to_bopomofo(keys), 0);
+    match syl.as_slice() {
+        [] => false,
+        [s] => !eng.is_valid_syllable(*s) && (complete || !eng.is_syllable_prefix(*s)),
+        _ => true,
+    }
+}
+
+/// Only Bopomofo keys (lowercase letters, digits and , . / ; -), so the text can be read as Bopomofo.
+fn is_bopomofo_keys(t: &str) -> bool {
+    !t.is_empty() && t.chars().all(|c| dachen_key(c).is_some() && c != ' ')
+}
+
+/// Split Bopomofo keys into one key string per syllable (same rule as typing).
+fn split_syllable_keys(keys: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in keys.chars() {
+        let mut test = cur.clone();
+        test.push(c);
+        if !cur.is_empty() && parse_stream(&keys_to_bopomofo(&test), 0).len() >= 2 {
+            out.push(std::mem::take(&mut cur));
+            cur.push(c);
+        } else {
+            cur = test;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 /// The character a US-layout key produces with Shift.
 fn shifted(c: char) -> char {
     match c {
@@ -269,8 +324,8 @@ impl Session {
 
     /// Title of the open list (the symbol category), empty for ordinary candidates.
     pub fn title(&self) -> String {
-        if self.punct_menu.is_some() {
-            return "標點符號".to_string();
+        if let Some(m) = &self.punct_menu {
+            return if matches!(self.items.get(m.item), Some(Item::Eng(_))) { "英文 / 注音".to_string() } else { "標點符號".to_string() };
         }
         match &self.symbols {
             Some(m) => {
@@ -431,6 +486,7 @@ impl Session {
         self.choosing = None;
         self.symbols = None;
         self.punct_menu = None;
+        self.eng_item = None;
         self.view = None;
     }
 
@@ -468,6 +524,7 @@ impl Session {
         if !self.would_handle_ctrl(c, shift) {
             return false;
         }
+        self.eng_item = None;
         if self.punct_menu.is_some() {
             self.close_punct_menu(eng, None); // keep the previous default
         }
@@ -489,7 +546,7 @@ impl Session {
             self.pins_insert(self.cursor);
             self.items.insert(self.cursor, Item::Punct(cands[0].clone()));
             self.cursor += 1;
-            self.punct_menu = Some(PunctMenu { item: self.cursor - 1, cands, page: 0, sel: 0 });
+            self.punct_menu = Some(PunctMenu { item: self.cursor - 1, cands, page: 0, sel: 0, english_keys: None });
         } else {
             self.punct(eng, &conv(p));
         }
@@ -517,6 +574,9 @@ impl Session {
     // ------------------------------------------------------------ normal mode
 
     fn dispatch_normal(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        if let Some(handled) = self.dispatch_english(eng, key, shift) {
+            return handled;
+        }
         let composing = self.is_composing();
         match key {
             Key::Char(' ') if shift => false,
@@ -526,8 +586,13 @@ impl Session {
                 }
                 if self.pending.is_empty() {
                     self.open_choosing(eng);
+                } else if self.opts.mixed_english && looks_english(eng, &self.pending, true) {
+                    // e.g. 'e' + Space: ㄍ alone is not a syllable -> the English word "e "
+                    let t = std::mem::take(&mut self.pending);
+                    self.to_english(t + " ");
+                    self.eng_item = None;
                 } else {
-                    self.type_key(' ');
+                    self.type_key(eng, ' ');
                 }
                 true
             }
@@ -538,7 +603,13 @@ impl Session {
             }
             Key::Char(c) => {
                 if !shift && dachen_key(c).is_some() {
-                    self.type_key(c);
+                    self.type_key(eng, c);
+                    return true;
+                }
+                // Shift+letter while composing starts an English word (capitalised).
+                if shift && c.is_ascii_alphabetic() && composing && self.opts.mixed_english {
+                    self.finalize_pending();
+                    self.to_english(c.to_ascii_uppercase().to_string());
                     return true;
                 }
                 // Symbol keys follow the full/half-width mode: full-width ones are typed by us,
@@ -608,7 +679,7 @@ impl Session {
         }
     }
 
-    fn type_key(&mut self, c: char) {
+    fn type_key(&mut self, eng: &Engine, c: char) {
         if self.pending.is_empty() && matches!(c, '3' | '4' | '6' | ' ') {
             return; // stray tone / space with nothing to attach to
         }
@@ -617,6 +688,10 @@ impl Session {
         }
         let mut test = self.pending.clone();
         test.push(c);
+        if self.opts.mixed_english && !is_terminator(c) && c != '7' && looks_english(eng, &test, false) {
+            self.to_english(test);
+            return;
+        }
         if parse_stream(&keys_to_bopomofo(&test), 0).len() >= 2 {
             // `c` cannot extend the current syllable: it starts a new one.
             self.finalize_pending();
@@ -627,6 +702,90 @@ impl Session {
         if is_terminator(c) || (c == '7' && self.pending.len() > 1) {
             self.finalize_pending();
         }
+    }
+
+    /// Replace the pending keys with an English word being typed at the cursor.
+    fn to_english(&mut self, text: String) {
+        self.pending.clear();
+        let pos = self.cursor;
+        self.pins_insert(pos);
+        self.items.insert(pos, Item::Eng(text));
+        self.cursor = pos + 1;
+        self.eng_item = Some(pos);
+    }
+
+    /// Keys typed while an English word is active. Returns `Some(handled)` when consumed here.
+    fn dispatch_english(&mut self, eng: &mut Engine, key: Key, shift: bool) -> Option<bool> {
+        let i = self.eng_item?;
+        if i + 1 != self.cursor || !matches!(self.items.get(i), Some(Item::Eng(_))) {
+            self.eng_item = None;
+            return None;
+        }
+        match key {
+            Key::Char('`') if !shift => {
+                self.eng_item = None;
+                None
+            }
+            Key::Char(c) => {
+                if let Some(Item::Eng(t)) = self.items.get_mut(i) {
+                    if c == ' ' {
+                        t.push(' '); // the word ends with a space
+                        self.eng_item = None;
+                    } else {
+                        t.push(if shift { shifted(c) } else { c });
+                    }
+                }
+                Some(true)
+            }
+            Key::Backspace => {
+                let (mut remove, mut revert) = (false, None);
+                if let Some(Item::Eng(t)) = self.items.get_mut(i) {
+                    t.pop();
+                    if t.is_empty() {
+                        remove = true;
+                    } else if self.opts.mixed_english && is_bopomofo_keys(t) && !looks_english(eng, t, false) {
+                        revert = Some(t.clone()); // what is left can be Bopomofo again
+                    }
+                }
+                if remove || revert.is_some() {
+                    self.items.remove(i);
+                    self.pins_remove(i);
+                    self.cursor = i;
+                    self.eng_item = None;
+                    if let Some(k) = revert {
+                        self.pending = k;
+                    }
+                }
+                Some(true)
+            }
+            Key::Down => {
+                self.open_english_menu(eng, i);
+                Some(true)
+            }
+            _ => {
+                self.eng_item = None;
+                None
+            }
+        }
+    }
+
+    /// List for an English word: keep it, or read its keys as Bopomofo.
+    fn open_english_menu(&mut self, eng: &Engine, i: usize) {
+        let Some(Item::Eng(t)) = self.items.get(i) else { return };
+        let word = t.trim_end().to_string();
+        let mut cands = vec![word.clone()];
+        let mut keys = None;
+        if is_bopomofo_keys(&word) {
+            let syl = parse_stream(&keys_to_bopomofo(&word), 0);
+            if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
+                if c.text != word {
+                    cands.push(c.text);
+                    keys = Some(word);
+                }
+            }
+        }
+        self.eng_item = None;
+        self.punct_menu = Some(PunctMenu { item: i, cands, page: 0, sel: 0, english_keys: keys });
     }
 
     /// An item was inserted at `pos`: later choices move right; a choice split by it is dropped.
@@ -704,6 +863,23 @@ impl Session {
     /// Close the Ctrl+[ / Ctrl+] list, replacing the default with `chosen` if given.
     fn close_punct_menu(&mut self, eng: &mut Engine, chosen: Option<String>) {
         let Some(m) = self.punct_menu.take() else { return };
+        if let Some(keys) = m.english_keys.as_ref().or(None) {
+            // English word: the second choice turns it back into Bopomofo syllables.
+            if chosen.is_some() && chosen.as_deref() == m.cands.get(1).map(|s| s.as_str()) {
+                self.items.remove(m.item);
+                self.pins_remove(m.item);
+                let parts = split_syllable_keys(keys);
+                for (j, k) in parts.iter().enumerate() {
+                    self.pins_insert(m.item + j);
+                    self.items.insert(m.item + j, Item::Syl(k.clone()));
+                }
+                self.cursor = m.item + parts.len();
+            }
+            return;
+        }
+        if matches!(self.items.get(m.item), Some(Item::Eng(_))) {
+            return; // English word kept as is
+        }
         if let (Some(t), Some(Item::Punct(p))) = (chosen, self.items.get_mut(m.item)) {
             *p = t;
         }
@@ -832,6 +1008,10 @@ impl Session {
             return;
         }
         let mut f = if self.cursor < n { self.cursor } else { n - 1 };
+        if matches!(self.items[f], Item::Eng(_)) {
+            self.open_english_menu(eng, f);
+            return;
+        }
         if matches!(self.items[f], Item::Punct(_)) {
             if f > 0 && matches!(self.items[f - 1], Item::Syl(_)) {
                 f -= 1;
@@ -848,15 +1028,13 @@ impl Session {
             return;
         };
         let seg = &run.best[k];
-        if seg.unk {
-            return;
-        }
+        let unk = seg.unk; // no lexicon word: only English / emoji alternatives are possible
         let word_id = |s: &Segment| eng.lex.word_id(&s.text).filter(|&id| id > UNK).unwrap_or(UNK);
         let v = if k >= 1 { word_id(&run.best[k - 1]) } else { BOS };
         let u = if k >= 2 { word_id(&run.best[k - 2]) } else { BOS };
         let cur_len = seg.end - seg.start;
 
-        let mut raw = eng.word_candidates(&run.input, seg.start, (u, v));
+        let mut raw = if unk { Vec::new() } else { eng.word_candidates(&run.input, seg.start, (u, v)) };
         // Words the user picked before move up (when learning is on).
         for c in raw.iter_mut() {
             c.2 += eng.pick_bonus(&c.1);
@@ -870,9 +1048,23 @@ impl Session {
         let cands: Vec<Cand> = raw
             .into_iter()
             .filter(|(len, text, _)| seen.insert((*len, text.clone())))
-            .map(|(len, text, _)| Cand { text, len })
+            .map(|(len, text, _)| Cand { text, len, english: false })
             .collect();
         let mut cands = cands;
+        if self.opts.mixed_english {
+            // Short English words that are also valid Bopomofo (so, go, no ...): offer them too.
+            let typed: String = (run.first + seg.start..run.first + seg.end)
+                .filter_map(|i| match self.items.get(i) {
+                    Some(Item::Syl(k)) => Some(k.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let word = typed.trim_end_matches(' ');
+            if SHORT_ENGLISH.contains(&word) {
+                let text = if typed.ends_with(' ') { format!("{word} ") } else { word.to_string() };
+                cands.insert(cands.len().min(5), Cand { text, len: cur_len, english: true });
+            }
+        }
         if self.opts.emoji {
             // Emoji for the word at the cursor first, then for the other words of the sentence
             // (nearest first). They replace the word at the cursor when chosen.
@@ -894,7 +1086,7 @@ impl Session {
             emojis.sort_by_key(|e| std::cmp::Reverse(eng.pick_count(e)));
             let at = cands.len().min(5); // shown on the first page, under the best words
             for (j, e) in emojis.into_iter().enumerate() {
-                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len });
+                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false });
             }
         }
         if cands.is_empty() {
@@ -906,6 +1098,18 @@ impl Session {
     fn select(&mut self, eng: &mut Engine, idx: usize) {
         let Some(ch) = self.choosing.take() else { return };
         let Some(c) = ch.cands.get(idx) else { return };
+        if c.english {
+            // Replace the syllables with the English word.
+            let first = ch.first_item;
+            for _ in 0..c.len.min(self.items.len().saturating_sub(first)) {
+                self.items.remove(first);
+                self.pins_remove(first);
+            }
+            self.pins_insert(first);
+            self.items.insert(first, Item::Eng(c.text.clone()));
+            self.cursor = first + 1;
+            return;
+        }
         eng.record_pick(&c.text);
         let (start, end) = (ch.first_item, (ch.first_item + c.len).min(self.items.len()));
         self.pins.retain(|p| p.end <= start || end <= p.start);
@@ -1017,7 +1221,7 @@ impl Session {
             }
         }
         for (idx, it) in self.items.iter().enumerate() {
-            if let Item::Punct(p) = it {
+            if let Item::Punct(p) | Item::Eng(p) = it {
                 units.push((idx, idx + 1, p.clone()));
             }
         }

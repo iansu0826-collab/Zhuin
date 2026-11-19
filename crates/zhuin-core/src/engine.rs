@@ -97,11 +97,42 @@ pub struct Engine {
     last_choice: HashMap<u16, String>,
     unsaved_last_choice: Vec<(u16, String)>,
     learning: bool,
+    /// Toneless syllables that exist in the lexicon, and partial syllables (initial / initial+medial).
+    valid_syl: HashSet<u16>,
+    prefix_syl: HashSet<u16>,
 }
 
 impl Engine {
     pub fn new(lex: Lexicon, lm: Lm) -> Self {
-        Engine { lex, lm, opts: Options::default(), user_log: Vec::new(), user_saved: 0, user_words_seen: HashSet::new(), picks: HashMap::new(), unsaved_picks: Vec::new(), last_choice: HashMap::new(), unsaved_last_choice: Vec::new(), learning: true }
+        // Valid syllables: the built-in table of Mandarin syllables plus anything the lexicon uses.
+        let mut valid_syl = HashSet::new();
+        let mut prefix_syl = HashSet::new();
+        let builtin = include_str!("../data/syllables.txt")
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .flat_map(|l| crate::bopomofo::parse_reading(l));
+        let from_lex = lex.real_entries().flat_map(|e| e.reading.iter().copied()).collect::<Vec<_>>();
+        for s in builtin.chain(from_lex) {
+            let t = s.toneless();
+            valid_syl.insert(t.raw());
+            prefix_syl.insert(Syllable::from_parts(t.initial(), 0, 0, 0).raw());
+            prefix_syl.insert(Syllable::from_parts(t.initial(), t.medial(), 0, 0).raw());
+        }
+        Engine {
+            lex,
+            lm,
+            opts: Options::default(),
+            user_log: Vec::new(),
+            user_saved: 0,
+            user_words_seen: HashSet::new(),
+            picks: HashMap::new(),
+            unsaved_picks: Vec::new(),
+            last_choice: HashMap::new(),
+            unsaved_last_choice: Vec::new(),
+            learning: true,
+            valid_syl,
+            prefix_syl,
+        }
     }
 
     fn build_nodes(&self, input: &[Syllable]) -> Vec<Node> {
@@ -346,6 +377,15 @@ impl Engine {
     }
 
     /// Learn from a committed sentence (list of words the user accepted).
+    /// Is `s` (tone ignored) a syllable of the language?
+    pub fn is_valid_syllable(&self, s: Syllable) -> bool {
+        self.valid_syl.contains(&s.toneless().raw())
+    }
+    /// Can `s` (tone ignored) still grow into a valid syllable (initial, or initial + medial)?
+    pub fn is_syllable_prefix(&self, s: Syllable) -> bool {
+        self.prefix_syl.contains(&s.toneless().raw())
+    }
+
     /// Turn learning from the user's choices on or off. Off: nothing new is learned and what was
     /// learned before (n-gram overlay, pick counts) is ignored until it is turned back on.
     /// User-defined words are not affected.
