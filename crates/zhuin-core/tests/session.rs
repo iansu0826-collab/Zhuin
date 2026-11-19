@@ -756,6 +756,29 @@ fn shift_letter_while_composing_starts_a_capitalised_word() {
 }
 
 #[test]
+fn lowercase_keys_before_a_capital_join_the_english_word() {
+    // "iPhone": 'i' alone is ㄛ, but a Chinese syllable needs a tone or Space, so the
+    // untoned 'i' belongs to the English word started by Shift+P.
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3i");
+    s.handle_key(&mut e, Key::Char('p'), true);
+    typ(&mut s, &mut e, "hone");
+    assert_eq!(s.preedit(), "你iPhone");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你iPhone");
+
+    // also at the very start of a composition, and with a capital later in the word
+    typ(&mut s, &mut e, "e");
+    s.handle_key(&mut e, Key::Char('b'), true);
+    typ(&mut s, &mut e, "ay ");
+    typ(&mut s, &mut e, "mac");
+    s.handle_key(&mut e, Key::Char('o'), true);
+    s.handle_key(&mut e, Key::Char('s'), true);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "eBay macOS");
+}
+
+#[test]
 fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English
