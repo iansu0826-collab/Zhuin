@@ -779,6 +779,20 @@ fn lowercase_keys_before_a_capital_join_the_english_word() {
 }
 
 #[test]
+fn chinese_typed_straight_after_an_english_word() {
+    // the keys before a tone key that spell one syllable leave the English word
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "hellosu3cl3");
+    assert_eq!(s.preedit(), "hello你好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "hello你好");
+    // one letter + tone digit stays English (mp3, gpt4)
+    typ(&mut s, &mut e, "hellop3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "hellop3");
+}
+
+#[test]
 fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English
