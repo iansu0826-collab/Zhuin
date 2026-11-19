@@ -2,7 +2,15 @@
 
 以「輸入準確性、最少選字次數」為目標的 Windows 注音輸入法。
 
-架構：**Rust 引擎（跨平台、可量測）＋ 薄的 C++ TSF 殼（尚未實作）**，兩者之後以 IPC 連接。
+架構：**Rust 引擎（跨平台、可量測）＋ 薄的 C++ TSF 殼**，兩者以 C ABI（`zhuin_ffi.dll`）連接。
+
+## 下載安裝
+
+到 [Releases](https://github.com/iansu0826-collab/Zhuin/releases/latest) 下載最新的 `Zhuin-<版本>.msi`（單一檔案，含模型），雙擊安裝後登出再登入，
+再到「設定 > 時間與語言 > 語言與地區 > 中文（臺灣）> 鍵盤選項 > 新增鍵盤」加入「注音 (Zhuin)」。
+功能與快速鍵見 [shell/README.md](shell/README.md)。
+
+解除安裝：開始功能表 > Zhuin > Uninstall Zhuin、設定程式的「解除安裝 Zhuin…」按鈕，或 Windows 設定 > 應用程式；使用者資料 `%APPDATA%\Zhuin` 會保留。
 
 ## 目前進度
 
@@ -23,8 +31,9 @@
 | Windows TSF 外殼（`shell/`）：組字、游標編輯、逐詞改字、分頁／選字鍵、中文標點、全形／半形 | ✅ CI 已編譯並在 Windows 上測試安裝；UI 行為待實機回報 |
 | 語言列按鈕（中／英）、設定程式、自訂詞彙、輸入法圖示 | ✅ |
 | MSI 安裝程式（WiX v4；x64＋x86＋模型，自動註冊） | ✅ CI 於 Windows 實際安裝／解除安裝驗證 |
+| 華碩風格 Ctrl 標點、符號選單、Emoji 候選、依選字調整順序、中英混打自動判斷 | ✅ |
+| 單檔 MSI 發佈到 GitHub Releases、開始功能表與設定程式的解除安裝入口 | ✅ |
 | 其他鍵盤配置、模糊音、UWP 候選視窗、簽章、神經網路重排 | ⏳ |
-| Windows TSF 殼、候選字視窗、安裝程式 | ⏳ |
 
 ## 使用
 
