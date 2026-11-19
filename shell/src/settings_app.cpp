@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <shellapi.h>
+#include <msi.h>
+#include <string>
 #include "settings.h"
 
 #ifdef _MSC_VER
@@ -14,7 +16,7 @@
 namespace {
 
 enum Id {
-  kKeys = 101, kPerPage, kFont, kCommitPunct, kChinesePunct, kStartChinese, kStartFull, kStartFullEn, kLearn, kEmoji, kMixed, kWords, kFolder, kOk, kCancel
+  kKeys = 101, kPerPage, kFont, kCommitPunct, kChinesePunct, kStartChinese, kStartFull, kStartFullEn, kLearn, kEmoji, kMixed, kWords, kFolder, kUninstall, kOk, kCancel
 };
 
 HFONT g_font = nullptr;
@@ -38,6 +40,28 @@ void Fill(HWND combo, std::initializer_list<const wchar_t*> items, const std::ws
     ++i;
   }
   SendMessageW(combo, CB_SETCURSEL, sel, 0);
+}
+
+// Uninstalls the MSI package (found by its UpgradeCode) after asking. Learned words in
+// %APPDATA%\Zhuin are left in place.
+void Uninstall(HWND hwnd) {
+  wchar_t code[39] = {};
+  if (MsiEnumRelatedProductsW(L"{6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10}", 0, 0, code) != ERROR_SUCCESS) {
+    MessageBoxW(hwnd, L"找不到透過 MSI 安裝的 Zhuin。\n\n若是用 install.ps1 安裝，請改執行 uninstall.ps1。",
+                L"解除安裝 Zhuin", MB_ICONINFORMATION | MB_OK);
+    return;
+  }
+  if (MessageBoxW(hwnd, L"確定要解除安裝 Zhuin 注音輸入法嗎？\n\n使用者資料（自訂詞彙、學習紀錄）會保留在 %APPDATA%\\Zhuin，"
+                        L"重新安裝後可繼續使用。",
+                  L"解除安裝 Zhuin", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+    return;
+  std::wstring args = std::wstring(L"/x ") + code;
+  if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", L"msiexec.exe", args.c_str(), nullptr, SW_SHOWNORMAL)) <= 32) {
+    MessageBoxW(hwnd, L"無法啟動 Windows Installer。", L"解除安裝 Zhuin", MB_ICONERROR | MB_OK);
+    return;
+  }
+  // Close so this program's files are not in use while they are removed.
+  DestroyWindow(hwnd);
 }
 
 std::wstring ComboText(HWND combo) {
@@ -114,6 +138,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       Add(hwnd, L"BUTTON", L"開啟使用者資料夾", BS_PUSHBUTTON | WS_TABSTOP, 192, 364, 168, 28, kFolder);  // 開啟使用者資料夾
       Add(hwnd, L"STATIC", L"設定會在切換視窗後生效。", 0, 16, 406, 344, 20);  // 設定會在切換視窗後生效。
 
+      Add(hwnd, L"BUTTON", L"解除安裝 Zhuin…", BS_PUSHBUTTON | WS_TABSTOP, 16, 440, 136, 28, kUninstall);
       Add(hwnd, L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 192, 440, 80, 28, kOk);      // 確定
       Add(hwnd, L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 280, 440, 80, 28, kCancel);  // 取消
       Load();
@@ -123,6 +148,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       switch (LOWORD(wp)) {
         case kWords: OpenUserWordsFile(); return 0;
         case kFolder: OpenUserDataFolder(); return 0;
+        case kUninstall: Uninstall(hwnd); return 0;
         case kOk:
           if (Save(hwnd)) DestroyWindow(hwnd);
           return 0;
