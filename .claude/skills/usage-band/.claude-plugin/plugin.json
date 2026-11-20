@@ -1,0 +1,1 @@
+{ "name": "zhuin-usage-band", "version": "0.1.0", "description": "Zhuin 專案(含雲端對話)的用量列:5 小時限制 %、重置倒數、本對話花費", "types": "./types/index.d.ts" }
