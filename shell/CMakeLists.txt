@@ -32,6 +32,17 @@ else()
   target_link_options(zhuin_tip PRIVATE -static -static-libgcc -static-libstdc++)
 endif()
 
+# Preview tool (CI only, not installed): renders the candidate window into PNG files.
+add_executable(zhuin_candidate_preview tools/candidate_preview.cpp src/candidate_window.cpp)
+target_include_directories(zhuin_candidate_preview PRIVATE src)
+target_compile_definitions(zhuin_candidate_preview PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX ZHUIN_PREVIEW)
+target_link_libraries(zhuin_candidate_preview PRIVATE user32 gdi32 ole32 advapi32 windowscodecs)
+if(MSVC)
+  target_compile_options(zhuin_candidate_preview PRIVATE /utf-8 /W4 /EHsc)
+else()
+  target_link_options(zhuin_candidate_preview PRIVATE -municode)
+endif()
+
 # Settings program (x64 build is installed once; both TIP DLLs launch it).
 add_executable(zhuin_settings WIN32 src/settings_app.cpp src/settings.cpp src/zhuin.rc)
 target_include_directories(zhuin_settings PRIVATE src)
