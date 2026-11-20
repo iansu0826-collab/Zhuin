@@ -1,24 +1,24 @@
-# Zhuin 0.8.2 安裝檔
+# Zhuin 0.9.0 安裝檔
 
-**單一檔案下載**：到本儲存庫的 Releases 頁面（v0.8.2）下載 `Zhuin-0.8.2.msi`，直接雙擊安裝。
+**單一檔案下載**：到本儲存庫的 Releases 頁面（v0.9.0）下載 `Zhuin-0.9.0.msi`，直接雙擊安裝。
 
 以下是分割檔的下載方式（備用）。
 
-GitHub 單檔上限 100 MB，所以 `Zhuin-0.8.2.msi` 切成 3 份。
+GitHub 單檔上限 100 MB，所以 `Zhuin-0.9.0.msi` 切成 3 份。
 
 1. 分別點開下列三個檔案，按右上角的 **下載（Download raw file）** 按鈕，存到同一個資料夾：
-   - `Zhuin-0.8.2.msi.001`
-   - `Zhuin-0.8.2.msi.002`
-   - `Zhuin-0.8.2.msi.003`
+   - `Zhuin-0.9.0.msi.001`
+   - `Zhuin-0.9.0.msi.002`
+   - `Zhuin-0.9.0.msi.003`
 2. 在該資料夾開 **命令提示字元（cmd）**，合併：
 
-       copy /b Zhuin-0.8.2.msi.001+Zhuin-0.8.2.msi.002+Zhuin-0.8.2.msi.003 Zhuin-0.8.2.msi
+       copy /b Zhuin-0.9.0.msi.001+Zhuin-0.9.0.msi.002+Zhuin-0.9.0.msi.003 Zhuin-0.9.0.msi
 
-3. （建議）在 PowerShell 確認完整，結果應為 `C4388AB8735D563807550FB5422E2121D64516019DF3D1AE73356336054BA2FD`：
+3. （建議）在 PowerShell 確認完整，結果應為 `8785A8AF9FE732290649F8231EB64C5F984D3B10B9643E50900019D1DFA0AD58`：
 
-       Get-FileHash .\Zhuin-0.8.2.msi
+       Get-FileHash .\Zhuin-0.9.0.msi
 
-4. 雙擊 `Zhuin-0.8.2.msi` 安裝（會自動升級舊版），完成後登出再登入。
+4. 雙擊 `Zhuin-0.9.0.msi` 安裝（會自動升級舊版），完成後登出再登入。
 
 這個分支只放安裝檔，下載完可以在 GitHub 上刪除。
 
