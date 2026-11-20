@@ -101,7 +101,7 @@
 發佈流程：模型 `model.bin` 切成 ≤90 MB 分檔推到 `msi-download` 分支（附 `MODEL_SHA256`、`VERSION`、`SOURCE_COMMIT`、`RELEASE_NOTES.md`）→ 該分支的 `release-msi` 工作流程在 Windows 上合併並核對模型、從 `SOURCE_COMMIT` 編譯（`installer/build-release.ps1`）、建 MSI、實際安裝測試，再發佈為 `v<版本>` Release（附 MSI 的 SHA-256）。
 
 ### 取得建置成品（開發用）
-GitHub Actions `windows-shell` 每次都會編譯 x64/x86、建置測試用 MSI，並**在 Windows 上實際安裝→在檔案使用中升級→驗證→解除安裝**，再另外安裝一次、設為預設輸入法，在記事本用真實按鍵打字並讀回結果（`installer/typing-test.ps1`，含重新轉換）。成品為 `zhuin-windows`（含 `x64\`、`x86\`、`Zhuin-sample-model.msi`、安裝腳本）。
+GitHub Actions `windows-shell` 每次都會編譯 x64/x86、建置測試用 MSI，並**在 Windows 上實際安裝→在檔案使用中升級→驗證→解除安裝**，再另外安裝一次、設為預設輸入法，在記事本與 WPF 文字方塊用真實按鍵打字並讀回結果，並在 WPF 文字方塊測試重新轉換與取消（`installer/typing-test.ps1`）。成品為 `zhuin-windows`（含 `x64\`、`x86\`、`Zhuin-sample-model.msi`、安裝腳本）。
 
 ### 建置含真實模型的 MSI（在你的 Windows 上）
 需要 .NET SDK（`winget install Microsoft.DotNet.SDK.8`）。WiX 工具與 UI 擴充（安裝畫面）會由腳本自動安裝。
@@ -143,7 +143,7 @@ MSI 會安裝到 `C:\Program Files\Zhuin\<版本>\`（x64、x86、model 三個�
 - 候選清單是「游標處的詞」；游標在多字詞中間時以該詞為單位。
 - 組字區內沒有選取範圍；候選與符號可用滑鼠點選，但組字區本身不能用滑鼠移動游標。
 - MSI 沒有簽章，SmartScreen／部分防毒可能警告；安裝畫面沒有授權條款與路徑選擇。
-- 重新轉換需要程式支援讀取文字（記事本、Word、瀏覽器等大多可以）；讀不到時 Ctrl＋Alt＋R 不做任何事。
+- 重新轉換與「接著前文選字」需要程式讓輸入法讀取文字（完整支援 TSF 的程式：Word、多數瀏覽器、WPF／UWP 程式）。傳統 Win32 編輯框（例如舊版記事本）只把組字區交給 TSF，讀不到前後文：Ctrl＋Alt＋R 不會有反應，接著前文改用上一次送出的字。
 
 - 英文後面只有 2 個按鍵的一聲字（例如 hello 後打 ㄕㄨ）不會自動拆開，以免把英文單字的結尾誤拆；在英文上按 ↓ 可選拆開的選項。
 - 簡體輸出是逐字轉換（台灣→台湾、軟體→软体），不會換成大陸用詞（软件）。
