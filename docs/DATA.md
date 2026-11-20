@@ -110,5 +110,21 @@ target/release/zhuin train --lexicon data/build/lexicon_v8.tsv --corpus data/bui
   --merge data/build/new_words.tsv --list-only data/build/extra_chars.tsv
 ```
 
-結果：單字 9,886 → 24,133 個；Big5 13,070 個漢字只剩 兙 兡 嗧（一字兩音節的單位字）無法以單一音節輸入。
+`--list-only` 用 `data/build/list_only.tsv`：extra_chars 去掉「辭典標為異體字、但語料中比正字更常見」的字（曬 > 晒、勳 > 勛、艷、癡、茬、珏）。
+
+## 台灣常用詞、台灣讀音、讀音分配（v9）
+
+```bash
+# 語料中 jieba 斷出、詞庫沒有的詞（≥ 2,000 次、非簡體、非片語；台／秘 的寫法照收）→ data/build/oov_words.tsv（見 BASELINE.md v9）
+# pypinyin 的大陸讀音改成辭典裡的台灣讀音
+python3 tools/taiwan_readings.py --moe-lexicon data/build/lexicon.tsv --moe data/raw/dict-revised.json data/build/new_words.tsv > data/build/new_words_tw.tsv
+python3 tools/taiwan_readings.py --moe-lexicon data/build/lexicon.tsv --moe data/raw/dict-revised.json data/build/oov_words.tsv > data/build/oov_words_tw.tsv
+cat data/build/lexicon_ext.tsv data/build/new_words_tw.tsv data/build/oov_words_tw.tsv data/build/extra_chars.tsv | awk -F'\t' '!seen[$1"\t"$2]++' > data/build/lexicon_v9.tsv
+python3 tools/char_primary_reading.py --lexicon data/build/lexicon_v9.tsv --moe data/raw/dict-revised.json > data/build/char_primary.tsv
+target/release/zhuin train --lexicon data/build/lexicon_v9.tsv --corpus data/build/corpus_all_seg.txt \
+  --out model --prior data/build/prior.tsv --prior-weight 0.5 --trigram-min 3 --bigram-min 3 --ctx-min 3 \
+  --merge data/build/new_words_tw.tsv --list-only data/build/list_only.tsv --primary data/build/char_primary.tsv
+```
+
+v8 結果：單字 9,886 → 24,133 個；Big5 13,070 個漢字只剩 兙 兡 嗧（一字兩音節的單位字）無法以單一音節輸入。
 各測試集的每百字選字次數與 v7 完全相同。

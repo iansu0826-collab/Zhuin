@@ -85,16 +85,18 @@ const NO_NODE: u32 = u32::MAX;
 ///   people end neutral-tone syllables like 的/了/嗎 with Space; this costs a little
 ///   so exact matches still win;
 /// * a light-tone entry also matches the other typed tones, at a higher cost.
-fn tone_match(typed: u8, entry: u8, lenient: bool) -> Option<f64> {
+fn tone_match(typed: u8, entry: u8, lenient: bool, single: bool) -> Option<f64> {
     if typed == 0 || typed == entry {
         Some(0.0)
     } else if entry == 5 && typed == 1 {
-        Some(-0.7)
+        // A character on its own (嗎, 哪, 啦) is typed with the light-tone key; with Space or
+        // another tone the user means a character with that tone (ㄇㄚ 媽, ㄇㄚˊ 麻).
+        Some(if single { -3.0 } else { -0.7 })
     } else if entry == 5 && lenient {
         // Many people type a light-tone syllable with the character's own tone (這個 as
         // ㄓㄜˋ ㄍㄜˋ, 桌子 with ㄗˇ). Measured on held-out text typed that way: 6.89 -> 3.34
         // selections per 100 characters, and the ordinary test sets improve too.
-        Some(-1.5)
+        Some(if single { -4.0 } else { -1.5 })
     } else {
         None
     }
@@ -183,7 +185,7 @@ impl Engine {
                 for &eid in self.lex.lookup(&key) {
                     let e = self.lex.entry(eid);
                     let mut penalty = 0.0;
-                    let ok = (0..len).all(|j| match tone_match(input[s + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient) {
+                    let ok = (0..len).all(|j| match tone_match(input[s + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient, len == 1) {
                         Some(p) => {
                             penalty += p;
                             true
@@ -347,7 +349,7 @@ impl Engine {
             for &eid in self.lex.lookup(&key) {
                 let e = self.lex.entry(eid);
                 let mut penalty = 0.0;
-                let ok = (0..len).all(|j| match tone_match(input[start + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient) {
+                let ok = (0..len).all(|j| match tone_match(input[start + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient, len == 1) {
                     Some(p) => {
                         penalty += p;
                         true
