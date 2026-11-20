@@ -1067,6 +1067,32 @@ fn the_symbol_menu_has_bopomofo_and_tone_marks() {
 }
 
 #[test]
+fn space_after_english_splits_off_a_first_tone_character() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "hellowu0 "); // hello + ㄊㄧㄢ (three keys, first tone)
+    assert_eq!(s.preedit(), "hello天");
+    s.reset();
+    typ(&mut s, &mut e, "beautiful "); // -ful spells ㄑㄧㄠ but is English
+    assert_eq!(s.preedit(), "beautiful ");
+    s.reset();
+    typ(&mut s, &mut e, "hello "); // nothing to split
+    assert_eq!(s.preedit(), "hello ");
+}
+
+#[test]
+fn deleted_user_words_disappear() {
+    let (mut e, _) = (engine(), Session::new());
+    let reading = zhuin_core::bopomofo::parse_reading("ㄐㄧㄚ ㄐㄧㄚ");
+    let before: Vec<String> = e.convert(&reading, 5).iter().map(|c| c.text.clone()).collect();
+    assert!(!before.contains(&"佳家".to_string()));
+    e.load_user_words(std::io::BufReader::new("佳家\tㄐㄧㄚ ㄐㄧㄚ\n".as_bytes())).unwrap();
+    assert_eq!(e.convert(&reading, 1)[0].text, "佳家");
+    e.retain_user_words(&std::collections::HashSet::new()); // deleted from user_words.tsv
+    let after: Vec<String> = e.convert(&reading, 5).iter().map(|c| c.text.clone()).collect();
+    assert!(!after.contains(&"佳家".to_string()), "{after:?}");
+}
+
+#[test]
 fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English

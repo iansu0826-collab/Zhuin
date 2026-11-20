@@ -100,6 +100,16 @@ fn tone_match(typed: u8, entry: u8, lenient: bool) -> Option<f64> {
     }
 }
 
+/// Words that usually follow a number (measure words and units).
+const MEASURE_WORDS: &[&str] = &[
+    "個", "位", "年", "月", "日", "號", "天", "週", "周", "歲", "次", "元", "塊", "度", "分", "秒", "點", "倍", "名", "人",
+    "本", "張", "隻", "件", "台", "臺", "輛", "部", "支", "條", "首", "篇", "頁", "層", "樓", "間", "家", "份", "杯", "碗",
+    "瓶", "包", "盒", "箱", "斤", "公斤", "公克", "克", "公尺", "公分", "公里", "毫米", "米", "升", "毫升", "小時", "分鐘",
+    "種", "顆", "粒", "片", "雙", "對", "組", "套", "場", "趟", "遍", "下", "名", "成", "折", "萬", "億", "千", "百", "多",
+];
+/// Bonus (ln) for a measure word right after a number.
+const MEASURE_BONUS: f64 = 6.5;
+
 pub struct Engine {
     pub lex: Lexicon,
     pub lm: Lm,
@@ -110,6 +120,10 @@ pub struct Engine {
     /// How often the user picked each candidate text from the list (for ordering).
     picks: HashMap<String, u32>,
     user_word_texts: HashSet<String>,
+    /// User words that are not in the dictionary (deleting them hides them completely).
+    user_only: HashSet<String>,
+    /// Words hidden from conversion and candidates (deleted user-only words).
+    hidden: HashSet<u32>,
     unsaved_picks: Vec<String>,
     /// Last character the user chose for a single syllable (keyed by the syllable as typed).
     last_choice: HashMap<u16, String>,
@@ -145,6 +159,8 @@ impl Engine {
             user_words_seen: HashSet::new(),
             picks: HashMap::new(),
             user_word_texts: HashSet::new(),
+            user_only: HashSet::new(),
+            hidden: HashSet::new(),
             unsaved_picks: Vec::new(),
             last_choice: HashMap::new(),
             unsaved_last_choice: Vec::new(),
@@ -174,7 +190,7 @@ impl Engine {
                         }
                         None => false,
                     });
-                    if ok {
+                    if ok && !self.hidden.contains(&e.word) {
                         nodes.push(Node {
                             start: s,
                             end: s + len,
@@ -207,11 +223,24 @@ impl Engine {
     /// Like [`Engine::convert`], but each pin `(start, end, text)` forces the
     /// syllable span `[start, end)` to be exactly the word `text`.
     pub fn convert_pinned(&self, input: &[Syllable], n_best: usize, pins: &[(usize, usize, String)]) -> Vec<Candidate> {
+        self.convert_ex(input, n_best, pins, false)
+    }
+
+    /// Like [`Engine::convert_pinned`]; `after_number`: the syllables follow a typed number, so a
+    /// measure word at the start (個, 年, 元 ...) is preferred (30個, not 30各).
+    pub fn convert_ex(&self, input: &[Syllable], n_best: usize, pins: &[(usize, usize, String)], after_number: bool) -> Vec<Candidate> {
         let n = input.len();
         if n == 0 || n_best == 0 {
             return Vec::new();
         }
         let mut nodes = self.build_nodes(input);
+        if after_number {
+            for nd in nodes.iter_mut().filter(|nd| nd.start == 0 && nd.text.is_none()) {
+                if MEASURE_WORDS.contains(&self.lex.word_str(nd.word)) {
+                    nd.emit += MEASURE_BONUS;
+                }
+            }
+        }
         if !pins.is_empty() {
             nodes.retain(|nd| {
                 pins.iter().all(|(ps, pe, pt)| {
@@ -325,7 +354,7 @@ impl Engine {
                     }
                     None => false,
                 });
-                if ok {
+                if ok && !self.hidden.contains(&e.word) {
                     let score = self.lm.log_prob(ctx.0, ctx.1, e.word)
                         + e.lp_reading
                         + penalty
@@ -344,9 +373,14 @@ impl Engine {
         if word.is_empty() || reading.is_empty() || reading.len() != word.chars().count() {
             return false;
         }
+        let known = self.lex.word_id(word).is_some_and(|id| id > UNK && self.lex.has_entries(id));
+        if !known && !self.user_word_texts.contains(word) {
+            self.user_only.insert(word.to_string());
+        }
         self.lex.add(word, reading, 1.0);
         if let Some(id) = self.lex.word_id(word) {
             self.lm.add_boost(id, weight);
+            self.hidden.remove(&id);
         }
         self.user_word_texts.insert(word.to_string());
         true
@@ -359,6 +393,10 @@ impl Engine {
         for w in gone {
             if let Some(id) = self.lex.word_id(&w) {
                 self.lm.remove_boost(id);
+                // a word the dictionary does not have disappears completely
+                if self.user_only.remove(&w) {
+                    self.hidden.insert(id);
+                }
             }
             self.user_word_texts.remove(&w);
             // so that adding the word again loads it again

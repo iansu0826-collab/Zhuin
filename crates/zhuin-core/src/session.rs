@@ -159,6 +159,9 @@ struct PunctMenu {
     sel: usize,
     /// For an English word: its keys, so the second choice can turn it back into Bopomofo.
     english_keys: Option<String>,
+    /// For an English word that ends with keys spelling a first-tone syllable: (index of that
+    /// choice in `cands`, byte position where the syllable starts) — release + ru = release雞.
+    english_split: Option<(usize, usize)>,
 }
 
 /// Actions offered by right-clicking a candidate.
@@ -353,6 +356,34 @@ fn is_digits(t: &str) -> bool {
 /// A number typed in Chinese mode (digits, with . or , inside: 3.14, 1,000).
 fn is_number_word(t: &str) -> bool {
     t.starts_with(|c: char| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+}
+
+/// The end of an English word as a first-tone Chinese syllable: where the longest run of at
+/// least `min_keys` Bopomofo keys (not the whole word) that spells a real first-tone syllable
+/// starts. `auto`: for splitting by itself on Space, so endings of common English words that
+/// happen to spell a syllable (-ful = ㄑㄧㄠ, -aul) are left alone.
+fn first_tone_split(eng: &Engine, word: &str, min_keys: usize, auto: bool) -> Option<usize> {
+    let word = word.trim_end();
+    if word.chars().any(|c| c.is_ascii_uppercase()) && auto {
+        return None; // a capitalised word was typed on purpose
+    }
+    if auto && ["ful", "aul"].iter().any(|e| word.ends_with(e)) {
+        return None;
+    }
+    let mut best = None;
+    for (i, _) in word.char_indices().rev() {
+        if i == 0 {
+            break;
+        }
+        let suffix = &word[i..];
+        if !suffix.chars().all(|c| dachen_key(c).is_some() && !is_terminator(c) && c != '7') {
+            break;
+        }
+        if suffix.len() >= min_keys && real_syllable(eng, &format!("{suffix} ")) {
+            best = Some(i);
+        }
+    }
+    best
 }
 
 /// A tone key typed at the end of an English word: if the keys just before it spell one Chinese
@@ -969,7 +1000,7 @@ impl Session {
             self.pins_insert(self.cursor);
             self.items.insert(self.cursor, Item::Punct(cands[0].clone()));
             self.cursor += 1;
-            self.punct_menu = Some(PunctMenu { item: self.cursor - 1, cands, page: 0, sel: 0, english_keys: None });
+            self.punct_menu = Some(PunctMenu { item: self.cursor - 1, cands, page: 0, sel: 0, english_keys: None, english_split: None });
         } else {
             self.punct(eng, &conv(p));
         }
@@ -1214,6 +1245,16 @@ impl Session {
         self.eng_item = Some(pos);
     }
 
+    /// Turn the end of English item `i` (from byte `at`) into a first-tone Chinese syllable.
+    fn split_english(&mut self, i: usize, word: &str, at: usize) {
+        let w = word.trim_end();
+        self.items[i] = Item::Eng(w[..at].to_string());
+        self.pins_insert(i + 1);
+        self.items.insert(i + 1, Item::Syl(format!("{} ", &w[at..])));
+        self.cursor = i + 2;
+        self.eng_item = None;
+    }
+
     /// Keys typed while an English word is active. Returns `Some(handled)` when consumed here.
     fn dispatch_english(&mut self, eng: &mut Engine, key: Key, shift: bool) -> Option<bool> {
         let i = self.eng_item?;
@@ -1254,6 +1295,18 @@ impl Session {
                 Some(true)
             }
             Key::Char(c) => {
+                // Space after keys that spell a first-tone character of three or more keys:
+                // Chinese typed straight after the word (release + ru8 + Space = release家).
+                if c == ' ' && self.opts.mixed_english {
+                    if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
+                        if !is_number_word(&t) {
+                            if let Some(at) = first_tone_split(eng, &t, 3, true) {
+                                self.split_english(i, &t, at);
+                                return Some(true);
+                            }
+                        }
+                    }
+                }
                 if let Some(Item::Eng(t)) = self.items.get_mut(i) {
                     if c == ' ' {
                         if !is_number_word(t) {
@@ -1309,12 +1362,21 @@ impl Session {
             if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
                 if c.text != word {
                     cands.push(c.text);
-                    keys = Some(word);
+                    keys = Some(word.clone());
                 }
             }
         }
+        // the last keys as a first-tone Chinese character (release + ru + Space -> release雞)
+        let mut split = None;
+        if let Some(at) = first_tone_split(eng, &word, 2, false) {
+            let syl = parse_stream(&keys_to_bopomofo(&format!("{} ", &word[at..])), 0);
+            if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
+                split = Some((cands.len(), at));
+                cands.push(format!("{}{}", &word[..at], c.text));
+            }
+        }
         self.eng_item = None;
-        self.punct_menu = Some(PunctMenu { item: i, cands, page: 0, sel: 0, english_keys: keys });
+        self.punct_menu = Some(PunctMenu { item: i, cands, page: 0, sel: 0, english_keys: keys, english_split: split });
     }
 
     /// An item was inserted at `pos`: later choices move right; a choice split by it is dropped.
@@ -1441,6 +1503,14 @@ impl Session {
     /// Close the Ctrl+[ / Ctrl+] list, replacing the default with `chosen` if given.
     fn close_punct_menu(&mut self, eng: &mut Engine, chosen: Option<String>) {
         let Some(m) = self.punct_menu.take() else { return };
+        if let (Some((idx, at)), Some(c)) = (m.english_split, chosen.as_ref()) {
+            if m.cands.get(idx) == Some(c) {
+                if let Some(Item::Eng(t)) = self.items.get(m.item).cloned() {
+                    self.split_english(m.item, &t, at);
+                }
+                return;
+            }
+        }
         if let Some(keys) = m.english_keys.as_ref().or(None) {
             // English word: the second choice turns it back into Bopomofo syllables.
             if chosen.is_some() && chosen.as_deref() == m.cands.get(1).map(|s| s.as_str()) {
@@ -1904,7 +1974,10 @@ impl Session {
                         pins.push((0, 1, t.to_string()));
                     }
                 }
-                let best = eng.convert_pinned(&input, 1, &pins).into_iter().next().map(|c| c.segments).unwrap_or_default();
+                // right after a typed number, measure words come first (30個, 2025年)
+                let after_number = self.opts.numbers
+                    && matches!(first.checked_sub(1).and_then(|j| self.items.get(j)), Some(Item::Eng(t)) if is_number_word(t.trim_end()));
+                let best = eng.convert_ex(&input, 1, &pins, after_number).into_iter().next().map(|c| c.segments).unwrap_or_default();
                 runs.push(RunView { first, input, best });
             } else {
                 i += 1;
