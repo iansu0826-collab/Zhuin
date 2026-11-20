@@ -211,7 +211,7 @@ fn backtick_opens_the_symbol_menu_and_enter_picks_a_symbol() {
     assert!(s.would_handle(Key::Char('`'), true)); // Shift+` types a full-width ～ (default full width)
     assert!(s.handle_key(&mut e, Key::Char('`'), false));
     assert!(s.is_choosing());
-    assert_eq!(s.title(), "常用標點 (1/8)");
+    assert_eq!(s.title(), "常用標點 (1/9)");
     assert_eq!(s.page_candidates()[0], ('1', "，".to_string()));
     // arrows move, Enter picks the highlighted symbol
     s.handle_key(&mut e, Key::Down, false);
@@ -999,6 +999,50 @@ fn deleted_user_words_lose_their_boost_and_learning_can_be_reset() {
     e.reset_learning(true, true);
     assert_eq!(e.pick_count("好"), 0);
     assert!(e.take_unsaved_user_lines().is_empty());
+}
+
+#[test]
+fn up_sends_the_typed_bopomofo() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let up = |s: &mut Session, e: &mut Engine, keys: &str| {
+        typ(s, e, keys);
+        assert!(s.handle_key(e, Key::Up, false));
+        s.take_commit()
+    };
+    assert_eq!(up(&mut s, &mut e, "su3cl3"), "ㄋㄧˇㄏㄠˇ"); // tones kept
+    assert_eq!(up(&mut s, &mut e, "cc"), "ㄏㄏ"); // became English (no syllable): back to Bopomofo
+    assert_eq!(up(&mut s, &mut e, "c"), "ㄏ"); // a syllable still being typed
+    assert_eq!(up(&mut s, &mut e, "a87"), "˙ㄇㄚ"); // light tone
+    assert_eq!(up(&mut s, &mut e, "g8 "), "ㄕㄚ"); // first tone: no mark
+    assert!(!s.is_composing());
+    // with nothing typed, Up belongs to the application
+    assert!(!s.handle_key(&mut e, Key::Up, false));
+    // capitalised English and numbers stay
+    typ(&mut s, &mut e, "su3i");
+    s.handle_key(&mut e, Key::Char('p'), true);
+    typ(&mut s, &mut e, "hone");
+    s.handle_key(&mut e, Key::Up, false);
+    assert_eq!(s.take_commit(), "ㄋㄧˇiPhone");
+}
+
+#[test]
+fn the_symbol_menu_has_bopomofo_and_tone_marks() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.handle_key(&mut e, Key::Char('`'), false);
+    for _ in 0..12 {
+        if s.title().starts_with("注音符號") {
+            break;
+        }
+        s.handle_key(&mut e, Key::Tab, false);
+    }
+    assert!(s.title().starts_with("注音符號"), "{}", s.title());
+    // the tone marks are on the last page
+    while !s.page_candidates().iter().any(|(_, t)| t == "ˋ") {
+        s.handle_key(&mut e, Key::Right, false);
+    }
+    let i = s.page_candidates().iter().position(|(_, t)| t == "ˋ").unwrap();
+    s.select_row(&mut e, i);
+    assert_eq!(s.take_commit(), "ˋ");
 }
 
 #[test]

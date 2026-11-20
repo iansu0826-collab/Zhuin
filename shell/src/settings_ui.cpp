@@ -353,7 +353,7 @@ void SettingsUI::BuildPages() {
   pages_.push_back({L"\xE8C1", L"標點與全形",
                     {toggle(L"使用中文標點", L"Ctrl＋符號鍵輸入中文標點（華碩智慧輸入法風格）", &ZhuinSettings::chinesePunct),
                      toggle(L"輸入標點時一併送出", L"打標點時，把組字區的字一起送出", &ZhuinSettings::commitOnPunct),
-                     info(L"快速鍵", L"Ctrl＋[ ／ Ctrl＋]：括號與標點清單　` ：符號選單\nShift＋空白：切換全形／半形　單按 Shift：切換中英")}});
+                     info(L"快速鍵", L"Ctrl＋[ ／ Ctrl＋]：括號與標點清單　` ：符號選單（含注音符號與聲調）\nShift＋空白：切換全形／半形　單按 Shift：切換中英\n組字中按 ↑：不轉換，直接送出注音符號（含聲調）")}});
 
   // Words and learning
   std::vector<Item> words;

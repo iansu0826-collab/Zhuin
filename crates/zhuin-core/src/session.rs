@@ -299,6 +299,15 @@ fn looks_english(eng: &Engine, keys: &str, complete: bool) -> bool {
     }
 }
 
+/// Typed keys as Bopomofo text with tone marks, syllable by syllable: "cl3" -> "ㄏㄠˇ", "cc" -> "ㄏㄏ".
+fn keys_as_bopomofo(keys: &str) -> String {
+    let syl = parse_stream(&keys_to_bopomofo(keys), 0);
+    if syl.is_empty() {
+        return keys_to_bopomofo(keys).replace(' ', "");
+    }
+    syl.iter().map(|s| s.to_string()).collect()
+}
+
 /// Only Bopomofo keys (lowercase letters, digits and , . / ; -), so the text can be read as Bopomofo.
 fn is_bopomofo_keys(t: &str) -> bool {
     !t.is_empty() && t.chars().all(|c| dachen_key(c).is_some() && c != ' ')
@@ -404,6 +413,10 @@ const SYMBOL_CATEGORIES: &[(&str, &[&str])] = &[
     ("箭頭", &["←", "↑", "→", "↓", "↖", "↗", "↘", "↙", "↔", "↕", "⇐", "⇒", "⇔", "⇧", "⇩", "▲", "▼", "◀", "▶"]),
     ("圖形", &["○", "●", "◎", "□", "■", "△", "▲", "▽", "▼", "◇", "◆", "☆", "★", "♀", "♂", "♠", "♣", "♥", "♦", "♪", "♫", "☎", "☏", "☺", "☻", "☼", "✓", "✗"]),
     ("序號", &["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑴", "⑵", "⑶", "⑷", "⑸", "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ", "㈠", "㈡", "㈢", "㈣", "㈤"]),
+    ("注音符號", &[
+        "ㄅ", "ㄆ", "ㄇ", "ㄈ", "ㄉ", "ㄊ", "ㄋ", "ㄌ", "ㄍ", "ㄎ", "ㄏ", "ㄐ", "ㄑ", "ㄒ", "ㄓ", "ㄔ", "ㄕ", "ㄖ", "ㄗ", "ㄘ", "ㄙ",
+        "ㄧ", "ㄨ", "ㄩ", "ㄚ", "ㄛ", "ㄜ", "ㄝ", "ㄞ", "ㄟ", "ㄠ", "ㄡ", "ㄢ", "ㄣ", "ㄤ", "ㄥ", "ㄦ", "ˉ", "ˊ", "ˇ", "ˋ", "˙",
+    ]),
     ("希臘字母", &["α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω", "Α", "Β", "Γ", "Δ", "Ω", "Σ", "Π", "Φ"]),
 ];
 
@@ -1106,7 +1119,11 @@ impl Session {
                 self.open_choosing(eng);
                 true
             }
-            Key::Up | Key::PageUp | Key::PageDown | Key::Tab => true,
+            Key::Up => {
+                self.commit_as_bopomofo();
+                true
+            }
+            Key::PageUp | Key::PageDown | Key::Tab => true,
         }
     }
 
@@ -1318,6 +1335,35 @@ impl Session {
         if self.opts.commit_on_punct {
             self.commit_all(eng);
         }
+    }
+
+    /// Up while composing: send what was typed as Bopomofo symbols instead of converting it
+    /// (ㄏㄏ, ㄋㄧˇㄏㄠˇ). Letters that became English because they spell no syllable turn back
+    /// into Bopomofo; capitalised English, numbers and punctuation stay as they are.
+    fn commit_as_bopomofo(&mut self) {
+        let mut out = String::new();
+        for i in 0..=self.items.len() {
+            if i == self.cursor && !self.pending.is_empty() {
+                out.push_str(&keys_as_bopomofo(&self.pending));
+            }
+            match self.items.get(i) {
+                Some(Item::Syl(k)) => out.push_str(&keys_as_bopomofo(k)),
+                Some(Item::Punct(p)) => out.push_str(p),
+                Some(Item::Eng(t)) => {
+                    let w = t.trim_end();
+                    let capitalised = w.chars().any(|c| c.is_ascii_uppercase());
+                    if is_bopomofo_keys(w) && !capitalised && !is_number_word(w) {
+                        out.push_str(&keys_as_bopomofo(w));
+                        out.push_str(&t[w.len()..]);
+                    } else {
+                        out.push_str(t);
+                    }
+                }
+                None => {}
+            }
+        }
+        self.reset();
+        self.commit.push_str(&out);
     }
 
     fn commit_all(&mut self, eng: &mut Engine) {
