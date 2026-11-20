@@ -124,6 +124,15 @@ struct Choosing {
 /// Rows of the expanded candidate grid.
 const GRID_ROWS: usize = 6;
 
+/// The texts of a quick-text code typed as English item `item`.
+#[derive(Debug)]
+struct QuickMenu {
+    item: usize,
+    code: String,
+    cands: Vec<String>,
+    sel: usize,
+}
+
 /// Associated phrases offered after a commit.
 #[derive(Debug)]
 struct Assoc {
@@ -214,6 +223,11 @@ pub struct Session {
     punct_menu: Option<PunctMenu>,
     symbols: Option<SymbolMenu>,
     quick_text: Vec<String>,
+    /// Quick-text codes (lower case) and their texts: typing a code as an English word offers them.
+    quick_codes: Vec<(String, String)>,
+    quick: Option<QuickMenu>,
+    /// A code whose list the user closed with Esc (not offered again until the word changes).
+    quick_dismissed: Option<String>,
     opts: Options,
     items: Vec<Item>,
     pending: String,
@@ -516,6 +530,7 @@ impl Session {
             || self.punct_menu.is_some()
             || self.cand_menu.is_some()
             || self.assoc.is_some()
+            || self.quick.is_some()
     }
 
     /// Candidates per page right now (more in the expanded grid).
@@ -570,7 +585,7 @@ impl Session {
             }
             g
         };
-        if self.cand_menu.is_some() || self.punct_menu.is_some() || self.symbols.is_some() {
+        if self.cand_menu.is_some() || self.punct_menu.is_some() || self.symbols.is_some() || self.quick.is_some() {
             return vec![GROUP_OTHER; self.page_candidates().len()];
         }
         if let Some(a) = &self.assoc {
@@ -584,6 +599,9 @@ impl Session {
 
     /// Title of the open list (the symbol category), empty for ordinary candidates.
     pub fn title(&self) -> String {
+        if let Some(q) = &self.quick {
+            return format!("快捷文字「{}」", q.code);
+        }
         if self.assoc.is_some() {
             return "聯想詞（Shift＋選字鍵）".to_string();
         }
@@ -627,6 +645,12 @@ impl Session {
     /// Extra user symbols/phrases shown as the last category of the symbol menu.
     pub fn set_quick_text(&mut self, items: Vec<String>) {
         self.quick_text = items;
+    }
+
+    /// Quick-text codes: typing `code` (as an English word, letters that are no Bopomofo syllable)
+    /// offers `text`; a select key, Enter or a click puts it in place of the word.
+    pub fn set_quick_codes(&mut self, codes: Vec<(String, String)>) {
+        self.quick_codes = codes.into_iter().map(|(c, t)| (c.to_lowercase(), t)).collect();
     }
 
     /// Text that should be inserted into the application; clears it.
@@ -674,6 +698,9 @@ impl Session {
     /// Candidates on the current page as `(select key, text)`.
     pub fn page_candidates(&self) -> Vec<(char, String)> {
         let pp = self.per_page();
+        if let Some(q) = &self.quick {
+            return q.cands.iter().take(pp).enumerate().map(|(i, t)| (self.opts.select_keys[i], t.clone())).collect();
+        }
         if let Some(m) = &self.cand_menu {
             return m.actions.iter().take(pp).enumerate().map(|(i, a)| (self.opts.select_keys[i], a.label().to_string())).collect();
         }
@@ -735,6 +762,9 @@ impl Session {
     }
     /// Highlighted row within the current page.
     pub fn selected(&self) -> usize {
+        if let Some(q) = &self.quick {
+            return q.sel;
+        }
         if let Some(m) = &self.cand_menu {
             return m.sel;
         }
@@ -750,7 +780,7 @@ impl Session {
         }
     }
     pub fn page(&self) -> usize {
-        if self.cand_menu.is_some() {
+        if self.cand_menu.is_some() || self.quick.is_some() {
             return 0;
         }
         if let Some(a) = &self.assoc {
@@ -766,7 +796,7 @@ impl Session {
     }
     pub fn page_count(&self) -> usize {
         let pp = self.per_page();
-        if self.cand_menu.is_some() {
+        if self.cand_menu.is_some() || self.quick.is_some() {
             return 1;
         }
         if let Some(a) = &self.assoc {
@@ -789,6 +819,11 @@ impl Session {
         let pp = self.per_page();
         if row >= self.page_size() {
             return self.is_choosing();
+        }
+        if self.quick.is_some() {
+            self.pick_quick(row);
+            self.refresh(eng);
+            return true;
         }
         if let Some(a) = &self.assoc {
             let idx = a.page * pp + row;
@@ -846,6 +881,8 @@ impl Session {
         self.cand_menu = None;
         self.assoc = None;
         self.auto_close = None;
+        self.quick = None;
+        self.quick_dismissed = None;
         self.symbols = None;
         self.punct_menu = None;
         self.eng_item = None;
@@ -1054,6 +1091,12 @@ impl Session {
     /// application should handle it (any text in [`Session::take_commit`]
     /// must be inserted first).
     pub fn handle_key(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        if self.quick.is_some() {
+            if let Some(handled) = self.dispatch_quick(key, shift) {
+                self.refresh(eng);
+                return handled;
+            }
+        }
         let handled = if self.assoc.is_some() {
             self.dispatch_assoc(eng, key, shift)
         } else if self.cand_menu.is_some() {
@@ -1067,9 +1110,78 @@ impl Session {
         } else {
             self.dispatch_normal(eng, key, shift)
         };
+        self.update_quick();
         self.refresh(eng);
         self.open_assoc_if_due(eng);
         handled
+    }
+
+    // ------------------------------------------------------------ quick-text codes
+
+    /// Offer the texts of a quick-text code when the English word being typed is one.
+    fn update_quick(&mut self) {
+        let word = match self.eng_item.and_then(|i| self.items.get(i).map(|it| (i, it))) {
+            Some((i, Item::Eng(t))) if !t.ends_with(' ') => Some((i, t.to_lowercase())),
+            _ => None,
+        };
+        let Some((i, word)) = word else {
+            self.quick = None;
+            return;
+        };
+        if self.quick_dismissed.as_deref() == Some(word.as_str()) {
+            return;
+        }
+        self.quick_dismissed = None;
+        let cands: Vec<String> = self.quick_codes.iter().filter(|(c, _)| *c == word).map(|(_, t)| t.clone()).collect();
+        self.quick = if cands.is_empty() { None } else { Some(QuickMenu { item: i, code: word, cands, sel: 0 }) };
+    }
+
+    /// Replace the code with text `row` of the quick-text list.
+    fn pick_quick(&mut self, row: usize) {
+        let Some(q) = self.quick.take() else { return };
+        let Some(text) = q.cands.get(row) else {
+            self.quick = Some(q);
+            return;
+        };
+        self.items[q.item] = Item::Punct(text.clone()); // shown and typed as is
+        self.eng_item = None;
+        self.cursor = q.item + 1;
+    }
+
+    /// Keys while the quick-text list is open: a select key, Enter or a click picks a text;
+    /// Up/Down move; Esc keeps the typed code. Anything else goes on (`None`).
+    fn dispatch_quick(&mut self, key: Key, shift: bool) -> Option<bool> {
+        let (n, sel) = {
+            let q = self.quick.as_ref().unwrap();
+            (q.cands.len().min(self.per_page()), q.sel)
+        };
+        match key {
+            Key::Char(c) if !shift && self.opts.select_keys[..n].contains(&c) => {
+                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+                self.pick_quick(k);
+                Some(true)
+            }
+            Key::Enter => {
+                self.pick_quick(sel);
+                Some(true)
+            }
+            Key::Down => {
+                self.quick.as_mut().unwrap().sel = (sel + 1) % n;
+                Some(true)
+            }
+            Key::Up => {
+                self.quick.as_mut().unwrap().sel = (sel + n - 1) % n;
+                Some(true)
+            }
+            Key::Esc => {
+                self.quick_dismissed = self.quick.take().map(|q| q.code);
+                Some(true)
+            }
+            _ => {
+                self.quick = None;
+                None
+            }
+        }
     }
 
     // ------------------------------------------------------- associated phrases

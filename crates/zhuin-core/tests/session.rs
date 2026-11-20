@@ -1150,6 +1150,27 @@ fn simplified_output() {
 }
 
 #[test]
+fn quick_text_codes_expand() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_quick_codes(vec![("addr".into(), "台北市信義路五段7號".into()), ("sig".into(), "敬祝 順心".into())]);
+    typ(&mut s, &mut e, "su3addr"); // 你 + the code typed as an English word
+    assert!(s.title().starts_with("快捷文字"));
+    assert_eq!(s.page_candidates()[0].1, "台北市信義路五段7號");
+    s.handle_key(&mut e, Key::Char('1'), false);
+    assert_eq!(s.preedit(), "你台北市信義路五段7號");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你台北市信義路五段7號");
+    // Esc keeps the typed word; typing on closes the list
+    typ(&mut s, &mut e, "sig");
+    assert!(s.is_choosing());
+    s.handle_key(&mut e, Key::Esc, false);
+    assert!(!s.is_choosing());
+    typ(&mut s, &mut e, "n");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "sign");
+}
+
+#[test]
 fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English

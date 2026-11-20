@@ -315,6 +315,41 @@ fn add_user_word_line(eng: &mut ZhuinEngine, line: &str) {
     let _ = eng.engine.load_user_words(BufReader::new(line.as_bytes()));
 }
 
+/// Quick text: `quick_text.tsv` next to the user file, lines `code<TAB>text` (or just `text`).
+/// Every text is in the symbol menu's last category; codes are offered when typed as English.
+fn load_quick_text(session: &mut Session, e: &ZhuinEngine) {
+    let Some(path) = e.user_file.as_ref().map(|p| p.with_file_name("quick_text.tsv")) else { return };
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut items = Vec::new();
+    let mut codes = Vec::new();
+    for l in text.lines().map(|l| l.trim().trim_start_matches('\u{feff}')).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        match l.split_once('\t') {
+            Some((code, t)) if !code.trim().is_empty() && !t.trim().is_empty() => {
+                items.push(t.trim().to_string());
+                codes.push((code.trim().to_string(), t.trim().to_string()));
+            }
+            _ => items.push(l.rsplit('\t').next().unwrap_or(l).trim().to_string()),
+        }
+    }
+    session.set_quick_text(items);
+    session.set_quick_codes(codes);
+}
+
+/// Re-read `quick_text.tsv` (after it was edited).
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_reload_quick_text(s: *mut ZhuinSession) {
+    guard((), || {
+        if let Some(s) = sess(s) {
+            let e = &*s.engine;
+            load_quick_text(&mut s.session, e);
+            s.sync();
+        }
+    })
+}
+
 /// Append what the engine learned (n-grams, picks) to the user files.
 fn persist(eng: &mut ZhuinEngine) {
     let lines = eng.engine.take_unsaved_user_lines();
@@ -342,17 +377,7 @@ pub unsafe extern "C" fn zhuin_session_new(e: *mut ZhuinEngine) -> *mut ZhuinSes
         let mut session = Session::new();
         // Quick text: `quick_text.tsv` next to the user file, lines `code<TAB>text` (or just `text`);
         // shown as the last category of the symbol menu.
-        if let Some(path) = (*e).user_file.as_ref().map(|p| p.with_file_name("quick_text.tsv")) {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                let items: Vec<String> = text
-                    .lines()
-                    .map(|l| l.trim().trim_start_matches('\u{feff}'))
-                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                    .map(|l| l.rsplit('\t').next().unwrap_or(l).to_string())
-                    .collect();
-                session.set_quick_text(items);
-            }
-        }
+        load_quick_text(&mut session, &*e);
         Box::into_raw(Box::new(ZhuinSession {
             engine: e,
             session,
