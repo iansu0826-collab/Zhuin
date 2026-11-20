@@ -47,4 +47,6 @@
 - 安裝資料夾（`Program Files\Zhuin` 與版本資料夾）：一般使用者（Users、Authenticated Users、Everyone、Power Users、Interactive、App 套件）沒有任何寫入權；只有 SYSTEM、Administrators、TrustedInstaller 可寫。所有程式（含系統管理員權限的程式）都會載入輸入法 DLL，所以這點很重要。
 - 市集 App（ALL APPLICATION PACKAGES）可以讀取，開始搜尋、設定 App 中才能使用。
 - 安裝程式以 SYSTEM 執行的 `/retire`：拒絕名稱不是 Zhuin 的資料夾、拒絕在 Zhuin 資料夾外的版本路徑、拒絕系統資料夾；遇到目錄連結（junction）只移除連結本身、不跟進去刪除（以指向誘餌檔案的連結測試）。
-- 引擎 DLL 以完整路徑載入，相依的只有系統 DLL（CI 檢查）。更新檢查只以 HTTPS 讀取 GitHub 的版本號，不下載也不執行任何東西。
+- 引擎 DLL 以完整路徑載入，相依的只有系統 DLL（CI 檢查）。輸入法與設定程式都不連網（0.12.0 起移除了更新檢查）。
+- 讀取游標前的文字（接著前文選字）只在開始打新的一段時讀最多 16 個字、只用於當下的選字，不寫入任何檔案；密碼欄位不讀。
+- 安裝完成頁的 `/after-install` 以使用者身分執行，只把「仍在使用舊版 Zhuin DLL」的程式交給 Restart Manager；要重新啟動前先詢問，並以正常關閉（不強制）請程式結束，未存檔的文件由程式自己詢問。
