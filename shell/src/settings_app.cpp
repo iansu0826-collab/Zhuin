@@ -1,14 +1,22 @@
-// zhuin_settings.exe: a small settings dialog. Writes %APPDATA%\Zhuin\settings.ini;
-// the IME picks the changes up when the focus changes.
+// zhuin_settings.exe: the settings program, drawn with Direct2D in the style of Windows 11
+// Settings (see settings_ui.*). Every change is written to %APPDATA%\Zhuin\settings.ini at once;
+// the IME picks it up with the next key. Command-line switches for the installer: /enable,
+// /disable, /default (keyboard list and default input method), without a window.
 #include <windows.h>
-#include <commctrl.h>
 #include <shellapi.h>
 #include <msi.h>
-#include <algorithm>
-#include <string>
-#include "settings.h"
+#include <d2d1.h>
 
-#ifdef _MSC_VER
+#include <algorithm>
+#include <cmath>
+#include <string>
+
+#include "settings.h"
+#include "settings_ui.h"
+
+HINSTANCE g_hInst = nullptr;  // used by the candidate window code (preview)
+
+#ifdef _MSC_VER  // themed message boxes
 #pragma comment(linker, \
     "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' " \
     "processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
@@ -16,34 +24,7 @@
 
 namespace {
 
-enum Id {
-  kKeys = 101, kPerPage, kFont, kCommitPunct, kChinesePunct, kStartChinese, kStartFull, kStartFullEn, kLearn, kEmoji, kMixed, kWords, kFolder, kAddKeyboard, kDefault, kUninstall, kOk, kCancel,
-  kLayout, kTheme, kReading, kGroups, kMarkers, kZoom, kAssoc, kNumbers, kLightTone
-};
-
-HFONT g_font = nullptr;
-HWND g_keys, g_perPage, g_fontSize, g_commitPunct, g_chinesePunct, g_startChinese, g_startFull, g_startFullEn, g_learn, g_emoji, g_mixed;
-HWND g_layout, g_theme, g_reading, g_groups, g_markers, g_zoom, g_assoc, g_numbers, g_lightTone;
-int g_dpi = 96;
-
-int S(int v) { return MulDiv(v, g_dpi, 96); }
-
-HWND Add(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id = 0) {
-  HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, S(x), S(y), S(w), S(h), parent,
-                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), GetModuleHandleW(nullptr), nullptr);
-  SendMessageW(c, WM_SETFONT, reinterpret_cast<WPARAM>(g_font), TRUE);
-  return c;
-}
-
-void Fill(HWND combo, std::initializer_list<const wchar_t*> items, const std::wstring& select) {
-  int sel = 0, i = 0;
-  for (const wchar_t* it : items) {
-    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(it));
-    if (select == it) sel = i;
-    ++i;
-  }
-  SendMessageW(combo, CB_SETCURSEL, sel, 0);
-}
+const wchar_t kReleases[] = L"https://github.com/iansu0826-collab/Zhuin/releases/latest";
 
 // The TSF profile as Windows' keyboard-list functions name it: language:{CLSID}{profile}.
 const wchar_t kProfile[] = L"0404:{6365A6CA-0250-43D3-9E36-62347A588B14}{E142AC08-0AB5-47D3-A1E5-B3628A7EA897}";
@@ -88,159 +69,259 @@ void Uninstall(HWND hwnd) {
   DestroyWindow(hwnd);
 }
 
-std::wstring ComboText(HWND combo) {
-  int i = static_cast<int>(SendMessageW(combo, CB_GETCURSEL, 0, 0));
-  if (i < 0) return L"";
-  wchar_t buf[64] = {};
-  SendMessageW(combo, CB_GETLBTEXT, i, reinterpret_cast<LPARAM>(buf));
-  return buf;
+// ---- About information
+
+std::wstring InstalledVersion() {
+  wchar_t code[39] = {};
+  if (MsiEnumRelatedProductsW(L"{6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10}", 0, 0, code) != ERROR_SUCCESS)
+    return L"開發版（不是用 MSI 安裝）";
+  wchar_t ver[64] = {};
+  DWORD n = 64;
+  if (MsiGetProductInfoW(code, INSTALLPROPERTY_VERSIONSTRING, ver, &n) != ERROR_SUCCESS) return L"";
+  return std::wstring(L"版本 ") + ver;
 }
 
-void Load() {
-  ZhuinSettings s = LoadSettings();
-  Fill(g_keys, {L"123456789", L"1234567890", L"asdfghjkl"}, s.selectKeys);
-  Fill(g_perPage, {L"3", L"4", L"5", L"6", L"7", L"8", L"9", L"10"}, std::to_wstring(s.perPage));
-  Fill(g_fontSize, {L"12", L"14", L"16", L"18", L"20", L"24", L"28"}, std::to_wstring(s.fontSize));
-  SendMessageW(g_commitPunct, BM_SETCHECK, s.commitOnPunct ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(g_chinesePunct, BM_SETCHECK, s.chinesePunct ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(g_startChinese, BM_SETCHECK, s.startChinese ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(g_startFull, BM_SETCHECK, s.startFullWidth ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(g_startFullEn, BM_SETCHECK, s.startFullWidthEnglish ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(g_learn, BM_SETCHECK, s.learn ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(g_emoji, BM_SETCHECK, s.emoji ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(g_mixed, BM_SETCHECK, s.mixedEnglish ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(g_layout, CB_SETCURSEL, s.layout, 0);
-  SendMessageW(g_theme, CB_SETCURSEL, s.theme, 0);
-  auto check = [](HWND h, bool on) { SendMessageW(h, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0); };
-  check(g_reading, s.showReading);
-  check(g_groups, s.groups);
-  check(g_markers, s.markers);
-  check(g_zoom, s.zoom);
-  check(g_assoc, s.assoc);
-  check(g_numbers, s.numbers);
-  check(g_lightTone, s.lightTone);
-}
-
-bool Save(HWND hwnd) {
-  ZhuinSettings s;
-  s.selectKeys = ComboText(g_keys);
-  s.perPage = _wtoi(ComboText(g_perPage).c_str());
-  s.fontSize = _wtoi(ComboText(g_fontSize).c_str());
-  s.commitOnPunct = SendMessageW(g_commitPunct, BM_GETCHECK, 0, 0) == BST_CHECKED;
-  s.chinesePunct = SendMessageW(g_chinesePunct, BM_GETCHECK, 0, 0) == BST_CHECKED;
-  s.startChinese = SendMessageW(g_startChinese, BM_GETCHECK, 0, 0) == BST_CHECKED;
-  s.startFullWidth = SendMessageW(g_startFull, BM_GETCHECK, 0, 0) == BST_CHECKED;
-  s.startFullWidthEnglish = SendMessageW(g_startFullEn, BM_GETCHECK, 0, 0) == BST_CHECKED;
-  s.learn = SendMessageW(g_learn, BM_GETCHECK, 0, 0) == BST_CHECKED;
-  s.emoji = SendMessageW(g_emoji, BM_GETCHECK, 0, 0) == BST_CHECKED;
-  s.mixedEnglish = SendMessageW(g_mixed, BM_GETCHECK, 0, 0) == BST_CHECKED;
-  auto checked = [](HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED; };
-  s.layout = static_cast<int>(SendMessageW(g_layout, CB_GETCURSEL, 0, 0)) == 1 ? 1 : 0;
-  s.theme = std::max(0, static_cast<int>(SendMessageW(g_theme, CB_GETCURSEL, 0, 0)));
-  s.showReading = checked(g_reading);
-  s.groups = checked(g_groups);
-  s.markers = checked(g_markers);
-  s.zoom = checked(g_zoom);
-  s.assoc = checked(g_assoc);
-  s.numbers = checked(g_numbers);
-  s.lightTone = checked(g_lightTone);
-  if (s.perPage > static_cast<int>(s.selectKeys.size())) s.perPage = static_cast<int>(s.selectKeys.size());
-  if (!SaveSettings(s)) {
-    MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);  // 無法寫入設定檔。
-    return false;
+std::wstring ModelInfo() {
+  wchar_t path[MAX_PATH];
+  DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+  std::wstring dir(path, n);
+  dir = dir.substr(0, dir.find_last_of(L"\\/"));
+  for (const std::wstring& m : {dir + L"\\model\\model.bin", dir + L"\\..\\model\\model.bin"}) {
+    WIN32_FILE_ATTRIBUTE_DATA d;
+    if (!GetFileAttributesExW(m.c_str(), GetFileExInfoStandard, &d)) continue;
+    const unsigned long long bytes = (static_cast<unsigned long long>(d.nFileSizeHigh) << 32) | d.nFileSizeLow;
+    SYSTEMTIME st;
+    FILETIME local;
+    FileTimeToLocalFileTime(&d.ftLastWriteTime, &local);
+    FileTimeToSystemTime(&local, &st);
+    wchar_t buf[128];
+    swprintf_s(buf, L"三連語言模型 model.bin，%llu MB，%04u-%02u-%02u", bytes >> 20, st.wYear, st.wMonth, st.wDay);
+    return buf;
   }
-  return true;
+  return L"";
+}
+
+// ---- Window
+
+SettingsUI* g_ui = nullptr;
+ID2D1Factory* g_d2d = nullptr;
+ID2D1HwndRenderTarget* g_rt = nullptr;
+UINT g_dpi = 96;
+bool g_tracking = false;
+
+float Dip(int px) { return px * 96.0f / static_cast<float>(g_dpi); }
+int Px(float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(g_dpi) / 96.0f)); }
+
+UINT WindowDpi(HWND hwnd) {
+  using Fn = UINT(WINAPI*)(HWND);
+  static Fn fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow")));
+  if (fn) return fn(hwnd);
+  HDC dc = GetDC(nullptr);
+  UINT d = static_cast<UINT>(GetDeviceCaps(dc, LOGPIXELSX));
+  ReleaseDC(nullptr, dc);
+  return d;
+}
+
+// Title bar and pop-up menus follow the theme in use (Windows 10 1809+; ignored elsewhere).
+void ApplyTheme(HWND hwnd) {
+  const BOOL dark = g_ui->Dark() ? TRUE : FALSE;
+  using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+  static SetAttr setAttr = reinterpret_cast<SetAttr>(
+      reinterpret_cast<void*>(GetProcAddress(LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), "DwmSetWindowAttribute")));
+  if (setAttr) setAttr(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
+  // uxtheme: SetPreferredAppMode (ordinal 135) and FlushMenuThemes (136) make menus dark.
+  HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  using SetMode = int(WINAPI*)(int);
+  using Flush = void(WINAPI*)();
+  OSVERSIONINFOW os = {sizeof(os)};
+  using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+  auto getVersion = reinterpret_cast<RtlGetVersion>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
+  if (ux && getVersion && getVersion(&os) == 0 && os.dwMajorVersion >= 10 && os.dwBuildNumber >= 18362) {
+    auto setMode = reinterpret_cast<SetMode>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(135))));
+    auto flush = reinterpret_cast<Flush>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(136))));
+    if (setMode) setMode(dark ? 2 /*ForceDark*/ : 3 /*ForceLight*/);
+    if (flush) flush();
+  }
+}
+
+void Save(HWND hwnd) {
+  if (!SaveSettings(g_ui->Settings())) MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);
+  ApplyTheme(hwnd);
+}
+
+void Redraw(HWND hwnd) { InvalidateRect(hwnd, nullptr, FALSE); }
+
+void ShowChoice(HWND hwnd) {
+  const auto options = g_ui->ChoiceOptions();
+  if (options.empty()) return;
+  HMENU menu = CreatePopupMenu();
+  const int sel = g_ui->ChoiceSelected();
+  for (size_t i = 0; i < options.size(); ++i)
+    AppendMenuW(menu, MF_STRING | (static_cast<int>(i) == sel ? MF_CHECKED : 0), i + 1, options[i].c_str());
+  const SettingsUI::Rect r = g_ui->ChoiceRect();
+  POINT pt = {Px(r.left), Px(r.bottom) + 2};
+  ClientToScreen(hwnd, &pt);
+  const int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, hwnd, nullptr);
+  DestroyMenu(menu);
+  if (cmd > 0) {
+    g_ui->SetChoice(cmd - 1);
+    Save(hwnd);
+  }
+  Redraw(hwnd);
+}
+
+void Perform(HWND hwnd, SettingsUI::Action a) {
+  using A = SettingsUI::Action;
+  switch (a) {
+    case A::None:
+      break;
+    case A::Changed:
+      Save(hwnd);
+      break;
+    case A::Choose:
+      ShowChoice(hwnd);
+      break;
+    case A::AddKeyboard:
+      if (AddToKeyboards())
+        MessageBoxW(hwnd, L"已把「注音 (Zhuin)」加入中文（臺灣）的鍵盤清單，可以用 Win+Space 切換。", L"Zhuin", MB_ICONINFORMATION);
+      else
+        MessageBoxW(hwnd, L"無法加入鍵盤清單。請到「設定 > 時間與語言 > 語言與地區 > 中文（臺灣）> 鍵盤」手動新增。", L"Zhuin",
+                    MB_ICONWARNING);
+      break;
+    case A::MakeDefault:
+      if (MakeDefault())
+        MessageBoxW(hwnd, L"已把「注音 (Zhuin)」設為預設輸入法。\n\n要改回來，到「設定 > 時間與語言 > 輸入 > 進階鍵盤設定 > 覆寫預設輸入法」。",
+                    L"Zhuin", MB_ICONINFORMATION);
+      else
+        MessageBoxW(hwnd, L"無法設為預設輸入法。請到「設定 > 時間與語言 > 輸入 > 進階鍵盤設定 > 覆寫預設輸入法」選擇 Zhuin。", L"Zhuin",
+                    MB_ICONWARNING);
+      break;
+    case A::ResetDefaults:
+      if (MessageBoxW(hwnd, L"要把所有設定還原成預設值嗎？\n\n自訂詞彙與學習紀錄不受影響。", L"Zhuin",
+                      MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+        g_ui->Settings() = ZhuinSettings{};
+        g_ui->SetPage(g_ui->Page());
+        Save(hwnd);
+      }
+      break;
+    case A::EditWords:
+      OpenUserWordsFile();
+      break;
+    case A::OpenFolder:
+      OpenUserDataFolder();
+      break;
+    case A::OpenReleases:
+      ShellExecuteW(hwnd, L"open", kReleases, nullptr, nullptr, SW_SHOWNORMAL);
+      break;
+    case A::Uninstall:
+      Uninstall(hwnd);
+      return;  // the window may be gone
+  }
+  Redraw(hwnd);
+}
+
+void Paint(HWND hwnd) {
+  PAINTSTRUCT ps;
+  BeginPaint(hwnd, &ps);
+  RECT rc;
+  GetClientRect(hwnd, &rc);
+  if (!g_rt) {
+    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                                                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+                                                    static_cast<float>(g_dpi), static_cast<float>(g_dpi));
+    g_d2d->CreateHwndRenderTarget(props,
+                                  D2D1::HwndRenderTargetProperties(
+                                      hwnd, D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom))),
+                                  &g_rt);
+  }
+  if (g_rt) {
+    g_rt->BeginDraw();
+    g_ui->Draw(g_rt);
+    if (g_rt->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+      g_rt->Release();
+      g_rt = nullptr;
+      InvalidateRect(hwnd, nullptr, FALSE);
+    }
+  }
+  EndPaint(hwnd, &ps);
+}
+
+void Resize(HWND hwnd) {
+  RECT rc;
+  GetClientRect(hwnd, &rc);
+  g_ui->SetSize(Dip(rc.right), Dip(rc.bottom));
+  if (g_rt) {
+    g_rt->SetDpi(static_cast<float>(g_dpi), static_cast<float>(g_dpi));
+    g_rt->Resize(D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom)));
+  }
+  Redraw(hwnd);
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
-    case WM_CREATE: {
-      NONCLIENTMETRICSW ncm = {sizeof(ncm)};
-      SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
-      g_font = CreateFontIndirectW(&ncm.lfMessageFont);
-
-      Add(hwnd, L"STATIC", L"選字鍵：", 0, 16, 20, 130, 20);              // 選字鍵：
-      g_keys = Add(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 160, 16, 200, 200, kKeys);
-      Add(hwnd, L"STATIC", L"每頁候選字數：", 0, 16, 56, 130, 20);  // 每頁候選字數：
-      g_perPage = Add(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 160, 52, 200, 200, kPerPage);
-      Add(hwnd, L"STATIC", L"候選字字型大小：", 0, 16, 92, 130, 20);  // 候選字字型大小：
-      g_fontSize = Add(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 160, 88, 200, 200, kFont);
-
-      g_commitPunct = Add(hwnd, L"BUTTON", L"輸入標點時一併送出組字",  // 輸入標點時一併送出組字
-                          BS_AUTOCHECKBOX | WS_TABSTOP, 16, 130, 344, 22, kCommitPunct);
-      g_chinesePunct = Add(hwnd, L"BUTTON", L"使用中文標點 (Ctrl＋符號鍵)",  // 使用中文標點
-                           BS_AUTOCHECKBOX | WS_TABSTOP, 16, 158, 344, 22, kChinesePunct);
-      g_startChinese = Add(hwnd, L"BUTTON", L"預設為中文模式",  // 預設為中文模式
-                           BS_AUTOCHECKBOX | WS_TABSTOP, 16, 186, 344, 22, kStartChinese);
-      g_startFull = Add(hwnd, L"BUTTON", L"中文模式預設全形 (Shift+空白 切換)", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 214, 344, 22, kStartFull);
-      g_startFullEn = Add(hwnd, L"BUTTON", L"英數模式預設全形", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 242, 344, 22, kStartFullEn);
-      g_learn = Add(hwnd, L"BUTTON", L"根據選字自動調整候選順序", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 270, 344, 22, kLearn);
-      g_emoji = Add(hwnd, L"BUTTON", L"候選字顯示 Emoji", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 298, 344, 22, kEmoji);
-      g_mixed = Add(hwnd, L"BUTTON", L"中英混打（自動判斷英文）", BS_AUTOCHECKBOX | WS_TABSTOP, 16, 326, 344, 22, kMixed);
-
-      Add(hwnd, L"BUTTON", L"編輯自訂詞彙…", BS_PUSHBUTTON | WS_TABSTOP, 16, 364, 168, 28, kWords);  // 編輯自訂詞彙…
-      Add(hwnd, L"BUTTON", L"開啟使用者資料夾", BS_PUSHBUTTON | WS_TABSTOP, 192, 364, 168, 28, kFolder);  // 開啟使用者資料夾
-      Add(hwnd, L"BUTTON", L"加入鍵盤清單", BS_PUSHBUTTON | WS_TABSTOP, 16, 400, 168, 28, kAddKeyboard);
-      Add(hwnd, L"BUTTON", L"設為預設輸入法", BS_PUSHBUTTON | WS_TABSTOP, 192, 400, 168, 28, kDefault);
-      Add(hwnd, L"STATIC", L"設定會在切換視窗後生效。", 0, 16, 442, 344, 20);  // 設定會在切換視窗後生效。
-
-      Add(hwnd, L"BUTTON", L"解除安裝 Zhuin…", BS_PUSHBUTTON | WS_TABSTOP, 16, 476, 136, 28, kUninstall);
-      // Right column: the candidate window and smart input.
-      Add(hwnd, L"BUTTON", L"候選字視窗", BS_GROUPBOX, 384, 8, 352, 268);
-      Add(hwnd, L"STATIC", L"排列方式：", 0, 400, 36, 110, 20);
-      g_layout = Add(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 520, 32, 200, 200, kLayout);
-      SendMessageW(g_layout, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"直式（一列一個）"));
-      SendMessageW(g_layout, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"橫式（排成一列）"));
-      Add(hwnd, L"STATIC", L"外觀：", 0, 400, 72, 110, 20);
-      g_theme = Add(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 520, 68, 200, 200, kTheme);
-      for (const wchar_t* t : {L"跟隨 Windows", L"淺色", L"深色"})
-        SendMessageW(g_theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
-      g_reading = Add(hwnd, L"BUTTON", L"上方顯示讀音（例如 ㄍㄜˋ）", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 108, 320, 22, kReading);
-      g_groups = Add(hwnd, L"BUTTON", L"詞、單字、Emoji、英數之間加分隔線", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 136, 320, 22, kGroups);
-      g_markers = Add(hwnd, L"BUTTON", L"標示自訂詞與選過的詞", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 164, 320, 22, kMarkers);
-      g_zoom = Add(hwnd, L"BUTTON", L"滑鼠停在候選字上時放大顯示", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 192, 320, 22, kZoom);
-      Add(hwnd, L"STATIC", L"候選清單按 Tab 可展開成表格。", 0, 400, 224, 320, 20);
-      Add(hwnd, L"STATIC", L"右鍵點候選字：選用／加入自訂詞／清除學習／複製。", 0, 400, 246, 330, 20);
-
-      Add(hwnd, L"BUTTON", L"智慧輸入", BS_GROUPBOX, 384, 288, 352, 120);
-      g_assoc = Add(hwnd, L"BUTTON", L"聯想詞：送出後列出常接的詞（Shift＋選字鍵）", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 312, 330, 22, kAssoc);
-      g_numbers = Add(hwnd, L"BUTTON", L"數字鍵自動判斷（2025、3、5＋Enter 輸出數字）", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 340, 330, 22, kNumbers);
-      g_lightTone = Add(hwnd, L"BUTTON", L"輕聲字可用本調輸入（這個 ＝ ㄓㄜˋ ㄍㄜˋ）", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 368, 330, 22, kLightTone);
-
-      Add(hwnd, L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 560, 476, 80, 28, kOk);      // 確定
-      Add(hwnd, L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 652, 476, 80, 28, kCancel);  // 取消
-      Load();
+    case WM_CREATE:
+      g_dpi = WindowDpi(hwnd);
+      ApplyTheme(hwnd);
+      return 0;
+    case WM_SIZE:
+      Resize(hwnd);
+      return 0;
+    case WM_DPICHANGED: {
+      g_dpi = HIWORD(wp);
+      const RECT* r = reinterpret_cast<const RECT*>(lp);
+      SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      Resize(hwnd);
       return 0;
     }
-    case WM_COMMAND:
-      switch (LOWORD(wp)) {
-        case kWords: OpenUserWordsFile(); return 0;
-        case kFolder: OpenUserDataFolder(); return 0;
-        case kUninstall: Uninstall(hwnd); return 0;
-        case kAddKeyboard:
-          if (AddToKeyboards())
-            MessageBoxW(hwnd, L"已把「注音 (Zhuin)」加入中文（臺灣）的鍵盤清單，可以用 Win+Space 切換。",
-                        L"Zhuin", MB_ICONINFORMATION | MB_OK);
-          else
-            MessageBoxW(hwnd, L"無法加入鍵盤清單。請到「設定 > 時間與語言 > 語言與地區 > 中文（臺灣）> 鍵盤」手動新增。",
-                        L"Zhuin", MB_ICONWARNING | MB_OK);
-          return 0;
-        case kDefault:
-          if (MakeDefault())
-            MessageBoxW(hwnd, L"已把「注音 (Zhuin)」設為預設輸入法。\n\n之後開啟的視窗會預設使用 Zhuin；"
-                              L"要改回來，到「設定 > 時間與語言 > 輸入 > 進階鍵盤設定 > 覆寫預設輸入法」。",
-                        L"Zhuin", MB_ICONINFORMATION | MB_OK);
-          else
-            MessageBoxW(hwnd, L"無法設為預設輸入法。請到「設定 > 時間與語言 > 輸入 > 進階鍵盤設定 > 覆寫預設輸入法」選擇 Zhuin。",
-                        L"Zhuin", MB_ICONWARNING | MB_OK);
-          return 0;
-        case kOk:
-          if (Save(hwnd)) DestroyWindow(hwnd);
-          return 0;
-        case kCancel:
-        case IDCANCEL: DestroyWindow(hwnd); return 0;
+    case WM_GETMINMAXINFO: {
+      auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
+      mm->ptMinTrackSize = {Px(720), Px(480)};
+      return 0;
+    }
+    case WM_PAINT:
+      Paint(hwnd);
+      return 0;
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_SETTINGCHANGE:  // light / dark switched in Windows
+      ApplyTheme(hwnd);
+      Redraw(hwnd);
+      return 0;
+    case WM_MOUSEMOVE:
+      if (!g_tracking) {
+        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+        g_tracking = TrackMouseEvent(&tme) != FALSE;
       }
-      break;
+      if (g_ui->MouseMove(Dip(static_cast<short>(LOWORD(lp))), Dip(static_cast<short>(HIWORD(lp))))) Redraw(hwnd);
+      return 0;
+    case WM_MOUSELEAVE:
+      g_tracking = false;
+      if (g_ui->MouseLeave()) Redraw(hwnd);
+      return 0;
+    case WM_LBUTTONUP: {
+      const auto a = g_ui->Click(Dip(static_cast<short>(LOWORD(lp))), Dip(static_cast<short>(HIWORD(lp))));
+      Perform(hwnd, a);
+      Redraw(hwnd);
+      return 0;
+    }
+    case WM_MOUSEWHEEL:
+      if (g_ui->Wheel(GET_WHEEL_DELTA_WPARAM(wp))) {
+        POINT pt = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        ScreenToClient(hwnd, &pt);
+        g_ui->MouseMove(Dip(pt.x), Dip(pt.y));
+        Redraw(hwnd);
+      }
+      return 0;
+    case WM_KEYDOWN:
+      if (wp == VK_ESCAPE) {
+        DestroyWindow(hwnd);
+        return 0;
+      }
+      Perform(hwnd, g_ui->Key(wp, GetKeyState(VK_SHIFT) < 0));
+      Redraw(hwnd);
+      return 0;
+    case WM_GETDLGCODE:
+      return DLGC_WANTALLKEYS;
     case WM_DESTROY:
       PostQuitMessage(0);
       return 0;
@@ -256,38 +337,57 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   if (cmd && wcsstr(cmd, L"/enable")) return AddToKeyboards() ? 0 : 1;
   if (cmd && wcsstr(cmd, L"/disable")) return RemoveFromKeyboards() ? 0 : 1;
   if (cmd && wcsstr(cmd, L"/default")) return MakeDefault() ? 0 : 1;
-  SetProcessDPIAware();
-  HDC dc = GetDC(nullptr);
-  g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
-  ReleaseDC(nullptr, dc);
-  INITCOMMONCONTROLSEX icc = {sizeof(icc), ICC_STANDARD_CLASSES};
-  InitCommonControlsEx(&icc);
+  g_hInst = inst;
+
+  // Per-monitor DPI (sharp text on every monitor); older systems: system DPI.
+  using SetCtx = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+  auto setCtx = reinterpret_cast<SetCtx>(
+      reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")));
+  if (!setCtx || !setCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) SetProcessDPIAware();
+
+  SettingsUI ui;
+  using D2DCreate = HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
+  auto d2create = reinterpret_cast<D2DCreate>(
+      reinterpret_cast<void*>(GetProcAddress(LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), "D2D1CreateFactory")));
+  D2D1_FACTORY_OPTIONS opts = {D2D1_DEBUG_LEVEL_NONE};
+  if (!d2create || FAILED(d2create(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &opts, reinterpret_cast<void**>(&g_d2d))) ||
+      !ui.Init()) {
+    MessageBoxW(nullptr, L"無法顯示設定畫面（Direct2D 無法使用）。\n將以記事本開啟設定檔 settings.ini。", L"Zhuin", MB_ICONWARNING);
+    SaveSettings(LoadSettings());
+    ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + SettingsPath() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    return 1;
+  }
+  ui.SetAboutInfo(InstalledVersion(), ModelInfo(), UserDataDir());
+  g_ui = &ui;
 
   WNDCLASSEXW wc = {};
   wc.cbSize = sizeof(wc);
   wc.lpfnWndProc = WndProc;
   wc.hInstance = inst;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
   wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
-  wc.lpszClassName = L"ZhuinSettings";
+  wc.lpszClassName = L"ZhuinSettings";  // the IME looks for this class to bring the window forward
   RegisterClassExW(&wc);
 
-  RECT r = {0, 0, S(752), S(520)};
-  DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+  // 960 x 680 DIPs on the primary monitor's scale; WM_DPICHANGED adjusts it elsewhere.
+  HDC dc = GetDC(nullptr);
+  const int sys = GetDeviceCaps(dc, LOGPIXELSX);
+  ReleaseDC(nullptr, dc);
+  RECT r = {0, 0, MulDiv(960, sys, 96), MulDiv(680, sys, 96)};
+  const DWORD style = WS_OVERLAPPEDWINDOW;
   AdjustWindowRect(&r, style, FALSE);
-  HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Zhuin 注音輸入法 設定", style, CW_USEDEFAULT,
-                              CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
+  HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Zhuin 注音輸入法 設定", style, CW_USEDEFAULT, CW_USEDEFAULT,
+                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
   if (!hwnd) return 1;
   ShowWindow(hwnd, show);
   UpdateWindow(hwnd);
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-    if (!IsDialogMessageW(hwnd, &msg)) {
-      TranslateMessage(&msg);
-      DispatchMessageW(&msg);
-    }
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
   }
+  if (g_rt) g_rt->Release();
+  g_d2d->Release();
   return static_cast<int>(msg.wParam);
 }

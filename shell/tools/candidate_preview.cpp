@@ -4,7 +4,10 @@
 #include <windows.h>
 #include <objbase.h>
 #include <cstdio>
+#include <d2d1.h>
+#include <wincodec.h>
 #include "candidate_window.h"
+#include "settings_ui.h"
 
 HINSTANCE g_hInst = nullptr;
 
@@ -38,6 +41,40 @@ CandidateList Menu(const wchar_t* title, Rows rows, int pages) {
   l.title = title;
   l.pages = pages;
   return l;
+}
+// Render the settings window (every page) into PNG files.
+bool SettingsPng(const std::wstring& path, SettingsUI& ui, UINT w, UINT h) {
+  ID2D1Factory* d2d = nullptr;
+  IWICImagingFactory* wic = nullptr;
+  IWICBitmap* bmp = nullptr;
+  ID2D1RenderTarget* rt = nullptr;
+  IWICStream* stream = nullptr;
+  IWICBitmapEncoder* enc = nullptr;
+  IWICBitmapFrameEncode* frame = nullptr;
+  WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppPBGRA;
+  D2D1_FACTORY_OPTIONS opts = {D2D1_DEBUG_LEVEL_NONE};
+  bool ok = SUCCEEDED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &opts,
+                                        reinterpret_cast<void**>(&d2d))) &&
+            SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
+            SUCCEEDED(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bmp)) &&
+            SUCCEEDED(d2d->CreateWicBitmapRenderTarget(
+                bmp,
+                D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                                             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)),
+                &rt));
+  if (ok) {
+    rt->BeginDraw();
+    ui.Draw(rt);
+    ok = SUCCEEDED(rt->EndDraw());
+  }
+  ok = ok && SUCCEEDED(wic->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE)) &&
+       SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) &&
+       SUCCEEDED(enc->Initialize(stream, WICBitmapEncoderNoCache)) && SUCCEEDED(enc->CreateNewFrame(&frame, nullptr)) &&
+       SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(w, h)) && SUCCEEDED(frame->SetPixelFormat(&fmt)) &&
+       SUCCEEDED(frame->WriteSource(bmp, nullptr)) && SUCCEEDED(frame->Commit()) && SUCCEEDED(enc->Commit());
+  for (IUnknown* u : std::initializer_list<IUnknown*>{frame, enc, stream, rt, bmp, wic, d2d})
+    if (u) u->Release();
+  return ok;
 }
 }  // namespace
 
@@ -94,6 +131,26 @@ int wmain(int argc, wchar_t** argv) {
     bool ok = w.RenderZoomToPng(path.c_str(), theme == T::Light ? L"鬱" : L"😀", 96);
     wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
     failed += ok ? 0 : 1;
+  }
+  // The settings window: every page, light and dark.
+  for (int theme : {1, 2}) {
+    SettingsUI ui;
+    if (!ui.Init()) {
+      wprintf(L"FAILED settings UI init\n");
+      ++failed;
+      break;
+    }
+    ui.Settings().theme = theme;
+    ui.SetAboutInfo(L"版本 0.7.0", L"三連語言模型 model.bin，685 MB，2026-11-20", L"C:\\Users\\you\\AppData\\Roaming\\Zhuin");
+    ui.SetSize(960, 680);
+    for (int page = 0; page < ui.PageCount(); ++page) {
+      ui.SetPage(page);
+      if (page == 0) ui.MouseMove(600, 200);  // hover a card
+      std::wstring path = dir + L"\\settings-" + std::to_wstring(page) + (theme == 1 ? L"-light.png" : L"-dark.png");
+      bool ok = SettingsPng(path, ui, 960, 680);
+      wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
+      failed += ok ? 0 : 1;
+    }
   }
   return failed;
 }

@@ -350,15 +350,23 @@ CandidateWindow::Palette CandidateWindow::CurrentPalette() const {
           accent, RGB(0, 0, 0), RGB(0, 0, 0), accent, 0.05f, 0.14f, false};
 }
 
-void CandidateWindow::Draw(ID2D1RenderTarget* rt, const Palette& p) {
-  rt->Clear(ColorF(p.bg));
+void CandidateWindow::Draw(ID2D1RenderTarget* rt, const Palette& p, bool embedded) {
   ID2D1SolidColorBrush* brush = nullptr;
   if (FAILED(rt->CreateSolidColorBrush(ColorF(p.text), &brush))) return;
   const float W = widthDip_, H = heightDip_;
   const bool horizontal = style_.horizontal && gridCols_ == 0;
-  if (!dwmCorners_ || p.highContrast) {
+  if (embedded) {  // inside another window: a rounded panel like the Windows 11 popup
+    const auto box = D2D1::RoundedRect(ToD2D(0.5f, 0.5f, W - 0.5f, H - 0.5f), 8, 8);
+    brush->SetColor(ColorF(p.bg));
+    rt->FillRoundedRectangle(box, brush);
     brush->SetColor(ColorF(p.border));
-    rt->DrawRectangle(ToD2D(0.5f, 0.5f, W - 0.5f, H - 0.5f), brush, 1.0f);
+    rt->DrawRoundedRectangle(box, brush, 1.0f);
+  } else {
+    rt->Clear(ColorF(p.bg));
+    if (!dwmCorners_ || p.highContrast) {
+      brush->SetColor(ColorF(p.border));
+      rt->DrawRectangle(ToD2D(0.5f, 0.5f, W - 0.5f, H - 0.5f), brush, 1.0f);
+    }
   }
   const std::wstring head = HeaderText();
   if (!head.empty()) {
@@ -833,6 +841,24 @@ LRESULT CALLBACK CandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       return 0;  // sizes are recomputed for the caret's monitor on every Show
   }
   return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void CandidateWindow::DrawSample(ID2D1RenderTarget* rt, const CandidateList& list, float x, float y, float* w,
+                                 float* h) {
+  if (w) *w = 0;
+  if (h) *h = 0;
+  if (!EnsureFactories() || !EnsureFormats()) return;
+  SetContent(list);
+  stickyWidth_ = 0;
+  LayoutDip();
+  if (w) *w = widthDip_;
+  if (h) *h = heightDip_;
+  if (!rt) return;
+  D2D1_MATRIX_3X2_F old;
+  rt->GetTransform(&old);
+  rt->SetTransform(D2D1::Matrix3x2F::Translation(x, y) * old);
+  Draw(rt, CurrentPalette(), true);
+  rt->SetTransform(old);
 }
 
 #ifdef ZHUIN_PREVIEW
