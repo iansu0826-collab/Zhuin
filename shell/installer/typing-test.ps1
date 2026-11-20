@@ -180,9 +180,13 @@ Add-Type -AssemblyName PresentationFramework
 "@ | Set-Content $helper -Encoding ASCII
 $wp = Start-Process powershell.exe -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$helper`"" -PassThru
 $wh = [IntPtr]::Zero
-for ($i = 0; $i -lt 100 -and $wh -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $wh = [T]::FindWindow($null, 'ZhuinTypingTest') }
+for ($i = 0; $i -lt 300 -and $wh -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $wh = [T]::FindWindow($null, 'ZhuinTypingTest') }
 Check 'WPF window' ($wh -ne [IntPtr]::Zero)
+Start-Sleep -Seconds 2   # the text box takes the focus once the window has rendered
 Check 'WPF window in the foreground' ([T]::Focus($wh))
+for ($i = 0; $i -lt 5 -and -not ([T]::Layout($wh)).EndsWith('0404'); $i++) { [T]::RequestChinese($wh); Start-Sleep -Seconds 1 }
+Write-Host "INFO  WPF keyboard layout: $([T]::Layout($wh))"
+Check 'WPF window uses a Traditional Chinese input method' (([T]::Layout($wh)).EndsWith('0404'))
 function WpfText { Start-Sleep -Milliseconds 700; if (Test-Path $state) { [IO.File]::ReadAllText($state) } else { '' } }
 Start-Sleep -Seconds 1
 [T]::Type($Keys)
