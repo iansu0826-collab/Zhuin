@@ -514,9 +514,10 @@ bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
     if (SUCCEEDED(r->ShiftStart(ec, -16, &moved, nullptr))) {
       wchar_t buf[17] = {};
       ULONG n = 0;
-      if (moved == 0) {
-        ok = true;  // the caret is at the start of the document
-      } else if (SUCCEEDED(r->GetText(ec, 0, buf, 16, &n))) {
+      // moved == 0: the caret is at the start, or (IMM32 programs such as the classic Notepad:
+      // TSF sees only the composition) the text cannot be read. Either way keep the context
+      // the engine has from the last commit.
+      if (moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 16, &n))) {
         out->assign(buf, n);
         ok = true;
       }

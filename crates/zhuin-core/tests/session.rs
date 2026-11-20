@@ -1368,6 +1368,15 @@ fn committed_text_can_be_reconverted() {
     s.handle_key(&mut e, Key::Esc, false);
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "今天，你好");
+    // Esc cancels a reconversion: the text comes back exactly as it was (not deleted).
+    assert!(s.reconvert(&mut e, "今天"));
+    s.handle_key(&mut e, Key::Esc, false);
+    assert!(!s.is_composing());
+    assert_eq!(s.take_commit(), "今天");
+    // ... but Esc on a new composition afterwards cancels it as usual.
+    typ(&mut s, &mut e, "su3");
+    s.handle_key(&mut e, Key::Esc, false);
+    assert_eq!(s.take_commit(), "");
     // Nothing Chinese: not reconverted.
     assert!(!s.reconvert(&mut e, "hello"));
     assert!(!s.is_composing());

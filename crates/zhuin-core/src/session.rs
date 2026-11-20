@@ -252,6 +252,9 @@ pub struct Session {
     /// The last two words before the composition (from the document, or what was just
     /// committed): the context the first words are converted in.
     context: crate::engine::Context,
+    /// The text put back into the composition by [`Session::reconvert`]: Esc gives it back
+    /// unchanged instead of deleting it.
+    reconverted: Option<String>,
 }
 
 /// Chinese punctuation typed with Ctrl (+ Shift), matching ASUS Smart Input / Microsoft New Phonetic:
@@ -663,6 +666,7 @@ impl Session {
             }
         }
         self.cursor = 0;
+        self.reconverted = Some(text.to_string());
         self.refresh(eng);
         true
     }
@@ -1292,6 +1296,9 @@ impl Session {
     /// application should handle it (any text in [`Session::take_commit`]
     /// must be inserted first).
     pub fn handle_key(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        if !self.is_composing() {
+            self.reconverted = None; // that composition is over
+        }
         if self.quick.is_some() {
             if let Some(handled) = self.dispatch_quick(key, shift) {
                 self.refresh(eng);
@@ -1503,7 +1510,11 @@ impl Session {
                 true
             }
             Key::Esc => {
+                let original = self.reconverted.take();
                 self.reset();
+                if let Some(text) = original {
+                    self.commit.push_str(&text); // cancelling a reconversion keeps the text as it was
+                }
                 true
             }
             Key::Backspace => {

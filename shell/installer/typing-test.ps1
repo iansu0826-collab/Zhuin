@@ -1,7 +1,8 @@
 ﻿<#
 .SYNOPSIS  End-to-end typing test (CI): with Zhuin installed, make it the default input method,
            type Bopomofo keys into Notepad as real key presses (SendInput), and read back what
-           Notepad received. Then reconvert the text (Ctrl+Alt+R) and check it is unchanged.
+           Notepad received. Then the same in a WPF text box (full TSF), where the text is also
+           reconverted (Ctrl+Alt+R) and a cancelled reconversion must leave it unchanged.
 .PARAMETER Settings  zhuin_settings.exe of the installed version
 .PARAMETER Keys      Dachen keys to type (default: the sentence jin tian tian qi hen hao with the sample model)
 .PARAMETER Expect    text Notepad must contain afterwards
@@ -30,6 +31,7 @@ public static class T {
   [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
   [DllImport("user32.dll")] static extern short VkKeyScan(char c);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
   [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
@@ -154,20 +156,66 @@ $text = [T]::Text($edit)
 Write-Host "INFO  Notepad text: '$text'"
 Check "Notepad received '$Expect'" ($text -eq $Expect)
 
-Write-Host '--- reconvert (Ctrl+Alt+R), close the list (Esc), commit again (Enter): text unchanged'
-[T]::Chord([uint16[]](0x11, 0x12), 0x52)
-Start-Sleep -Milliseconds 800
-Write-Host "INFO  after Ctrl+Alt+R: text '$([T]::Text($edit))', selection $([T]::Selection($edit))"
-[T]::Tap(0x1B)
-[T]::Tap(0x0D)
+Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+
+# The classic Notepad is an IMM32 program: TSF sees only the composition, not the text around
+# it, so reconversion and the text before the caret need a program with full TSF support.
+Write-Host '--- WPF text box (full TSF): type, reconvert (Ctrl+Alt+R), cancel and commit'
+$state = Join-Path $env:TEMP 'zhuin-wpf-state.txt'
+$helper = Join-Path $env:TEMP 'zhuin-wpf.ps1'
+Remove-Item $state -ErrorAction SilentlyContinue
+@"
+Add-Type -AssemblyName PresentationFramework
+`$w = New-Object System.Windows.Window
+`$w.Title = 'ZhuinTypingTest'; `$w.Width = 700; `$w.Height = 220
+`$tb = New-Object System.Windows.Controls.TextBox
+`$tb.FontSize = 24; `$tb.AcceptsReturn = `$true   # a stray Enter shows up as a line break
+`$w.Content = `$tb
+`$t = New-Object System.Windows.Threading.DispatcherTimer
+`$t.Interval = [TimeSpan]::FromMilliseconds(150)
+`$t.Add_Tick({ [IO.File]::WriteAllText('$state', `$tb.Text, (New-Object Text.UTF8Encoding `$false)) })
+`$t.Start()
+`$w.Add_ContentRendered({ `$tb.Focus() | Out-Null })
+`$w.ShowDialog() | Out-Null
+"@ | Set-Content $helper -Encoding ASCII
+$wp = Start-Process powershell.exe -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$helper`"" -PassThru
+$wh = [IntPtr]::Zero
+for ($i = 0; $i -lt 100 -and $wh -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $wh = [T]::FindWindow($null, 'ZhuinTypingTest') }
+Check 'WPF window' ($wh -ne [IntPtr]::Zero)
+Check 'WPF window in the foreground' ([T]::Focus($wh))
+function WpfText { Start-Sleep -Milliseconds 700; if (Test-Path $state) { [IO.File]::ReadAllText($state) } else { '' } }
 Start-Sleep -Seconds 1
-$after = [T]::Text($edit)
-Write-Host "INFO  Notepad text: '$after'"
-Check 'reconversion keeps the text' ($after -eq $Expect)
+[T]::Type($Keys)
+[T]::Tap(0x0D)
+$t1 = WpfText
+Write-Host "INFO  text: '$t1'"
+Check "WPF text box received '$Expect'" ($t1 -eq $Expect)
+
+# Ctrl+Alt+R reconverts the characters before the caret and opens the first word's list; Enter
+# takes the highlighted candidate, Enter again commits: unchanged, and no line break (a line
+# break means the Enters reached the text box, i.e. nothing was reconverted).
+[T]::Chord([uint16[]](0x11, 0x12), 0x52)
+Write-Host "INFO  after Ctrl+Alt+R: '$(WpfText)'"
+[T]::Tap(0x0D)
+[T]::Tap(0x0D)
+$t2 = WpfText
+Write-Host "INFO  after Enter, Enter: '$t2'"
+Check 'reconversion takes the Enters and keeps the text' ($t2 -eq $Expect)
+
+# Esc closes the list, Esc again cancels the reconversion: the text stays as it was.
+[T]::Chord([uint16[]](0x11, 0x12), 0x52)
+[T]::Tap(0x1B)
+[T]::Tap(0x1B)
+$t3 = WpfText
+Write-Host "INFO  after Ctrl+Alt+R, Esc, Esc: '$t3'"
+Check 'cancelling a reconversion keeps the text' ($t3 -eq $Expect)
+[T]::Tap(0x0D)
+$t4 = WpfText
+Check 'after the cancel, Enter reaches the text box again' ($t4 -eq "$Expect`r`n" -or $t4 -eq "$Expect`n")
 
 if ($fail -gt 0) {
   try { [T]::Screenshot($Shot); Write-Host "screenshot: $Shot" } catch { Write-Host "no screenshot: $_" }
 }
-Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+Stop-Process -Id $wp.Id -Force -ErrorAction SilentlyContinue
 if ($fail -gt 0) { Write-Host "`n$fail check(s) failed."; exit 1 }
 Write-Host "`nAll typing checks passed."
