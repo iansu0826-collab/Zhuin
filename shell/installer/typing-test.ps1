@@ -24,8 +24,8 @@ using System.Runtime.InteropServices;
 using System.Text;
 public static class T {
   [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }
-  [StructLayout(LayoutKind.Explicit)] struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public KEYBDINPUT ki; }
-  [StructLayout(LayoutKind.Explicit)] struct INPUT32 { [FieldOffset(0)] public uint type; [FieldOffset(4)] public KEYBDINPUT ki; }
+  // 64-bit layout: the union is as large as MOUSEINPUT (32 bytes), so INPUT is 40 bytes.
+  [StructLayout(LayoutKind.Explicit, Size = 40)] struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public KEYBDINPUT ki; }
   [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
   [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
   [DllImport("user32.dll")] static extern short VkKeyScan(char c);
@@ -36,6 +36,7 @@ public static class T {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
   [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("kernel32.dll")] static extern void Sleep(uint ms);
   [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, StringBuilder l);
   [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
@@ -51,14 +52,14 @@ public static class T {
     i[0].ki.wScan = (ushort)MapVirtualKey(vk, 0);
     i[0].ki.dwFlags = up ? 2u : 0u;
     if (SendInput(1, i, Marshal.SizeOf(typeof(INPUT))) != 1) throw new Exception("SendInput failed: " + Marshal.GetLastWin32Error());
-    System.Threading.Thread.Sleep(30);
+    Sleep(30);
   }
-  public static void Tap(ushort vk) { Key(vk, false); Key(vk, true); System.Threading.Thread.Sleep(40); }
+  public static void Tap(ushort vk) { Key(vk, false); Key(vk, true); Sleep(40); }
   public static void Chord(ushort[] mods, ushort vk) {
     foreach (var m in mods) Key(m, false);
     Tap(vk);
     for (int k = mods.Length - 1; k >= 0; k--) Key(mods[k], true);
-    System.Threading.Thread.Sleep(200);
+    Sleep(200);
   }
   // Keys as the keyboard sends them (virtual keys, no Unicode packets): what the IME sees.
   public static void Type(string keys) {
@@ -80,7 +81,7 @@ public static class T {
     BringWindowToTop(h);
     bool ok = SetForegroundWindow(h);
     AttachThreadInput(me, fg, false);
-    System.Threading.Thread.Sleep(500);
+    Sleep(500);
     return ok && GetForegroundWindow() == h;
   }
   public static string Layout(IntPtr h) {

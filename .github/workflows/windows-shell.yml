@@ -119,7 +119,7 @@ jobs:
           $tip = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\CLSID\{6365A6CA-0250-43D3-9E36-62347A588B14}\InprocServer32').'(default)'
           "SETTINGS=$(Split-Path $tip)\zhuin_settings.exe" >> $env:GITHUB_ENV
       - name: Type into Notepad
-        shell: pwsh
+        shell: powershell
         run: ./shell/installer/typing-test.ps1 -Settings $env:SETTINGS
       - uses: actions/upload-artifact@v4
         if: failure()
