@@ -62,6 +62,10 @@ class CandidateWindow {
   void Show(const RECT& anchor, const CandidateList& list);
   void Hide();
 
+  // Draw a sample page into another render target at (x, y) DIPs, e.g. the settings preview.
+  // Returns the size it takes in DIPs (call with rt == nullptr to measure only).
+  void DrawSample(ID2D1RenderTarget* rt, const CandidateList& list, float x, float y, float* w, float* h);
+
 #ifdef ZHUIN_PREVIEW
   // Draw one page into a PNG at the given DPI (used by the preview tool in CI).
   bool RenderToPng(const wchar_t* path, const CandidateList& list, int hover, unsigned dpi);
@@ -93,7 +97,7 @@ class CandidateWindow {
   float MeasureDip(const std::wstring& s, IDWriteTextFormat* fmt) const;
   void LayoutDip();  // computes the geometry below from the content and style
   Palette CurrentPalette() const;
-  void Draw(ID2D1RenderTarget* rt, const Palette& p);
+  void Draw(ID2D1RenderTarget* rt, const Palette& p, bool embedded = false);
   void DrawZoom(ID2D1RenderTarget* rt, const Palette& p, float w, float h);
   void PaintWindow();
   void PaintZoom();
