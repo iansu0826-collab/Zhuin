@@ -23,11 +23,22 @@ pub struct Options {
     /// (larger) weight instead of `prior_gamma`.
     pub prior_gamma_short: f64,
     pub short_len: usize,
+    /// A light-tone reading (這個 ˙ㄍㄜ) also matches the other typed tones, at a cost.
+    pub light_tone_lenient: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { beam: 64, per_state: 2, unk_penalty: 15.0, user_weight: 5.0, prior_gamma: 0.0, prior_gamma_short: 0.8, short_len: 2 }
+        Options {
+            beam: 64,
+            per_state: 2,
+            unk_penalty: 15.0,
+            user_weight: 5.0,
+            prior_gamma: 0.0,
+            prior_gamma_short: 0.8,
+            short_len: 2,
+            light_tone_lenient: true,
+        }
     }
 }
 
@@ -74,12 +85,12 @@ const NO_NODE: u32 = u32::MAX;
 ///   people end neutral-tone syllables like 的/了/嗎 with Space; this costs a little
 ///   so exact matches still win;
 /// * a light-tone entry also matches the other typed tones, at a higher cost.
-fn tone_match(typed: u8, entry: u8) -> Option<f64> {
+fn tone_match(typed: u8, entry: u8, lenient: bool) -> Option<f64> {
     if typed == 0 || typed == entry {
         Some(0.0)
     } else if entry == 5 && typed == 1 {
         Some(-0.7)
-    } else if entry == 5 {
+    } else if entry == 5 && lenient {
         // Many people type a light-tone syllable with the character's own tone (這個 as
         // ㄓㄜˋ ㄍㄜˋ, 桌子 with ㄗˇ). Measured on held-out text typed that way: 6.89 -> 3.34
         // selections per 100 characters, and the ordinary test sets improve too.
@@ -98,6 +109,7 @@ pub struct Engine {
     user_words_seen: HashSet<String>,
     /// How often the user picked each candidate text from the list (for ordering).
     picks: HashMap<String, u32>,
+    user_word_texts: HashSet<String>,
     unsaved_picks: Vec<String>,
     /// Last character the user chose for a single syllable (keyed by the syllable as typed).
     last_choice: HashMap<u16, String>,
@@ -132,6 +144,7 @@ impl Engine {
             user_saved: 0,
             user_words_seen: HashSet::new(),
             picks: HashMap::new(),
+            user_word_texts: HashSet::new(),
             unsaved_picks: Vec::new(),
             last_choice: HashMap::new(),
             unsaved_last_choice: Vec::new(),
@@ -154,7 +167,7 @@ impl Engine {
                 for &eid in self.lex.lookup(&key) {
                     let e = self.lex.entry(eid);
                     let mut penalty = 0.0;
-                    let ok = (0..len).all(|j| match tone_match(input[s + j].tone(), e.reading[j].tone()) {
+                    let ok = (0..len).all(|j| match tone_match(input[s + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient) {
                         Some(p) => {
                             penalty += p;
                             true
@@ -305,7 +318,7 @@ impl Engine {
             for &eid in self.lex.lookup(&key) {
                 let e = self.lex.entry(eid);
                 let mut penalty = 0.0;
-                let ok = (0..len).all(|j| match tone_match(input[start + j].tone(), e.reading[j].tone()) {
+                let ok = (0..len).all(|j| match tone_match(input[start + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient) {
                     Some(p) => {
                         penalty += p;
                         true
@@ -335,7 +348,28 @@ impl Engine {
         if let Some(id) = self.lex.word_id(word) {
             self.lm.add_boost(id, weight);
         }
+        self.user_word_texts.insert(word.to_string());
         true
+    }
+
+    /// Is `text` one of the user's own words (user_words.tsv)?
+    pub fn is_user_word(&self, text: &str) -> bool {
+        self.user_word_texts.contains(text)
+    }
+
+    /// Associated phrases: words that most often follow `text` (a word just committed),
+    /// most frequent first, at most `n`. Empty when `text` is not a known word.
+    pub fn associations(&self, text: &str, n: usize) -> Vec<String> {
+        let Some(v) = self.lex.word_id(text).filter(|&id| id > UNK) else { return Vec::new() };
+        let mut next: Vec<(u32, f64)> = self
+            .lm
+            .successors(v)
+            .into_iter()
+            .filter(|&(w, c)| w > UNK && c >= 2.0 && self.lex.has_entries(w))
+            .map(|(w, c)| (w, c as f64 * (1.0 + self.pick_count(self.lex.word_str(w)) as f64)))
+            .collect();
+        next.sort_by(|a, b| b.1.total_cmp(&a.1));
+        next.into_iter().take(n).map(|(w, _)| self.lex.word_str(w).to_string()).collect()
     }
 
     /// Recompute lexicon statistics after adding user words.

@@ -94,6 +94,7 @@ class TextService : public ITfTextInputProcessorEx,
   void OnPick(int row);                // mouse click on a candidate / symbol row
   void OnPage(int delta);              // mouse wheel / page arrows on the candidate window
   void OnCandidateMenu(int row);       // right click on a candidate
+  static CandidateWindow::Style WindowStyle(const ZhuinSettings& s);
   ITfContext* FocusContext();          // AddRef'd context to edit outside a key event, or nullptr
 
   HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);

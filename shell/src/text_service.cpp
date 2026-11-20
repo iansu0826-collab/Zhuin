@@ -113,6 +113,10 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   window_.SetOnPick([this](int row) { OnPick(row); });
   window_.SetOnPage([this](int delta) { OnPage(delta); });
   window_.SetOnMenu([this](int row) { OnCandidateMenu(row); });
+  window_.SetOnExpand([this] {
+    if (engine_.ToggleGrid()) UpdateCandidates();
+  });
+  window_.SetStyle(WindowStyle(settings_));
 
   ITfKeystrokeMgr* keyMgr = nullptr;
   if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&keyMgr)))) {
@@ -292,6 +296,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   wchar_t wide = 0;
   switch (Decide(wp, lp, &k, &wide)) {
     case Act::None:
+      // A key the IME does not take while associated phrases are shown: close the list.
+      if (engine_.Choosing() && !engine_.Composing()) {
+        engine_.Reset();
+        window_.Hide();
+      }
       return S_OK;
     case Act::CtrlPunct: {
       bool handled = engine_.CtrlKey(k.code, k.shift);
@@ -335,6 +344,10 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
 
 void TextService::ToggleChinese() {
   if (engine_.Composing()) AbortAndReset();
+  if (engine_.Choosing()) {  // associated phrases
+    engine_.Reset();
+    window_.Hide();
+  }
   chinese_ = !chinese_;
   if (langBar_) langBar_->Update();
 }
@@ -377,6 +390,7 @@ void TextService::CheckReload() {
     settingsStamp_ = st;
     settings_ = LoadSettings();
     window_.SetFontSize(settings_.fontSize);
+    window_.SetStyle(WindowStyle(settings_));
     engine_.ApplySettings(settings_);
   }
   unsigned long long wt = FileStamp(UserWordsPath());
@@ -429,8 +443,16 @@ void TextService::ApplyResult(ITfContext* ctx) {
 void TextService::UpdateCandidates() {
   if (engine_.Choosing()) {
     EngineHost::Page pg = engine_.GetPage();
-    window_.Show(anchor_, pg.rows, static_cast<int>(pg.selected), static_cast<int>(pg.page),
-                 static_cast<int>(pg.pages), pg.title);
+    CandidateList list;
+    list.rows = std::move(pg.rows);
+    list.infos = std::move(pg.infos);
+    list.selected = static_cast<int>(pg.selected);
+    list.page = static_cast<int>(pg.page);
+    list.pages = static_cast<int>(pg.pages);
+    list.gridCols = static_cast<int>(pg.gridCols);
+    list.title = std::move(pg.title);
+    list.reading = std::move(pg.reading);
+    window_.Show(anchor_, list);
   } else {
     window_.Hide();
   }
@@ -464,6 +486,19 @@ void TextService::OnPick(int row) {
   ApplyResult(ctx);
   asyncEdit_ = false;
   ctx->Release();
+}
+
+CandidateWindow::Style TextService::WindowStyle(const ZhuinSettings& s) {
+  CandidateWindow::Style st;
+  st.horizontal = s.layout == 1;
+  st.showReading = s.showReading;
+  st.groups = s.groups;
+  st.markers = s.markers;
+  st.zoom = s.zoom;
+  st.theme = s.theme == 1 ? CandidateWindow::Theme::Light
+             : s.theme == 2 ? CandidateWindow::Theme::Dark
+                            : CandidateWindow::Theme::Auto;
+  return st;
 }
 
 void TextService::OnPage(int delta) {

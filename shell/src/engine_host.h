@@ -30,6 +30,7 @@ class EngineHost {
   bool TurnPage(int delta);      // mouse wheel / page arrows
   bool CandidateMenu(unsigned row);  // right click on a candidate
   std::wstring Clipboard();      // text the user just chose to copy, or empty
+  bool ToggleGrid();             // expand the candidate list into a grid or back
   void Flush();
   void Reset();
 
@@ -43,6 +44,9 @@ class EngineHost {
     std::vector<std::pair<std::wstring, std::wstring>> rows;  // (label, text)
     unsigned selected = 0, page = 0, pages = 0;
     std::wstring title;  // symbol category, empty for ordinary candidates
+    std::wstring reading;  // Bopomofo of the word whose candidates are listed
+    std::vector<unsigned> infos;  // kind | flags of each row (see zhuin.h)
+    unsigned gridCols = 0;        // > 0: expanded grid
   };
   Page GetPage();
 
@@ -87,5 +91,12 @@ class EngineHost {
   ZHUIN_FN(zhuin_session_turn_page)
   ZHUIN_FN(zhuin_session_candidate_menu)
   ZHUIN_FN(zhuin_session_clipboard)
+  ZHUIN_FN(zhuin_session_candidate_info)
+  ZHUIN_FN(zhuin_session_reading)
+  ZHUIN_FN(zhuin_session_grid_cols)
+  ZHUIN_FN(zhuin_session_toggle_grid)
+  ZHUIN_FN(zhuin_session_set_numbers)
+  ZHUIN_FN(zhuin_session_set_assoc)
+  ZHUIN_FN(zhuin_set_light_tone_lenient)
 #undef ZHUIN_FN
 };

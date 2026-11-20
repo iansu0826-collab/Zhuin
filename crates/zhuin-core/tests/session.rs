@@ -893,6 +893,95 @@ fn forgetting_a_candidate_clears_its_learning() {
 }
 
 #[test]
+fn associated_phrases_after_a_commit() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "rup wu0 "); // 今天
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "今天");
+    // the words that follow 今天 in the corpus are offered, picked with Shift+key
+    assert!(s.is_choosing());
+    assert!(s.title().starts_with("聯想"));
+    assert_eq!(s.page_candidates()[0].1, "天氣");
+    assert!(s.handle_key(&mut e, Key::Char('1'), true));
+    assert_eq!(s.take_commit(), "天氣");
+    assert_eq!(s.page_candidates()[0].1, "很"); // chained: what follows 天氣
+    // typing on closes the list and types normally
+    typ(&mut s, &mut e, "su3");
+    assert!(!s.title().starts_with("聯想"));
+    assert_eq!(s.preedit(), "你");
+    s.reset();
+    // a key the IME does not use when idle goes to the application
+    typ(&mut s, &mut e, "rup wu0 ");
+    s.handle_key(&mut e, Key::Enter, false);
+    s.take_commit();
+    assert!(!s.handle_key(&mut e, Key::Left, false));
+    assert!(!s.is_choosing());
+    // switched off
+    s.set_options(Options { assoc: false, ..Options::default() });
+    typ(&mut s, &mut e, "rup wu0 ");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert!(!s.is_choosing());
+}
+
+#[test]
+fn tab_expands_the_list_into_a_grid() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { per_page: 2, ..Options::default() });
+    typ(&mut s, &mut e, "u4"); // ㄧˋ
+    s.handle_key(&mut e, Key::Down, false);
+    let list: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    assert_eq!(s.grid_cols(), 0);
+    s.handle_key(&mut e, Key::Tab, false);
+    assert_eq!(s.grid_cols(), 2);
+    let grid = s.page_candidates();
+    assert!(grid.len() > list.len()); // more per page
+    // only the highlighted row has select keys
+    assert_eq!(grid[0].0, '1');
+    assert_eq!(grid.get(2).map(|g| g.0), Some(' '));
+    s.handle_key(&mut e, Key::Down, false); // next row: its keys are 1-2 now
+    assert_eq!(s.selected(), 2);
+    assert_eq!(s.page_candidates()[2].0, '1');
+    let want = grid[2].1.clone();
+    s.handle_key(&mut e, Key::Tab, false); // back to the list, highlight kept
+    assert_eq!(s.grid_cols(), 0);
+    assert_eq!(s.page_candidates()[s.selected()].1, want);
+    s.handle_key(&mut e, Key::Tab, false);
+    s.handle_key(&mut e, Key::Char('1'), false); // picks in the highlighted row
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), want);
+}
+
+#[test]
+fn reading_and_kinds_of_candidates() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3cl3");
+    s.handle_key(&mut e, Key::Down, false);
+    assert_eq!(s.reading(), "ㄏㄠˇ"); // the word at the cursor
+    let info = s.page_info(&e);
+    assert_eq!(info.len(), s.page_candidates().len());
+    use zhuin_core::session::{GROUP_CHAR, GROUP_EMOJI, GROUP_WORD};
+    for ((_, t), i) in s.page_candidates().iter().zip(&info) {
+        let g = i & 0xff;
+        if t.chars().count() == 1 && t != "👍" {
+            assert!(g == GROUP_CHAR || g == GROUP_EMOJI, "{t} {g}");
+        } else if t.chars().count() > 1 && t.chars().all(|c| c as u32 >= 0x4e00) {
+            assert_eq!(g, GROUP_WORD, "{t}");
+        }
+    }
+}
+
+#[test]
+fn number_keys_can_be_switched_off() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { numbers: false, ..Options::default() });
+    typ(&mut s, &mut e, "3"); // a stray tone again
+    assert!(!s.is_composing());
+    typ(&mut s, &mut e, "5");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_ne!(s.take_commit(), "5");
+}
+
+#[test]
 fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English

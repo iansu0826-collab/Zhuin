@@ -11,16 +11,37 @@ struct ID2D1RenderTarget;
 struct IDWriteFactory;
 struct IDWriteTextFormat;
 
-// A small non-activating popup listing labelled candidates under the caret.
+// What the candidate window shows (one page).
+struct CandidateList {
+  std::vector<std::pair<std::wstring, std::wstring>> rows;  // (select key label, text); label " " = none
+  std::vector<unsigned> infos;  // per row: kind (low byte) | flags, see zhuin.h
+  int selected = 0;             // highlighted row, -1 for none
+  int page = 0, pages = 0;
+  int gridCols = 0;             // > 0: expanded grid with this many columns
+  std::wstring title;           // menu title (symbol category, actions, associated phrases)
+  std::wstring reading;         // Bopomofo of the word being replaced
+};
+
+// A small non-activating popup listing labelled candidates near the caret.
 //
 // Drawn with Direct2D + DirectWrite: colour emoji, automatic font fallback for characters the
 // UI font lacks, no flicker, and sizes in device-independent pixels scaled to the DPI of the
 // monitor that holds the caret. Follows the Windows light/dark app theme, the accent colour
-// and high-contrast mode; rounded corners on Windows 11. Falls back to GDI if Direct2D is
-// unavailable.
+// and high-contrast mode; rounded corners on Windows 11. Vertical list, horizontal row or an
+// expanded grid; optional separators between kinds of candidates, marks on the user's own and
+// learned words, and an enlarged glyph next to the candidate under the mouse. Falls back to a
+// plain GDI list if Direct2D is unavailable.
 class CandidateWindow {
  public:
   enum class Theme { Auto, Light, Dark };
+  struct Style {
+    bool horizontal = false;
+    bool showReading = true;
+    bool groups = true;
+    bool markers = true;
+    bool zoom = true;
+    Theme theme = Theme::Auto;
+  };
 
   CandidateWindow() = default;
   ~CandidateWindow();
@@ -28,22 +49,24 @@ class CandidateWindow {
   CandidateWindow& operator=(const CandidateWindow&) = delete;
 
   void SetFontSize(int pt);
-  void SetTheme(Theme t) { theme_ = t; }  // Auto follows Windows (the default)
+  void SetStyle(const Style& s) { style_ = s; }
   // Called with the 0-based row of the current page when the user clicks a row.
   void SetOnPick(std::function<void(int)> fn) { onPick_ = std::move(fn); }
   // Called with +1 / -1 for the next / previous page (mouse wheel, page arrows).
   void SetOnPage(std::function<void(int)> fn) { onPage_ = std::move(fn); }
   // Called with the 0-based row when the user right-clicks a row.
   void SetOnMenu(std::function<void(int)> fn) { onMenu_ = std::move(fn); }
-  // `anchor` is the composition rectangle in screen coordinates; rows are (label, text).
-  void Show(const RECT& anchor, const std::vector<std::pair<std::wstring, std::wstring>>& rows, int selected, int page,
-            int pages, const std::wstring& title = std::wstring());
+  // Called when the user clicks the page number (expand into a grid / back).
+  void SetOnExpand(std::function<void()> fn) { onExpand_ = std::move(fn); }
+  // `anchor` is the composition rectangle in screen coordinates.
+  void Show(const RECT& anchor, const CandidateList& list);
   void Hide();
 
 #ifdef ZHUIN_PREVIEW
   // Draw one page into a PNG at the given DPI (used by the preview tool in CI).
-  bool RenderToPng(const wchar_t* path, const std::vector<std::pair<std::wstring, std::wstring>>& rows, int selected,
-                   int hover, int page, int pages, const std::wstring& title, unsigned dpi);
+  bool RenderToPng(const wchar_t* path, const CandidateList& list, int hover, unsigned dpi);
+  // The enlarged glyph shown for `text` while the mouse is over it.
+  bool RenderZoomToPng(const wchar_t* path, const std::wstring& text, unsigned dpi);
 #endif
 
  private:
@@ -53,45 +76,65 @@ class CandidateWindow {
     float hoverAlpha, selAlpha;
     bool highContrast;
   };
+  struct RectF {
+    float left = 0, top = 0, right = 0, bottom = 0;
+    bool Contains(float x, float y) const { return x >= left && x < right && y >= top && y < bottom; }
+  };
+  struct Line {
+    float x1, y1, x2, y2;
+  };
+  enum FooterPart { kNone = 0, kPrev = -1, kNext = 1, kPageNumber = 2 };
 
   bool EnsureWindow();
   bool EnsureFactories();
   bool EnsureFormats();
   void ReleaseFormats();
-  void SetContent(const std::vector<std::pair<std::wstring, std::wstring>>& rows, int selected, int page, int pages,
-                  const std::wstring& title);
+  void SetContent(const CandidateList& list);
   float MeasureDip(const std::wstring& s, IDWriteTextFormat* fmt) const;
-  void LayoutDip();  // computes the sizes below from the content
+  void LayoutDip();  // computes the geometry below from the content and style
   Palette CurrentPalette() const;
   void Draw(ID2D1RenderTarget* rt, const Palette& p);
+  void DrawZoom(ID2D1RenderTarget* rt, const Palette& p, float w, float h);
   void PaintWindow();
+  void PaintZoom();
+  void UpdateZoom();
   unsigned DpiAt(POINT pt) const;
-  int RowAt(int yPx) const;
-  int FooterAt(int xPx, int yPx) const;  // -1 previous-page arrow, +1 next-page arrow, 0 elsewhere
+  int CellAt(int xPx, int yPx) const;
+  int FooterAt(int xPx, int yPx) const;  // a FooterPart
   bool UsingD2D() const { return !factoriesFailed_ && d2d_ && textFmt_; }
+  std::wstring HeaderText() const;
   static LRESULT CALLBACK WndProc(HWND, UINT, WPARAM, LPARAM);
+  static LRESULT CALLBACK ZoomProc(HWND, UINT, WPARAM, LPARAM);
 
-  // GDI fallback (no Direct2D).
+  // GDI fallback (no Direct2D): a plain list.
   void ShowGdi(const RECT& anchor);
   void PaintGdi(HDC dc);
 
   HWND hwnd_ = nullptr;
+  HWND zoom_ = nullptr;
   int fontPt_ = 14;
-  Theme theme_ = Theme::Auto;
+  Style style_;
   bool dwmCorners_ = false;  // Windows 11 draws rounded corners and the border
 
   // content
   std::vector<std::wstring> keys_, texts_;
-  std::wstring title_, footer_;
+  std::vector<unsigned> infos_;
+  std::wstring title_, reading_, pageText_;
   int selected_ = 0;
   int hover_ = -1;
-  int hoverArrow_ = 0;   // -1 / +1 while the mouse is over a page arrow
-  int wheelAccum_ = 0;   // partial wheel deltas (touchpads send small steps)
+  int hoverPart_ = kNone;
+  int wheelAccum_ = 0;  // partial wheel deltas (touchpads send small steps)
   int pages_ = 0;
+  int gridCols_ = 0;
 
-  // layout, in DIPs (1/96 inch)
-  float rowH_ = 30, labelW_ = 16, widthDip_ = 100, heightDip_ = 100, rowsTop_ = 4, titleH_ = 0, footerH_ = 0;
+  // geometry, in DIPs (1/96 inch)
+  std::vector<RectF> cells_;
+  std::vector<float> textW_, markW_;
+  std::vector<Line> separators_;
+  RectF header_, prev_, pageBox_, next_;
+  float labelW_ = 16, tagW_ = 0, widthDip_ = 100, heightDip_ = 100;
   float stickyWidth_ = 0;  // the window does not shrink while it stays open (paging)
+  int stickyMode_ = -1;    // layout the sticky width belongs to
   unsigned dpi_ = 96;
 
   // Direct2D / DirectWrite
@@ -101,7 +144,11 @@ class CandidateWindow {
   IDWriteTextFormat* textFmt_ = nullptr;
   IDWriteTextFormat* labelFmt_ = nullptr;
   IDWriteTextFormat* smallFmt_ = nullptr;
+  IDWriteTextFormat* zoomFmt_ = nullptr;
   ID2D1HwndRenderTarget* rt_ = nullptr;
+  ID2D1HwndRenderTarget* zoomRt_ = nullptr;
+  std::wstring zoomText_;
+  float zoomW_ = 0, zoomH_ = 0;
 
   // GDI fallback
   HFONT gdiFont_ = nullptr;
@@ -110,4 +157,5 @@ class CandidateWindow {
   std::function<void(int)> onPick_;
   std::function<void(int)> onPage_;
   std::function<void(int)> onMenu_;
+  std::function<void()> onExpand_;
 };
