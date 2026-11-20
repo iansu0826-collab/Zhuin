@@ -414,7 +414,7 @@ void SettingsUI::BuildPages() {
   std::vector<Item> words;
   Item form{Kind::Form};
   form.title = L"新增詞彙";
-  form.desc = L"注音可留空，或打注音符號、大千按鍵（su3cl3）";
+  form.desc = L"加入的詞或字打相同注音時優先；注音可留空，或打注音符號、大千按鍵（su3cl3）";
   form.button = L"加入";
   form.action = Action::AddWord;
   words.push_back(form);

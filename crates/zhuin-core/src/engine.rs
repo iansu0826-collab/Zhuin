@@ -66,6 +66,9 @@ struct Node {
     text: Option<String>,
     /// Text chosen by the user that is not a lexicon word (e.g. an emoji): not "unknown".
     custom: bool,
+    /// A user word of several characters: its characters (as words). Its language-model score is
+    /// at least that of those characters in sequence (see [`Engine::user_lm`]).
+    chain: Option<Vec<u32>>,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +112,14 @@ const MEASURE_WORDS: &[&str] = &[
     "瓶", "包", "盒", "箱", "斤", "公斤", "公克", "克", "公尺", "公分", "公里", "毫米", "米", "升", "毫升", "小時", "分鐘",
     "種", "顆", "粒", "片", "雙", "對", "組", "套", "場", "趟", "遍", "下", "名", "成", "折", "萬", "億", "千", "百", "多",
 ];
+/// Bonus (ln) for a word or character the user defined, in conversion and in the candidate list,
+/// on top of scoring a user word at least like its own characters in sequence (see
+/// `Engine::user_lm`). A user word used to get only a unigram boost: where the corpus has real
+/// word sequences for another reading of the same syllables (選自 for ㄒㄩㄢˇ ㄗˋ) that hardly
+/// counted, even at 100 times the weight. Now the user's word wins unless the context is clearly
+/// against it (這首詩選自詩經 keeps 選自).
+pub const USER_WORD_BONUS: f64 = 3.0;
+
 /// Most word sequences kept from the user file (the most frequent ones).
 pub const MAX_USER_TRIGRAMS: usize = 30_000;
 /// Most picked candidates remembered.
@@ -133,6 +144,11 @@ pub struct Engine {
     user_only: HashSet<String>,
     /// Words hidden from conversion and candidates (deleted user-only words).
     hidden: HashSet<u32>,
+    /// Lexicon entries (word + reading) the user defined in user_words.tsv: they get
+    /// [`USER_WORD_BONUS`] and no penalty for an uncommon reading.
+    user_entries: HashSet<u32>,
+    /// Single characters the user defined, by syllable (typed alone, they come first).
+    user_chars: HashMap<u16, String>,
     unsaved_picks: Vec<String>,
     /// Last character the user chose for a single syllable (keyed by the syllable as typed).
     last_choice: HashMap<u16, String>,
@@ -168,6 +184,8 @@ impl Engine {
             user_words_seen: HashSet::new(),
             picks: HashMap::new(),
             user_word_texts: HashSet::new(),
+            user_entries: HashSet::new(),
+            user_chars: HashMap::new(),
             user_only: HashSet::new(),
             hidden: HashSet::new(),
             unsaved_picks: Vec::new(),
@@ -200,13 +218,15 @@ impl Engine {
                         None => false,
                     });
                     if ok && !self.hidden.contains(&e.word) {
+                        let (prior, chain) = self.user_prior_chain(eid, e.word);
                         nodes.push(Node {
                             start: s,
                             end: s + len,
                             word: e.word,
-                            emit: e.lp_reading + penalty + gamma * self.lm.log_prior(e.word),
+                            emit: e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading),
                             text: None,
                             custom: false,
+                            chain,
                         });
                     }
                 }
@@ -219,6 +239,7 @@ impl Engine {
                 emit: -self.opts.unk_penalty,
                 text: Some(input[s].to_string()),
                 custom: false,
+                chain: None,
             });
         }
         nodes
@@ -265,7 +286,7 @@ impl Engine {
             for (ps, pe, pt) in pins {
                 let have = nodes.iter().any(|nd| nd.start == *ps && nd.end == *pe);
                 if !have && *pe <= n && ps < pe {
-                    nodes.push(Node { start: *ps, end: *pe, word: UNK, emit: 0.0, text: Some(pt.clone()), custom: true });
+                    nodes.push(Node { start: *ps, end: *pe, word: UNK, emit: 0.0, text: Some(pt.clone()), custom: true, chain: None });
                 }
             }
         }
@@ -312,7 +333,11 @@ impl Engine {
                 let (pw2, pw1) = ctx_of(&hyps, h);
                 for &ni in &starts[pos] {
                     let nd = &nodes[ni as usize];
-                    let score = hy.score + self.lm.log_prob(pw2, pw1, nd.word) + nd.emit;
+                    let lm = match &nd.chain {
+                        Some(chars) => self.user_lm(pw2, pw1, nd.word, chars),
+                        None => self.lm.log_prob(pw2, pw1, nd.word),
+                    };
+                    let score = hy.score + lm + nd.emit;
                     let id = hyps.len() as u32;
                     hyps.push(Hyp { score, node: ni, prev: h });
                     beams[nd.end].push(id);
@@ -364,15 +389,70 @@ impl Engine {
                     None => false,
                 });
                 if ok && !self.hidden.contains(&e.word) {
-                    let score = self.lm.log_prob(ctx.0, ctx.1, e.word)
-                        + e.lp_reading
-                        + penalty
-                        + gamma * self.lm.log_prior(e.word);
+                    let (prior, chain) = self.user_prior_chain(eid, e.word);
+                    let lm = match &chain {
+                        Some(chars) => self.user_lm(ctx.0, ctx.1, e.word, chars),
+                        None => self.lm.log_prob(ctx.0, ctx.1, e.word),
+                    };
+                    let score = lm + e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading);
                     out.push((len, self.lex.word_str(e.word).to_string(), score));
                 }
             }
         }
         out
+    }
+
+    /// Score adjustment for lexicon entry `eid` as a user entry: the bonus, and its reading
+    /// probability replaced by 0 (a reading the user chose is not a rare reading).
+    fn user_adjust(&self, eid: u32, lp_reading: f64) -> f64 {
+        let e = self.lex.entry(eid);
+        if self.user_entries.contains(&e.source(eid)) {
+            USER_WORD_BONUS - lp_reading.min(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Prior (log) and, for a user word of several known characters, those characters. A user
+    /// word is at least as likely as its own characters in sequence: the corpus rarely has it as
+    /// one word (選字), so on its own it would lose to any other reading built from characters
+    /// (選自), above all at the start of a sentence and in short input where the prior counts.
+    fn user_prior_chain(&self, eid: u32, word: u32) -> (f64, Option<Vec<u32>>) {
+        let own = self.lm.log_prior(word);
+        if !self.user_entries.contains(&self.lex.entry(eid).source(eid)) {
+            return (own, None);
+        }
+        let text = self.lex.word_str(word);
+        if text.chars().count() < 2 {
+            return (own, None);
+        }
+        let mut chars = Vec::new();
+        for c in text.chars() {
+            match self.lex.word_id(&c.to_string()) {
+                Some(id) if id > UNK && self.lex.has_entries(id) => chars.push(id),
+                _ => return (own, None),
+            }
+        }
+        let chain_prior: f64 = chars.iter().map(|&c| self.lm.log_prior(c)).sum();
+        (own.max(chain_prior), Some(chars))
+    }
+
+    /// Language-model score of user word `word` after `(u, v)`: the better of the word itself and
+    /// its characters in sequence.
+    fn user_lm(&self, u: u32, v: u32, word: u32, chars: &[u32]) -> f64 {
+        let (mut a, mut b, mut chain) = (u, v, 0.0);
+        for &c in chars {
+            chain += self.lm.log_prob(a, b, c);
+            a = b;
+            b = c;
+        }
+        self.lm.log_prob(u, v, word).max(chain)
+    }
+
+    /// The character the user defined for syllable `syl` (typed with this tone), if any: the
+    /// default when that syllable is typed alone.
+    pub fn user_char(&self, syl: Syllable) -> Option<&str> {
+        self.user_chars.get(&syl.raw()).map(|s| s.as_str())
     }
 
     /// Add a user word and boost it. `weight` is a pseudo-frequency.
@@ -386,10 +466,16 @@ impl Engine {
         if !known && !self.user_word_texts.contains(word) {
             self.user_only.insert(word.to_string());
         }
-        self.lex.add(word, reading, 1.0);
+        self.lex.add(word, reading.clone(), 1.0);
         if let Some(id) = self.lex.word_id(word) {
             self.lm.add_boost(id, weight);
             self.hidden.remove(&id);
+            if let Some(eid) = self.lex.find_entry(id, &reading) {
+                self.user_entries.insert(eid);
+            }
+            if reading.len() == 1 {
+                self.user_chars.insert(reading[0].raw(), word.to_string());
+            }
         }
         self.user_word_texts.insert(word.to_string());
         true
@@ -402,6 +488,9 @@ impl Engine {
         for w in gone {
             if let Some(id) = self.lex.word_id(&w) {
                 self.lm.remove_boost(id);
+                let lex = &self.lex;
+                self.user_entries.retain(|&eid| lex.entry(eid).word != id);
+                self.user_chars.retain(|_, t| *t != w);
                 // a word the dictionary does not have disappears completely
                 if self.user_only.remove(&w) {
                     self.hidden.insert(id);

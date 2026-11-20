@@ -1267,3 +1267,48 @@ fn picks_file_compacts_to_counts() {
     e.save_picks(&mut out).unwrap();
     assert_eq!(String::from_utf8(out).unwrap(), "好\t5\n");
 }
+
+#[test]
+fn user_words_and_characters_come_first() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { emoji: false, ..Options::default() });
+    typ(&mut s, &mut e, "su3g4"); // ㄋㄧˇ ㄕˋ
+    let before = s.preedit().to_string();
+    assert_ne!(before, "你試");
+    s.reset();
+    e.load_user_words("你試\tㄋㄧˇ ㄕˋ\n試\tㄕˋ\n".as_bytes()).unwrap();
+    // The user's word wins in conversion ...
+    typ(&mut s, &mut e, "su3g4");
+    assert_eq!(s.preedit(), "你試");
+    // ... and is first in the list, also with the cursor on its last character.
+    s.handle_key(&mut e, Key::Down, false);
+    assert_eq!(s.page_candidates()[0].1, "你試");
+    s.reset();
+    // A user character typed alone is the default for its syllable, and first in the list.
+    typ(&mut s, &mut e, "g4");
+    assert_eq!(s.preedit(), "試");
+    s.handle_key(&mut e, Key::Down, false);
+    assert_eq!(s.page_candidates()[0].1, "試");
+    s.reset();
+    // Deleted from user_words.tsv: back to before.
+    e.retain_user_words(&std::collections::HashSet::new());
+    typ(&mut s, &mut e, "su3g4");
+    assert_eq!(s.preedit(), before);
+}
+
+#[test]
+fn a_user_word_listed_on_its_last_character_replaces_the_whole_word() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { emoji: false, ..Options::default() });
+    typ(&mut s, &mut e, "su3g4");
+    let default = s.preedit().to_string();
+    e.load_user_words("你試\tㄋㄧˇ ㄕˋ\t1\n".as_bytes()).unwrap(); // weight 1: may not win by itself
+    s.reset();
+    typ(&mut s, &mut e, "su3g4");
+    s.handle_key(&mut e, Key::Down, false); // cursor at the end: the list is for the last syllable
+    let row = s.page_candidates().iter().position(|c| c.1 == "你試").expect("user word listed");
+    s.select_row(&mut e, row);
+    assert_eq!(s.preedit(), "你試", "default was {default}");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你試");
+}

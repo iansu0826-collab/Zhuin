@@ -31,6 +31,10 @@ impl Entry {
     pub fn is_alias(&self) -> bool {
         self.alias_of != NO_ALIAS
     }
+    /// The entry this one is a tone-sandhi alias of (itself if it is not an alias).
+    pub fn source(&self, id: u32) -> u32 {
+        if self.is_alias() { self.alias_of } else { id }
+    }
 }
 
 fn is_yi(s: Syllable) -> bool {
@@ -147,6 +151,12 @@ impl Lexicon {
     }
     pub fn entry(&self, id: u32) -> &Entry {
         &self.entries[id as usize]
+    }
+
+    /// The entry for `word` read `reading`, if there is one.
+    pub fn find_entry(&self, word: u32, reading: &[Syllable]) -> Option<u32> {
+        let key: Vec<u16> = reading.iter().map(|s| s.toneless().raw()).collect();
+        self.lookup(&key).iter().copied().find(|&e| self.entries[e as usize].word == word && self.entries[e as usize].reading == reading)
     }
 
     /// Entries whose toneless reading equals `key`.

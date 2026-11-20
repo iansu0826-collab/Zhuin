@@ -108,6 +108,7 @@ fn run(seed: u64, steps: usize) -> (Duration, usize, usize) {
     let mut e = engine();
     let mut s = Session::new();
     let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+    e.load_user_words("你試\tㄋㄧˇ ㄕˋ\n試\tㄕˋ\n好\tㄏㄠˋ\n".as_bytes()).unwrap(); // user words and characters
     s.set_quick_text(vec!["【】".into(), "台北市信義區".into()]);
     s.set_quick_codes(vec![("addr".into(), "台北市信義區".into()), ("sig".into(), "敬祝 順心".into())]);
     let (mut slowest, mut slow_len, mut longest, mut slow_what) = (Duration::ZERO, 0, 0, String::new());

@@ -106,6 +106,9 @@ pub struct Cand {
     pub len: usize,
     /// An English word: choosing it replaces the syllables with English text.
     pub english: bool,
+    /// Syllables before the list's first syllable where this candidate starts (a user word that
+    /// covers the word at the cursor but begins earlier, e.g. 選字 listed on 自).
+    pub back: usize,
 }
 
 #[derive(Debug)]
@@ -971,6 +974,7 @@ impl Session {
         if c.english || c.text.chars().count() != c.len {
             return None;
         }
+        let first = first.saturating_sub(c.back);
         let is_han = |ch: char| matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
         if !c.text.chars().all(is_han) {
             return None;
@@ -1959,13 +1963,30 @@ impl Session {
             let rank = |len: usize| if len == cur_len { (0, 0) } else if len > cur_len { (1, usize::MAX - len) } else { (2, usize::MAX - len) };
             rank(a.0).cmp(&rank(b.0)).then(b.2.total_cmp(&a.2))
         });
+        // The user's own words and characters first: those starting here, and those that cover
+        // the syllable at the cursor but start earlier (選字 when the cursor is on 自). Longest
+        // first, then best score.
+        let mut user: Vec<(usize, usize, String, f64)> = Vec::new(); // (back, len, text, score)
+        for s in seg.start.saturating_sub(eng.lex.max_len().saturating_sub(1))..=seg.start {
+            let (back, ctx) = (seg.start - s, if s == seg.start { (u, v) } else { (BOS, BOS) });
+            for (len, text, score) in eng.word_candidates(&run.input, s, ctx) {
+                if s + len > local && eng.is_user_word(&text) && !user.iter().any(|x| x.0 == back && x.1 == len && x.2 == text) {
+                    user.push((back, len, text, score));
+                }
+            }
+        }
+        user.sort_by(|a, b| b.1.cmp(&a.1).then(b.3.total_cmp(&a.3)));
         let mut seen = std::collections::HashSet::new();
-        let cands: Vec<Cand> = raw
+        let mut cands: Vec<Cand> = user
             .into_iter()
-            .filter(|(len, text, _)| seen.insert((*len, text.clone())))
-            .map(|(len, text, _)| Cand { text, len, english: false })
+            .filter(|(back, len, text, _)| seen.insert((*back, *len, text.clone())))
+            .map(|(back, len, text, _)| Cand { text, len, english: false, back })
             .collect();
-        let mut cands = cands;
+        cands.extend(
+            raw.into_iter()
+                .filter(|(len, text, _)| seen.insert((0, *len, text.clone())))
+                .map(|(len, text, _)| Cand { text, len, english: false, back: 0 }),
+        );
         if self.opts.mixed_english {
             // Short English words that are also valid Bopomofo (so, go, no ...): offer them too.
             let typed: String = (run.first + seg.start..run.first + seg.end)
@@ -1977,7 +1998,7 @@ impl Session {
             let word = typed.trim_end_matches(' ');
             if SHORT_ENGLISH.contains(&word) {
                 let text = if typed.ends_with(' ') { format!("{word} ") } else { word.to_string() };
-                cands.insert(cands.len().min(5), Cand { text, len: cur_len, english: true });
+                cands.insert(cands.len().min(5), Cand { text, len: cur_len, english: true, back: 0 });
             }
         }
         {
@@ -1990,7 +2011,7 @@ impl Session {
                 .collect();
             let digits = typed.trim_end_matches(' ');
             if self.opts.numbers && is_digits(digits) {
-                cands.insert(cands.len().min(1), Cand { text: digits.to_string(), len: cur_len, english: true });
+                cands.insert(cands.len().min(1), Cand { text: digits.to_string(), len: cur_len, english: true, back: 0 });
             }
         }
         if self.opts.emoji {
@@ -2014,7 +2035,7 @@ impl Session {
             emojis.sort_by_key(|e| std::cmp::Reverse(eng.pick_count(e)));
             let at = cands.len().min(5); // shown on the first page, under the best words
             for (j, e) in emojis.into_iter().enumerate() {
-                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false });
+                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, back: 0 });
             }
         }
         if cands.is_empty() {
@@ -2039,7 +2060,8 @@ impl Session {
             return;
         }
         eng.record_pick(&c.text);
-        let (start, end) = (ch.first_item, (ch.first_item + c.len).min(self.items.len()));
+        let first = ch.first_item.saturating_sub(c.back);
+        let (start, end) = (first, (first + c.len).min(self.items.len()));
         self.pins.retain(|p| p.end <= start || end <= p.start);
         self.pins.push(Pin { start, end, text: c.text.clone() });
         self.cursor = end;
@@ -2208,9 +2230,10 @@ impl Session {
                     .filter(|p| p.start >= first && p.end <= i)
                     .map(|p| (p.start - first, p.end - first, p.text.clone()))
                     .collect();
-                // A single character typed alone defaults to the one the user last chose for it.
+                // A single character typed alone defaults to the user's own character for that
+                // syllable, else to the one the user last chose for it.
                 if input.len() == 1 && pins.is_empty() {
-                    if let Some(t) = eng.last_choice(input[0]) {
+                    if let Some(t) = eng.user_char(input[0]).or_else(|| eng.last_choice(input[0])) {
                         pins.push((0, 1, t.to_string()));
                     }
                 }
