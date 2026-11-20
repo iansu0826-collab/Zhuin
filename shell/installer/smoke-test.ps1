@@ -47,9 +47,11 @@ foreach ($dir in @($root, $dest, "$dest\x64", "$dest\model")) {
   $acl = Get-Acl $dir
   $bad = @()
   $appRead = $false
-  foreach ($r in $acl.Access) {
+  # Rules as SIDs: names like ALL APPLICATION PACKAGES do not translate back reliably.
+  foreach ($r in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
     if ($r.AccessControlType -ne 'Allow') { continue }
-    $sid = try { $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { '' }
+    $sid = $r.IdentityReference.Value
+    if ($dir -eq $dest) { Write-Host "      $sid  $($r.FileSystemRights)" }
     if ($sid -eq 'S-1-15-2-1' -and ($r.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ReadAndExecute)) { $appRead = $true }
     if ($untrusted.ContainsKey($sid) -and ($r.FileSystemRights -band $writeRights)) { $bad += "$($untrusted[$sid]): $($r.FileSystemRights)" }
   }
