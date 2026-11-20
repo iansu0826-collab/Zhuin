@@ -1,16 +1,16 @@
-<#
+﻿<#
 .SYNOPSIS  End-to-end typing test (CI): with Zhuin installed, make it the default input method,
            type Bopomofo keys into Notepad as real key presses (SendInput), and read back what
            Notepad received. Then reconvert the text (Ctrl+Alt+R) and check it is unchanged.
 .PARAMETER Settings  zhuin_settings.exe of the installed version
-.PARAMETER Keys      Dachen keys to type (default: 今天天氣很好 with the sample model)
+.PARAMETER Keys      Dachen keys to type (default: the sentence jin tian tian qi hen hao with the sample model)
 .PARAMETER Expect    text Notepad must contain afterwards
 .PARAMETER Shot      screenshot written when a check fails
 #>
 param(
   [Parameter(Mandatory)] [string] $Settings,
   [string] $Keys = 'rup wu0 wu0 fu4cp3cl3',
-  [string] $Expect = ([regex]::Unescape('今天天氣很好')),  # 今天天氣很好 (\u: PS 5.1 reads ANSI)
+  [string] $Expect = ([regex]::Unescape('\u4eca\u5929\u5929\u6c23\u5f88\u597d')),  # jin tian tian qi hen hao (escaped: PS 5.1 reads ANSI)
   [string] $Shot = (Join-Path $env:RUNNER_TEMP 'typing-test.png')
 )
 $ErrorActionPreference = 'Stop'
@@ -82,6 +82,7 @@ public static class T {
     bool ok = SetForegroundWindow(h);
     AttachThreadInput(me, fg, false);
     Sleep(500);
+    Tap(0x1B);  // the lone Alt above may have put the menu bar in keyboard mode: leave it
     return ok && GetForegroundWindow() == h;
   }
   public static string Layout(IntPtr h) {
@@ -100,6 +101,13 @@ public static class T {
       return true;
     }, IntPtr.Zero);
     return found;
+  }
+  public static string Selection(IntPtr edit) {
+    var a = Marshal.AllocHGlobal(8);
+    try {
+      SendMessage(edit, 0xB0, a, new IntPtr(a.ToInt64() + 4));  // EM_GETSEL
+      return Marshal.ReadInt32(a) + ".." + Marshal.ReadInt32(a, 4);
+    } finally { Marshal.FreeHGlobal(a); }
   }
   public static string Text(IntPtr edit) {
     int n = SendMessage(edit, 0x0E, IntPtr.Zero, IntPtr.Zero).ToInt32();  // WM_GETTEXTLENGTH
@@ -149,6 +157,7 @@ Check "Notepad received '$Expect'" ($text -eq $Expect)
 Write-Host '--- reconvert (Ctrl+Alt+R), close the list (Esc), commit again (Enter): text unchanged'
 [T]::Chord([uint16[]](0x11, 0x12), 0x52)
 Start-Sleep -Milliseconds 800
+Write-Host "INFO  after Ctrl+Alt+R: text '$([T]::Text($edit))', selection $([T]::Selection($edit))"
 [T]::Tap(0x1B)
 [T]::Tap(0x0D)
 Start-Sleep -Seconds 1

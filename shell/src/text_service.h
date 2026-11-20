@@ -57,10 +57,7 @@ class TextService : public ITfTextInputProcessorEx,
   STDMETHODIMP OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) override;
   STDMETHODIMP OnTestKeyUp(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) override;
   STDMETHODIMP OnKeyUp(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) override;
-  STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID, BOOL* eaten) override {
-    if (eaten) *eaten = FALSE;
-    return S_OK;
-  }
+  STDMETHODIMP OnPreservedKey(ITfContext* ctx, REFGUID guid, BOOL* eaten) override;
 
   // ITfCompositionSink
   STDMETHODIMP OnCompositionTerminated(TfEditCookie ec, ITfComposition* comp) override;
@@ -80,7 +77,7 @@ class TextService : public ITfTextInputProcessorEx,
  private:
   ~TextService();
 
-  enum class Act { None, ToggleWidth, WidthChar, Engine, CtrlPunct, Reconvert };
+  enum class Act { None, ToggleWidth, WidthChar, Engine, CtrlPunct };
   struct KeyInfo {
     unsigned code = 0;
     bool shift = false;

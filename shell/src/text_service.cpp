@@ -54,6 +54,10 @@ bool FileExists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) !=
 // Defined here because not every SDK header set (MinGW) has them.
 const GUID kGuidPropInputScope = {0x1713DD5A, 0x68E7, 0x4A5B, {0x9A, 0xF6, 0x59, 0x2A, 0x59, 0x5C, 0x77, 0x8D}};
 const IID kIidInputScope = {0xFDE1EAEE, 0x6924, 0x4CDF, {0x91, 0xE7, 0xDA, 0x38, 0xCF, 0xF5, 0x55, 0x9D}};
+// Ctrl+Alt+R (reconversion), registered with the keystroke manager: key event sinks do not see
+// Alt combinations reliably.
+const GUID kGuidReconvertKey = {0xec7f8083, 0xca83, 0x40db, {0xaf, 0x49, 0x06, 0x8a, 0x44, 0x91, 0xfe, 0x50}};
+const TF_PRESERVEDKEY kReconvertKey = {'R', TF_MOD_CONTROL | TF_MOD_ALT};
 const GUID kCompartmentKeyboardDisabled = {0x71A5B253, 0x1951, 0x466B, {0x9F, 0xBC, 0x9C, 0x88, 0x08, 0xFA, 0x84, 0xF2}};
 const GUID kCompartmentEmptyContext = {0xD7487DBF, 0x804E, 0x41C5, {0x89, 0x4D, 0xAD, 0x96, 0xFD, 0x4E, 0xEA, 0x13}};
 
@@ -168,6 +172,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   ITfKeystrokeMgr* keyMgr = nullptr;
   if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&keyMgr)))) {
     keyMgr->AdviseKeyEventSink(clientId_, static_cast<ITfKeyEventSink*>(this), TRUE);
+    static const wchar_t kDesc[] = L"\x91CD\x65B0\x8F49\x63DB";  // 重新轉換
+    keyMgr->PreserveKey(clientId_, kGuidReconvertKey, &kReconvertKey, kDesc, static_cast<ULONG>(wcslen(kDesc)));
     keyMgr->Release();
   }
   ITfSource* source = nullptr;
@@ -219,6 +225,7 @@ STDMETHODIMP TextService::Deactivate() {
     threadMgrSinkCookie_ = TF_INVALID_COOKIE;
     ITfKeystrokeMgr* keyMgr = nullptr;
     if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&keyMgr)))) {
+      keyMgr->UnpreserveKey(kGuidReconvertKey, &kReconvertKey);
       keyMgr->UnadviseKeyEventSink(clientId_);
       keyMgr->Release();
     }
@@ -301,7 +308,6 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
   if (field_ == Field::Secure) return Act::None;  // password: every key as typed
 
   if (shift && !ctrl && !alt && !win && vk == VK_SPACE) return Act::ToggleWidth;
-  if (chinese_ && ctrl && alt && !shift && !win && vk == 'R' && !engine_.Composing()) return Act::Reconvert;
   // Ctrl(+Shift)+punctuation key: Chinese punctuation (ASUS Smart Input style).
   if (chinese_ && ctrl && !alt && !win) {
     KeyInfo k;
@@ -364,9 +370,6 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   std::wstring before;
   if (fresh && act == Act::Engine && field_ != Field::Secure && TextBeforeCaret(ctx, &before)) engine_.SetContext(before);
   switch (act) {
-    case Act::Reconvert:
-      *eaten = StartReconversion(ctx) ? TRUE : FALSE;
-      return S_OK;
     case Act::None:
       // A key the IME does not take while associated phrases are shown: close the list.
       if (engine_.Choosing() && !engine_.Composing()) {
@@ -395,6 +398,20 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
       return S_OK;
     }
   }
+  return S_OK;
+}
+
+STDMETHODIMP TextService::OnPreservedKey(ITfContext* ctx, REFGUID guid, BOOL* eaten) {
+  if (!eaten) return E_INVALIDARG;
+  *eaten = FALSE;
+  if (!IsEqualGUID(guid, kGuidReconvertKey) || !chinese_ || engine_.Composing() || !ctx) return S_OK;
+  if (engine_.Choosing()) {  // associated phrases
+    engine_.Reset();
+    HideCandidates();
+  }
+  CheckReload();
+  field_ = CheckField(ctx);
+  *eaten = StartReconversion(ctx) ? TRUE : FALSE;
   return S_OK;
 }
 
