@@ -19,7 +19,7 @@ const wchar_t kFont[] = L"Microsoft JhengHei UI";
 
 // Layout constants, in DIPs.
 constexpr float kPad = 4;     // around the rows
-constexpr float kInset = 8;   // row edge -> label
+constexpr float kInset = 12;  // row edge -> label (clear of the selection bar)
 constexpr float kGap = 6;     // label -> candidate
 constexpr float kRight = 14;  // candidate -> row edge
 
