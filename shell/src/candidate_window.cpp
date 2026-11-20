@@ -270,7 +270,6 @@ void CandidateWindow::Draw(ID2D1RenderTarget* rt, const Palette& p) {
                  D2D1::RectF(kPad, top, W - kPad, top + footerH_), brush);
     // Clickable page arrows at both ends of the footer.
     const float aw = footerH_ * 1.3f;
-    const wchar_t* glyph[2] = {L"‹", L"›"};
     const D2D1_RECT_F box[2] = {D2D1::RectF(kPad, top + 1, kPad + aw, top + footerH_ - 1),
                                 D2D1::RectF(W - kPad - aw, top + 1, W - kPad, top + footerH_ - 1)};
     for (int k = 0; k < 2; ++k) {
@@ -278,8 +277,12 @@ void CandidateWindow::Draw(ID2D1RenderTarget* rt, const Palette& p) {
         brush->SetColor(ColorF(p.hover, p.hoverAlpha * 2));
         rt->FillRoundedRectangle(D2D1::RoundedRect(box[k], 4, 4), brush);
       }
+      // A chevron drawn as two strokes: < or >.
+      const float cx = (box[k].left + box[k].right) / 2, cy = (box[k].top + box[k].bottom) / 2;
+      const float h = footerH_ * 0.2f, d = (k == 0 ? -1.0f : 1.0f) * h * 0.55f;
       brush->SetColor(ColorF(p.text));
-      rt->DrawText(glyph[k], 1, textFmt_, box[k], brush);
+      rt->DrawLine(D2D1::Point2F(cx - d, cy - h), D2D1::Point2F(cx + d, cy), brush, 1.6f);
+      rt->DrawLine(D2D1::Point2F(cx + d, cy), D2D1::Point2F(cx - d, cy + h), brush, 1.6f);
     }
   }
   brush->Release();
