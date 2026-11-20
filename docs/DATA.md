@@ -94,3 +94,21 @@ target/release/zhuin train --lexicon data/build/lexicon_v7.tsv --corpus data/bui
 篩選條件（預設）：出現 ≥ 200 次、PMI ≥ 5、左右熵都 ≥ 2；繁體且經「繁→簡→臺灣繁」往返不變（擋掉語料中簡轉繁的錯字，如「密蘇裡」「幹擾」）；
 不含「的／了／著」；每個字都至少出現在詞庫 3 個多字詞中（擋掉異體字，如「硏究」）；3 字以上若是既有詞的片段（林匹克 ⊂ 奧林匹克）則剔除；
 不是更長候選詞的片段（更長的詞出現次數達 60% 以上）。
+
+## 罕用字（v8）
+
+教育部《重編國語辭典》沒有收的字（芶、兙…）與異體字條目沒有注音，原本詞庫只有 9,886 個單字。
+`tools/add_missing_chars.py` 補上 Big5 全部漢字，以及 Unicode 基本區、擴充 A 區中不是簡體字的字（讀音：異體字沿用正字的讀音，其餘用 pypinyin 的 Unihan 讀音），
+訓練時以 `--list-only` 標記：這些字留在詞庫、會出現在候選清單，但語料中的出現次數與先驗都不計（當作未知字），
+所以排在清單最後、不會被整句選字選上（否則語料裡的「硏究」「爲」「綫」會蓋過標準字）。
+
+```bash
+python3 tools/add_missing_chars.py --moe data/raw/dict-revised.json --lexicon data/build/lexicon_v7.tsv > data/build/extra_chars.tsv
+cat data/build/lexicon_v7.tsv data/build/extra_chars.tsv > data/build/lexicon_v8.tsv
+target/release/zhuin train --lexicon data/build/lexicon_v8.tsv --corpus data/build/corpus_all_seg.txt \
+  --out model --prior data/build/prior.tsv --prior-weight 0.5 --trigram-min 3 --bigram-min 3 --ctx-min 3 \
+  --merge data/build/new_words.tsv --list-only data/build/extra_chars.tsv
+```
+
+結果：單字 9,886 → 24,133 個；Big5 13,070 個漢字只剩 兙 兡 嗧（一字兩音節的單位字）無法以單一音節輸入。
+各測試集的每百字選字次數與 v7 完全相同。

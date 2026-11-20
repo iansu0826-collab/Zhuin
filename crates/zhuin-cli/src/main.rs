@@ -14,7 +14,7 @@ zhuin - Zhuyin conversion engine tools
 
 USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
-                [--prior <word freq file> [--prior-weight W]] [--merge <new words file>]
+                [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--list-only <rare chars file>]
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
@@ -105,7 +105,22 @@ fn main() -> std::io::Result<()> {
                 eprintln!("merge: {} words", set.len());
                 set
             });
-            let lm = train::train_merge(&mut lex, BufReader::with_capacity(1 << 20, reader), prune, prior.as_ref(), merge.as_ref())?;
+            // --list-only <file>: words (first column) offered in candidate lists but never counted.
+            let list_only: Option<std::collections::HashSet<String>> = flag(rest, "--list-only").map(|p| {
+                let text = std::fs::read_to_string(&p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+                let set: std::collections::HashSet<String> =
+                    text.lines().filter_map(|l| l.split('\t').next()).filter(|w| !w.is_empty()).map(String::from).collect();
+                eprintln!("list-only: {} words", set.len());
+                set
+            });
+            let lm = train::train_merge(
+                &mut lex,
+                BufReader::with_capacity(1 << 20, reader),
+                prune,
+                prior.as_ref(),
+                merge.as_ref(),
+                list_only.as_ref(),
+            )?;
             fs::create_dir_all(&out)?;
             lex.write_tsv(BufWriter::new(File::create(out.join("lexicon.tsv"))?))?;
             zhuin_core::model::write_bin(&lex, &lm, BufWriter::new(File::create(out.join("model.bin"))?))?;
@@ -147,8 +162,12 @@ fn main() -> std::io::Result<()> {
             }
             println!("preedit: {}", s.preedit());
             s.handle_key(&mut engine, zhuin_core::Key::Down, false);
-            let page: Vec<String> = s.page_candidates().iter().map(|(k, t)| format!("{k}.{t}")).collect();
-            println!("page 1/{}: {}", s.page_count(), page.join("  "));
+            let pages = s.page_count().max(1);
+            for p in 0..pages {
+                let page: Vec<String> = s.page_candidates().iter().map(|(k, t)| format!("{k}.{t}")).collect();
+                println!("page {}/{}: {}", p + 1, pages, page.join("  "));
+                s.handle_key(&mut engine, zhuin_core::Key::PageDown, false);
+            }
         }
         "convert" => {
             let mut engine = load_model(Path::new(&req(rest, "--model")))?;

@@ -34,24 +34,38 @@ pub fn train_with<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune) -> io:
 
 /// Like [`train_with`], optionally mixing in a word-frequency [`Prior`].
 pub fn train_full<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune, prior: Option<&Prior>) -> io::Result<Lm> {
-    train_merge(lex, corpus, prune, prior, None)
+    train_merge(lex, corpus, prune, prior, None, None)
 }
 
 /// Like [`train_full`]; in a pre-segmented corpus, runs of single-character tokens (where the
 /// segmenter did not know a word) are searched for the words in `merge` (longest first), so
 /// words added to the lexicon after segmentation get their counts.
+///
+/// Words in `list_only` (rare characters and variants) stay in the lexicon, so they are offered
+/// in candidate lists, but are counted as unknown: they are never preferred in a conversion.
 pub fn train_merge<R: BufRead>(
     lex: &mut Lexicon,
     corpus: R,
     prune: Prune,
     prior: Option<&Prior>,
     merge: Option<&HashSet<String>>,
+    list_only: Option<&HashSet<String>>,
 ) -> io::Result<Lm> {
+    let hidden: HashSet<u32> = list_only
+        .map(|set| set.iter().filter_map(|w| lex.word_id(w)).filter(|&id| id > UNK).collect())
+        .unwrap_or_default();
     let merge_max = merge.map_or(0, |m| m.iter().map(|w| w.chars().count()).max().unwrap_or(0));
     let mut uni: HashMap<u32, f64> = HashMap::new();
     let mut builder = LmBuilder::new();
 
-    let mut handle_clause = |tokens: Vec<u32>| {
+    let mut handle_clause = |mut tokens: Vec<u32>| {
+        if !hidden.is_empty() {
+            for w in tokens.iter_mut() {
+                if hidden.contains(w) {
+                    *w = UNK;
+                }
+            }
+        }
         for &w in &tokens {
             if w != UNK {
                 *uni.entry(w).or_default() += 1.0;
@@ -141,7 +155,7 @@ pub fn train_merge<R: BufRead>(
     if let Some(p) = prior {
         let mut by_id = vec![0f64; lex.num_words()];
         for (w, &f) in &p.freq {
-            if let Some(id) = lex.word_id(w).filter(|&id| id > UNK && lex.has_entries(id)) {
+            if let Some(id) = lex.word_id(w).filter(|&id| id > UNK && lex.has_entries(id) && !hidden.contains(&id)) {
                 by_id[id as usize] = f;
             }
         }
