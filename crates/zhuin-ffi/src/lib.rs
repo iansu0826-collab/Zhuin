@@ -50,17 +50,9 @@ pub unsafe extern "C" fn zhuin_open(model_dir: *const c_char, user_file: *const 
         };
         let user_file = cstr(user_file).map(PathBuf::from);
         if let Some(p) = &user_file {
-            if let Ok(f) = std::fs::File::open(p) {
-                let _ = engine.load_user(BufReader::new(f));
-            }
+            load_learning(&mut engine, p);
         }
         let user_words = user_file.as_ref().map(|p| p.with_file_name("user_words.tsv"));
-        if let Some(f) = user_file.as_ref().and_then(|p| std::fs::File::open(p.with_file_name("picks.tsv")).ok()) {
-            let _ = engine.load_picks(BufReader::new(f));
-        }
-        if let Some(f) = user_file.as_ref().and_then(|p| std::fs::File::open(p.with_file_name("last_choice.tsv")).ok()) {
-            let _ = engine.load_last_choices(BufReader::new(f));
-        }
         let mut e = ZhuinEngine { engine, user_file, user_words };
         load_words(&mut e);
         Box::into_raw(Box::new(e))
@@ -247,15 +239,7 @@ pub unsafe extern "C" fn zhuin_reload_learning(e: *mut ZhuinEngine) {
         let Some(e) = e.as_mut() else { return };
         e.engine.reset_learning(true, true);
         let Some(p) = e.user_file.clone() else { return };
-        if let Ok(f) = std::fs::File::open(&p) {
-            let _ = e.engine.load_user(BufReader::new(f));
-        }
-        if let Ok(f) = std::fs::File::open(p.with_file_name("picks.tsv")) {
-            let _ = e.engine.load_picks(BufReader::new(f));
-        }
-        if let Ok(f) = std::fs::File::open(p.with_file_name("last_choice.tsv")) {
-            let _ = e.engine.load_last_choices(BufReader::new(f));
-        }
+        load_learning(&mut e.engine, &p);
     })
 }
 
@@ -371,6 +355,50 @@ pub unsafe extern "C" fn zhuin_session_reload_quick_text(s: *mut ZhuinSession) {
             s.sync();
         }
     })
+}
+
+/// Load the learning files next to `user` (user.tsv, picks.tsv, last_choice.tsv). Programs append
+/// to them as the user types; when a file has gathered many lines since it was last compacted it
+/// is rewritten as one sorted line per entry with its count (no record of the order things were
+/// typed in, and capped in size).
+fn load_learning(engine: &mut Engine, user: &std::path::Path) {
+    let picks = user.with_file_name("picks.tsv");
+    let last = user.with_file_name("last_choice.tsv");
+    if let Ok(f) = std::fs::File::open(user) {
+        if let Ok(lines) = engine.load_user(BufReader::new(f)) {
+            if lines > engine.user_sequences() + 2000 {
+                rewrite(user, |w| engine.save_user(w));
+            }
+        }
+    }
+    if let Ok(f) = std::fs::File::open(&picks) {
+        if let Ok(lines) = engine.load_picks(BufReader::new(f)) {
+            if lines > engine.picks_len() + 1000 {
+                rewrite(&picks, |w| engine.save_picks(w));
+            }
+        }
+    }
+    if let Ok(f) = std::fs::File::open(&last) {
+        if let Ok(lines) = engine.load_last_choices(BufReader::new(f)) {
+            if lines > engine.last_choices_len() + 1000 {
+                rewrite(&last, |w| engine.save_last_choices(w));
+            }
+        }
+    }
+}
+
+/// Replace a file through a temporary file in the same folder, so that a reader never sees it
+/// half-written. Lines another program appends meanwhile can be lost; that is acceptable here.
+fn rewrite(path: &std::path::Path, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>) {
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let ok = std::fs::File::create(&tmp).and_then(|f| {
+        let mut w = std::io::BufWriter::new(f);
+        write(&mut w)?;
+        w.flush()
+    });
+    if ok.is_err() || std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// Append what the engine learned (n-grams, picks) to the user files.

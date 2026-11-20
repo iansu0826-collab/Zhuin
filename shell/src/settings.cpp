@@ -328,11 +328,11 @@ bool NormalizeReading(const std::wstring& word, const std::wstring& typed, std::
 
 void LearningStats(size_t* picks, size_t* sentences) {
   const std::wstring dir = UserDataDir();
-  std::set<std::wstring> words;  // a line starting with TAB forgets the word again
+  std::set<std::wstring> words;  // "word<TAB>count" or "word"; a line starting with TAB forgets the word
   for (const std::wstring& line : Lines(ReadUtf8(dir + L"\\picks.tsv"))) {
     if (line.empty()) continue;
     if (line[0] == L'\t') words.erase(line.substr(1));
-    else words.insert(line);
+    else words.insert(line.substr(0, line.find(L'\t')));
   }
   *picks = words.size();
   size_t n = 0;

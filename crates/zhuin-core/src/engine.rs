@@ -109,6 +109,10 @@ const MEASURE_WORDS: &[&str] = &[
     "瓶", "包", "盒", "箱", "斤", "公斤", "公克", "克", "公尺", "公分", "公里", "毫米", "米", "升", "毫升", "小時", "分鐘",
     "種", "顆", "粒", "片", "雙", "對", "組", "套", "場", "趟", "遍", "下", "名", "成", "折", "萬", "億", "千", "百", "多",
 ];
+/// Most word sequences kept from the user file (the most frequent ones).
+pub const MAX_USER_TRIGRAMS: usize = 30_000;
+/// Most picked candidates remembered.
+pub const MAX_PICKS: usize = 20_000;
 /// Bonus (ln) for a measure word right after a number.
 const MEASURE_BONUS: f64 = 6.5;
 
@@ -116,8 +120,11 @@ pub struct Engine {
     pub lex: Lexicon,
     pub lm: Lm,
     pub opts: Options,
-    user_log: Vec<(String, String, String)>,
-    user_saved: usize,
+    /// Word sequences learned from committed text: how often each (word, word, word) occurred.
+    /// Kept as counts (not in the order typed) and capped at [`MAX_USER_TRIGRAMS`].
+    user_counts: HashMap<(String, String, String), u32>,
+    /// Learned since the user file was last appended to.
+    user_unsaved: Vec<(String, String, String)>,
     user_words_seen: HashSet<String>,
     /// How often the user picked each candidate text from the list (for ordering).
     picks: HashMap<String, u32>,
@@ -156,8 +163,8 @@ impl Engine {
             lex,
             lm,
             opts: Options::default(),
-            user_log: Vec::new(),
-            user_saved: 0,
+            user_counts: HashMap::new(),
+            user_unsaved: Vec::new(),
             user_words_seen: HashSet::new(),
             picks: HashMap::new(),
             user_word_texts: HashSet::new(),
@@ -417,8 +424,8 @@ impl Engine {
         }
         if sentences {
             self.lm.clear_overlay();
-            self.user_log.clear();
-            self.user_saved = 0;
+            self.user_counts.clear();
+            self.user_unsaved.clear();
         }
     }
 
@@ -558,18 +565,30 @@ impl Engine {
         }
         out
     }
-    /// Load last-choice records; later lines win.
+    /// The whole last-choice file, compacted (one line per syllable, sorted).
+    pub fn save_last_choices<W: Write>(&self, mut w: W) -> io::Result<()> {
+        let mut all: Vec<_> = self.last_choice.iter().collect();
+        all.sort();
+        for (k, t) in all {
+            writeln!(w, "{k}\t{t}")?;
+        }
+        Ok(())
+    }
+    pub fn last_choices_len(&self) -> usize {
+        self.last_choice.len()
+    }
+    /// Load last-choice records; later lines win. Returns the number of lines read.
     pub fn load_last_choices<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
         let mut n = 0;
         for line in r.lines() {
             let line = line?;
             if let Some((k, t)) = line.trim_end_matches(['\r', '\n']).split_once('\t') {
                 if let Ok(k) = k.parse::<u16>() {
+                    n += 1;
                     if t.is_empty() {
                         self.last_choice.remove(&k); // forgotten
                     } else {
                         self.last_choice.insert(k, t.to_string());
-                        n += 1;
                     }
                 }
             }
@@ -586,20 +605,48 @@ impl Engine {
         }
         out
     }
-    /// Load a picks file (one picked text per line).
+    /// Load a picks file: lines `text<TAB>count`, or just `text` (one line per pick, older files);
+    /// a line `<TAB>text` forgets the text. Returns the number of lines read.
     pub fn load_picks<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
-        let mut n = 0;
+        let mut lines = 0;
         for line in r.lines() {
             let line = line?;
             let t = line.trim_end_matches(['\r', '\n']);
+            if t.is_empty() {
+                continue;
+            }
+            lines += 1;
             if let Some(forgotten) = t.strip_prefix('\t') {
                 self.picks.remove(forgotten);
-            } else if !t.is_empty() {
-                *self.picks.entry(t.to_string()).or_default() += 1;
-                n += 1;
+            } else {
+                let (text, n) = match t.split_once('\t') {
+                    Some((text, n)) => (text, n.trim().parse::<u32>().unwrap_or(1).max(1)),
+                    None => (t, 1),
+                };
+                let e = self.picks.entry(text.to_string()).or_default();
+                *e = e.saturating_add(n);
             }
         }
-        Ok(n)
+        if self.picks.len() > MAX_PICKS {
+            let mut all: Vec<(String, u32)> = self.picks.drain().collect();
+            all.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            all.truncate(MAX_PICKS);
+            self.picks = all.into_iter().collect();
+        }
+        Ok(lines)
+    }
+
+    /// The whole picks file, compacted (`text<TAB>count`, sorted).
+    pub fn save_picks<W: Write>(&self, mut w: W) -> io::Result<()> {
+        let mut all: Vec<_> = self.picks.iter().collect();
+        all.sort();
+        for (t, n) in all {
+            writeln!(w, "{t}\t{n}")?;
+        }
+        Ok(())
+    }
+    pub fn picks_len(&self) -> usize {
+        self.picks.len()
     }
 
     pub fn learn(&mut self, words: &[&str]) {
@@ -611,11 +658,9 @@ impl Engine {
             match self.lex.word_id(w) {
                 Some(id) if id > UNK => {
                     self.lm.add_observation(u, v, id, self.opts.user_weight);
-                    self.user_log.push((
-                        self.lex.word_str(u).to_string(),
-                        self.lex.word_str(v).to_string(),
-                        w.to_string(),
-                    ));
+                    let key = (self.lex.word_str(u).to_string(), self.lex.word_str(v).to_string(), w.to_string());
+                    *self.user_counts.entry(key.clone()).or_default() += 1;
+                    self.user_unsaved.push(key);
                     u = v;
                     v = id;
                 }
@@ -627,42 +672,64 @@ impl Engine {
         }
     }
 
-    /// TSV lines for user-learning entries not yet persisted; marks them
-    /// as persisted. Append the result to the user file.
+    /// TSV lines (`word<TAB>word<TAB>word<TAB>count`) for what was learned since the last call,
+    /// sorted (not in the order typed); marks them persisted. Append the result to the user file.
     pub fn take_unsaved_user_lines(&mut self) -> String {
-        let mut out = String::new();
-        for (a, b, c) in &self.user_log[self.user_saved..] {
-            out.push_str(&format!("{}\t{}\t{}\n", a, b, c));
+        let mut counts: Vec<((String, String, String), u32)> = Vec::new();
+        self.user_unsaved.sort();
+        for k in self.user_unsaved.drain(..) {
+            match counts.last_mut() {
+                Some((last, n)) if *last == k => *n += 1,
+                _ => counts.push((k, 1)),
+            }
         }
-        self.user_saved = self.user_log.len();
-        out
+        counts.iter().map(|((a, b, c), n)| format!("{a}\t{b}\t{c}\t{n}\n")).collect()
     }
 
+    /// The whole user file, compacted: one line per word sequence with its count, sorted.
     pub fn save_user<W: Write>(&self, mut w: W) -> io::Result<()> {
-        for (a, b, c) in &self.user_log {
-            writeln!(w, "{}\t{}\t{}", a, b, c)?;
+        let mut all: Vec<_> = self.user_counts.iter().collect();
+        all.sort();
+        for ((a, b, c), n) in all {
+            writeln!(w, "{a}\t{b}\t{c}\t{n}")?;
         }
         Ok(())
     }
 
+    /// Number of distinct learned word sequences.
+    pub fn user_sequences(&self) -> usize {
+        self.user_counts.len()
+    }
+
+    /// Load a user file: lines `word<TAB>word<TAB>word[<TAB>count]` (older files have one line per
+    /// occurrence). Beyond [`MAX_USER_TRIGRAMS`] distinct sequences the most frequent are kept.
+    /// Returns the number of lines read.
     pub fn load_user<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
-        let mut n = 0;
+        let mut lines = 0;
+        let mut counts: HashMap<(String, String, String), u32> = HashMap::new();
         for line in r.lines() {
             let line = line?;
-            let mut it = line.split('\t');
+            let mut it = line.trim_end_matches('\r').split('\t');
             let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) else { continue };
-            let (Some(ia), Some(ib), Some(ic)) =
-                (self.lex.word_id(a), self.lex.word_id(b), self.lex.word_id(c))
-            else {
+            let n: u32 = it.next().and_then(|n| n.trim().parse().ok()).unwrap_or(1).max(1);
+            lines += 1;
+            let e = counts.entry((a.to_string(), b.to_string(), c.to_string())).or_default();
+            *e = e.saturating_add(n);
+        }
+        let mut all: Vec<_> = counts.into_iter().collect();
+        if all.len() > MAX_USER_TRIGRAMS {
+            all.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            all.truncate(MAX_USER_TRIGRAMS);
+        }
+        for (k, n) in all {
+            let (Some(ia), Some(ib), Some(ic)) = (self.lex.word_id(&k.0), self.lex.word_id(&k.1), self.lex.word_id(&k.2)) else {
                 continue;
             };
             if ic > UNK {
-                self.lm.add_observation(ia, ib, ic, self.opts.user_weight);
-                self.user_log.push((a.to_string(), b.to_string(), c.to_string()));
-                self.user_saved = self.user_log.len();
-                n += 1;
+                self.lm.add_observation(ia, ib, ic, self.opts.user_weight * n as f64);
+                *self.user_counts.entry(k).or_default() += n;
             }
         }
-        Ok(n)
+        Ok(lines)
     }
 }

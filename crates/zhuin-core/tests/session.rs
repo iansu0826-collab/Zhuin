@@ -1235,3 +1235,35 @@ fn short_english_words_are_offered_as_candidates() {
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "so 你");
 }
+
+#[test]
+fn learned_sequences_are_saved_as_counts_not_in_typing_order() {
+    let mut e = engine();
+    e.learn(&["你", "好"]);
+    e.learn(&["你", "好"]);
+    let lines = e.take_unsaved_user_lines();
+    // One line per sequence with its count, sorted: what was typed when is not kept.
+    let mut sorted: Vec<&str> = lines.lines().collect();
+    sorted.sort();
+    assert_eq!(lines.lines().collect::<Vec<_>>(), sorted);
+    assert!(lines.lines().all(|l| l.ends_with("\t2")), "{lines}");
+    // Old files (one line per occurrence) and new ones load to the same counts.
+    let old: String = lines.lines().map(|l| l.rsplitn(2, '\t').nth(1).unwrap().to_string() + "\n").collect::<String>().repeat(2);
+    let (mut a, mut b) = (engine(), engine());
+    assert_eq!(a.load_user(old.as_bytes()).unwrap(), 2 * lines.lines().count());
+    b.load_user(lines.as_bytes()).unwrap();
+    let (mut sa, mut sb) = (Vec::new(), Vec::new());
+    a.save_user(&mut sa).unwrap();
+    b.save_user(&mut sb).unwrap();
+    assert_eq!(sa, sb);
+    assert_eq!(a.user_sequences(), lines.lines().count());
+}
+
+#[test]
+fn picks_file_compacts_to_counts() {
+    let mut e = engine();
+    e.load_picks("好\n好\n你\n\t你\n好\t3\n".as_bytes()).unwrap();
+    let mut out = Vec::new();
+    e.save_picks(&mut out).unwrap();
+    assert_eq!(String::from_utf8(out).unwrap(), "好\t5\n");
+}
