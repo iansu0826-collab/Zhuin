@@ -355,6 +355,12 @@ void TextService::ToggleFullWidth() {
 }
 
 void TextService::OpenSettings() {
+  // Already open: bring it to the front instead of opening a second window.
+  if (HWND w = FindWindowW(L"ZhuinSettings", nullptr)) {
+    if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+    SetForegroundWindow(w);
+    return;
+  }
   std::wstring dir = ModuleDir();
   std::wstring exe = dir + L"\\zhuin_settings.exe";
   if (!FileExists(exe)) exe = dir + L"\\..\\x64\\zhuin_settings.exe";
