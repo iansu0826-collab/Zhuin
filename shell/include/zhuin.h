@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 8
+#define ZHUIN_ABI_VERSION 9
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -99,6 +99,17 @@ int32_t zhuin_session_turn_page(ZhuinSession*, int32_t delta);
 int32_t zhuin_session_candidate_menu(ZhuinSession*, uint32_t row);
 /* Text the user just chose to copy (UTF-8), or "". */
 const char* zhuin_session_clipboard(ZhuinSession*);
+/* Kind of candidate i: low byte 0 other, 1 word, 2 character, 3 emoji, 4 English, 5 number;
+   flags 0x100 the user's own word, 0x200 picked before. */
+uint32_t zhuin_session_candidate_info(ZhuinSession*, uint32_t i);
+/* Bopomofo of the word whose candidates are listed, "" for other lists. */
+const char* zhuin_session_reading(ZhuinSession*);
+/* Columns of the expanded grid (0 = normal list); Tab or zhuin_session_toggle_grid switches. */
+uint32_t zhuin_session_grid_cols(ZhuinSession*);
+int32_t zhuin_session_toggle_grid(ZhuinSession*);
+void zhuin_session_set_numbers(ZhuinSession*, int32_t on);
+void zhuin_session_set_assoc(ZhuinSession*, int32_t on);
+void zhuin_set_light_tone_lenient(ZhuinEngine*, int32_t on);
 
 #ifdef __cplusplus
 }

@@ -79,6 +79,13 @@ bool EngineHost::Ensure() {
   ZHUIN_LOAD(zhuin_session_turn_page)
   ZHUIN_LOAD(zhuin_session_candidate_menu)
   ZHUIN_LOAD(zhuin_session_clipboard)
+  ZHUIN_LOAD(zhuin_session_candidate_info)
+  ZHUIN_LOAD(zhuin_session_reading)
+  ZHUIN_LOAD(zhuin_session_grid_cols)
+  ZHUIN_LOAD(zhuin_session_toggle_grid)
+  ZHUIN_LOAD(zhuin_session_set_numbers)
+  ZHUIN_LOAD(zhuin_session_set_assoc)
+  ZHUIN_LOAD(zhuin_set_light_tone_lenient)
 #undef ZHUIN_LOAD
   if (!ok || zhuin_abi_version_() != ZHUIN_ABI_VERSION) return false;
 
@@ -102,6 +109,9 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   zhuin_set_learning_(engine_, s.learn ? 1 : 0);
   zhuin_session_set_emoji_(session_, s.emoji ? 1 : 0);
   zhuin_session_set_mixed_english_(session_, s.mixedEnglish ? 1 : 0);
+  zhuin_session_set_numbers_(session_, s.numbers ? 1 : 0);
+  zhuin_session_set_assoc_(session_, s.assoc ? 1 : 0);
+  zhuin_set_light_tone_lenient_(engine_, s.lightTone ? 1 : 0);
 }
 
 void EngineHost::SetFullWidth(bool on) {
@@ -134,6 +144,9 @@ bool EngineHost::TurnPage(int delta) {
 bool EngineHost::CandidateMenu(unsigned row) {
   return session_ && zhuin_session_candidate_menu_(session_, row) != 0;
 }
+bool EngineHost::ToggleGrid() {
+  return session_ && zhuin_session_toggle_grid_(session_) != 0;
+}
 std::wstring EngineHost::Clipboard() {
   return session_ ? FromUtf8(zhuin_session_clipboard_(session_)) : std::wstring();
 }
@@ -163,5 +176,8 @@ EngineHost::Page EngineHost::GetPage() {
   p.page = zhuin_session_page_(session_);
   p.pages = zhuin_session_page_count_(session_);
   p.title = FromUtf8(zhuin_session_title_(session_));
+  p.reading = FromUtf8(zhuin_session_reading_(session_));
+  for (unsigned i = 0; i < n; ++i) p.infos.push_back(zhuin_session_candidate_info_(session_, i));
+  p.gridCols = zhuin_session_grid_cols_(session_);
   return p;
 }

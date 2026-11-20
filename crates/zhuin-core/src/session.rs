@@ -54,6 +54,10 @@ pub struct Options {
     pub emoji: bool,
     /// Mixed Chinese/English: letters that cannot be Bopomofo typed without tones become English.
     pub mixed_english: bool,
+    /// Number keys type digits where they cannot be Bopomofo (2025, a lone 3, 5 + Enter).
+    pub numbers: bool,
+    /// After a word is committed, offer the words that usually follow it (picked with Shift+key).
+    pub assoc: bool,
 }
 
 impl Default for Options {
@@ -67,6 +71,8 @@ impl Default for Options {
             full_width: true,
             emoji: true,
             mixed_english: true,
+            numbers: true,
+            assoc: true,
         }
     }
 }
@@ -103,7 +109,33 @@ struct Choosing {
     sel: usize,
     /// Global item index where the candidates' words start.
     first_item: usize,
+    /// Expanded into a grid (Tab): pages of `grid_cols() * GRID_ROWS` candidates.
+    expanded: bool,
+    /// Bopomofo of the word being replaced, e.g. "ㄍㄜˋ" (shown above the list).
+    reading: String,
 }
+
+/// Rows of the expanded candidate grid.
+const GRID_ROWS: usize = 6;
+
+/// Associated phrases offered after a commit.
+#[derive(Debug)]
+struct Assoc {
+    cands: Vec<String>,
+    page: usize,
+}
+
+/// Kinds of candidates, for grouping in the window (see [`Session::page_info`]).
+pub const GROUP_OTHER: u32 = 0;
+pub const GROUP_WORD: u32 = 1;
+pub const GROUP_CHAR: u32 = 2;
+pub const GROUP_EMOJI: u32 = 3;
+pub const GROUP_ENGLISH: u32 = 4;
+pub const GROUP_NUMBER: u32 = 5;
+/// Flag: one of the user's own words.
+pub const FLAG_USER_WORD: u32 = 0x100;
+/// Flag: picked by the user before (learning).
+pub const FLAG_LEARNED: u32 = 0x200;
 
 struct RunView {
     first: usize,
@@ -179,6 +211,9 @@ pub struct Session {
     pins: Vec<Pin>,
     choosing: Option<Choosing>,
     cand_menu: Option<CandMenu>,
+    assoc: Option<Assoc>,
+    /// The last word of a commit, to offer associated phrases for once the buffer is empty.
+    assoc_from: Option<String>,
     commit: String,
     view: Option<View>,
     /// Text the user asked to copy (the shell puts it on the clipboard).
@@ -397,11 +432,76 @@ impl Session {
     }
     /// True while a candidate list or the symbol menu is open.
     pub fn is_choosing(&self) -> bool {
-        self.choosing.is_some() || self.symbols.is_some() || self.punct_menu.is_some() || self.cand_menu.is_some()
+        self.choosing.is_some()
+            || self.symbols.is_some()
+            || self.punct_menu.is_some()
+            || self.cand_menu.is_some()
+            || self.assoc.is_some()
+    }
+
+    /// Candidates per page right now (more in the expanded grid).
+    fn page_size(&self) -> usize {
+        match &self.choosing {
+            Some(c) if c.expanded => self.grid_cols() * GRID_ROWS,
+            _ => self.per_page(),
+        }
+    }
+
+    /// Columns of the expanded grid; 0 when the list is not expanded.
+    pub fn grid_cols(&self) -> usize {
+        match &self.choosing {
+            Some(c) if c.expanded => self.per_page().min(6),
+            _ => 0,
+        }
+    }
+
+    /// Bopomofo of the word whose candidates are shown ("" for other lists).
+    pub fn reading(&self) -> String {
+        match (&self.choosing, &self.cand_menu) {
+            (Some(c), None) => c.reading.clone(),
+            _ => String::new(),
+        }
+    }
+
+    /// Kind and flags of each row of [`Session::page_candidates`] (GROUP_* | FLAG_*).
+    pub fn page_info(&self, eng: &Engine) -> Vec<u32> {
+        let kind = |text: &str, english: bool| -> u32 {
+            let t = text.trim_end();
+            let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
+            let mut g = if english || t.chars().all(|c| c.is_ascii()) {
+                if is_number_word(t) { GROUP_NUMBER } else { GROUP_ENGLISH }
+            } else if t.chars().all(han) {
+                if t.chars().count() == 1 { GROUP_CHAR } else { GROUP_WORD }
+            } else {
+                GROUP_EMOJI
+            };
+            if t.is_empty() {
+                g = GROUP_OTHER;
+            }
+            if eng.is_user_word(t) {
+                g |= FLAG_USER_WORD;
+            } else if eng.pick_count(t) > 0 {
+                g |= FLAG_LEARNED;
+            }
+            g
+        };
+        if self.cand_menu.is_some() || self.punct_menu.is_some() || self.symbols.is_some() {
+            return vec![GROUP_OTHER; self.page_candidates().len()];
+        }
+        if let Some(a) = &self.assoc {
+            let pp = self.per_page();
+            return a.cands.iter().skip(a.page * pp).take(pp).map(|t| kind(t, false)).collect();
+        }
+        let Some(ch) = &self.choosing else { return Vec::new() };
+        let ps = self.page_size();
+        ch.cands.iter().skip(ch.page * ps).take(ps).map(|c| kind(&c.text, c.english)).collect()
     }
 
     /// Title of the open list (the symbol category), empty for ordinary candidates.
     pub fn title(&self) -> String {
+        if self.assoc.is_some() {
+            return "聯想詞（Shift＋選字鍵）".to_string();
+        }
         if let Some(m) = &self.cand_menu {
             return m.back.cands.get(m.idx).map_or(String::new(), |c| format!("「{}」", c.text.trim_end()));
         }
@@ -482,7 +582,30 @@ impl Session {
                 .map(|(i, t)| (self.opts.select_keys[i], t.clone()))
                 .collect();
         }
+        if let Some(a) = &self.assoc {
+            return a
+                .cands
+                .iter()
+                .skip(a.page * pp)
+                .take(pp)
+                .enumerate()
+                .map(|(i, t)| (self.opts.select_keys[i], t.clone()))
+                .collect();
+        }
         let Some(ch) = &self.choosing else { return Vec::new() };
+        if ch.expanded {
+            // Grid: the select keys pick within the row holding the highlight.
+            let (cols, ps) = (self.grid_cols(), self.page_size());
+            let row = ch.sel / cols;
+            return ch
+                .cands
+                .iter()
+                .skip(ch.page * ps)
+                .take(ps)
+                .enumerate()
+                .map(|(i, c)| (if i / cols == row { self.opts.select_keys[i % cols] } else { ' ' }, c.text.clone()))
+                .collect();
+        }
         ch.cands
             .iter()
             .skip(ch.page * pp)
@@ -496,6 +619,9 @@ impl Session {
         if let Some(m) = &self.cand_menu {
             return m.sel;
         }
+        if self.assoc.is_some() {
+            return usize::MAX; // nothing highlighted: plain keys type on
+        }
         if let Some(m) = &self.punct_menu {
             return m.sel;
         }
@@ -507,6 +633,9 @@ impl Session {
     pub fn page(&self) -> usize {
         if self.cand_menu.is_some() {
             return 0;
+        }
+        if let Some(a) = &self.assoc {
+            return a.page;
         }
         if let Some(m) = &self.punct_menu {
             return m.page;
@@ -521,6 +650,9 @@ impl Session {
         if self.cand_menu.is_some() {
             return 1;
         }
+        if let Some(a) = &self.assoc {
+            return (a.cands.len() + pp - 1) / pp;
+        }
         if let Some(m) = &self.punct_menu {
             return (m.cands.len() + pp - 1) / pp;
         }
@@ -528,15 +660,25 @@ impl Session {
             let n = self.symbol_categories()[m.cat].1.len();
             return (n + pp - 1) / pp;
         }
-        self.choosing.as_ref().map_or(0, |c| (c.cands.len() + pp - 1) / pp)
+        let ps = self.page_size();
+        self.choosing.as_ref().map_or(0, |c| (c.cands.len() + ps - 1) / ps)
     }
 
     /// Pick row `row` of the current page with the mouse (candidate list or symbol menu).
     /// Returns true if a list was open.
     pub fn select_row(&mut self, eng: &mut Engine, row: usize) -> bool {
         let pp = self.per_page();
-        if row >= pp {
+        if row >= self.page_size() {
             return self.is_choosing();
+        }
+        if let Some(a) = &self.assoc {
+            let idx = a.page * pp + row;
+            if idx < a.cands.len() {
+                self.pick_assoc(eng, idx);
+            }
+            self.refresh(eng);
+            self.open_assoc_if_due(eng);
+            return true;
         }
         if self.cand_menu.is_some() {
             self.run_cand_action(eng, row);
@@ -565,7 +707,7 @@ impl Session {
             return true;
         }
         if let Some(ch) = &self.choosing {
-            let idx = ch.page * pp + row;
+            let idx = ch.page * self.page_size() + row;
             if idx < ch.cands.len() {
                 self.select(eng, idx);
             }
@@ -583,6 +725,7 @@ impl Session {
         self.pins.clear();
         self.choosing = None;
         self.cand_menu = None;
+        self.assoc = None;
         self.symbols = None;
         self.punct_menu = None;
         self.eng_item = None;
@@ -595,8 +738,21 @@ impl Session {
         if !self.is_choosing() {
             return false;
         }
+        let pp = self.per_page();
+        if let Some(a) = &mut self.assoc {
+            let pages = ((a.cands.len() + pp - 1) / pp).max(1);
+            a.page = ((a.page as i64 + delta.signum() as i64).rem_euclid(pages as i64)) as usize;
+            return true;
+        }
         if self.cand_menu.is_none() && delta != 0 {
-            self.handle_key(eng, if delta > 0 { Key::Right } else { Key::Left }, false);
+            // The symbol menu pages with Left/Right (PageUp/Down switch its category).
+            let key = match (self.symbols.is_some(), delta > 0) {
+                (true, true) => Key::Right,
+                (true, false) => Key::Left,
+                (false, true) => Key::PageDown,
+                (false, false) => Key::PageUp,
+            };
+            self.handle_key(eng, key, false);
         }
         true
     }
@@ -706,6 +862,8 @@ impl Session {
         if self.is_composing() {
             self.commit_all(eng);
         }
+        self.assoc = None;
+        self.assoc_from = None; // focus moved: no associated phrases
     }
 
     /// Would [`Session::handle_key`] consume this key right now? (No side effects.)
@@ -769,7 +927,9 @@ impl Session {
     /// application should handle it (any text in [`Session::take_commit`]
     /// must be inserted first).
     pub fn handle_key(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
-        let handled = if self.cand_menu.is_some() {
+        let handled = if self.assoc.is_some() {
+            self.dispatch_assoc(eng, key, shift)
+        } else if self.cand_menu.is_some() {
             self.dispatch_cand_menu(eng, key, shift)
         } else if self.punct_menu.is_some() {
             self.dispatch_punct_menu(eng, key, shift)
@@ -781,7 +941,57 @@ impl Session {
             self.dispatch_normal(eng, key, shift)
         };
         self.refresh(eng);
+        self.open_assoc_if_due(eng);
         handled
+    }
+
+    // ------------------------------------------------------- associated phrases
+
+    /// After a commit (buffer now empty), list the words that usually follow the last word.
+    fn open_assoc_if_due(&mut self, eng: &Engine) {
+        let Some(word) = self.assoc_from.take() else { return };
+        if !self.opts.assoc || self.is_composing() || self.is_choosing() {
+            return;
+        }
+        let cands = eng.associations(&word, self.per_page() * 3);
+        if !cands.is_empty() {
+            self.assoc = Some(Assoc { cands, page: 0 });
+        }
+    }
+
+    fn pick_assoc(&mut self, eng: &mut Engine, idx: usize) {
+        let Some(a) = self.assoc.take() else { return };
+        let Some(text) = a.cands.get(idx) else { return };
+        eng.record_pick(text);
+        self.commit.push_str(text);
+        self.assoc_from = Some(text.clone()); // and offer what follows it
+    }
+
+    /// Keys while associated phrases are shown: Shift+select key picks one, PageUp/PageDown
+    /// page, Esc closes; anything else closes the list and is handled normally.
+    fn dispatch_assoc(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        let pp = self.per_page();
+        let page = self.assoc.as_ref().unwrap().page;
+        match key {
+            Key::Char(c) if shift && self.opts.select_keys.contains(&c.to_ascii_lowercase()) => {
+                let k = self.opts.select_keys.iter().position(|&x| x == c.to_ascii_lowercase()).unwrap();
+                self.pick_assoc(eng, page * pp + k);
+                self.assoc = None;
+                true
+            }
+            Key::PageDown | Key::PageUp => {
+                self.turn_page(eng, if key == Key::PageDown { 1 } else { -1 });
+                true
+            }
+            Key::Esc => {
+                self.assoc = None;
+                true
+            }
+            _ => {
+                self.assoc = None;
+                self.dispatch_normal(eng, key, shift)
+            }
+        }
     }
 
     // ------------------------------------------------------------ normal mode
@@ -799,7 +1009,7 @@ impl Session {
                 }
                 if self.pending.is_empty() {
                     self.open_choosing(eng);
-                } else if is_digits(&self.pending) && !real_syllable(eng, &format!("{} ", self.pending)) {
+                } else if self.opts.numbers && is_digits(&self.pending) && !real_syllable(eng, &format!("{} ", self.pending)) {
                     // e.g. '1' + Space: ㄅ alone is not a syllable -> the number 1
                     let t = std::mem::take(&mut self.pending);
                     self.to_english(t);
@@ -908,17 +1118,19 @@ impl Session {
             return;
         }
         if self.pending.is_empty() && matches!(c, '3' | '4' | '6') {
-            // A tone key with no Bopomofo before it types the digit (starts a number).
-            self.to_english(c.to_string());
-            return;
+            if self.opts.numbers {
+                // A tone key with no Bopomofo before it types the digit (starts a number).
+                self.to_english(c.to_string());
+            }
+            return; // otherwise a stray tone with nothing to attach to
         }
         let mut test = self.pending.clone();
         test.push(c);
-        if (self.opts.mixed_english || is_digits(&test)) && !is_terminator(c) && c != '7' && looks_english(eng, &test, false) {
+        if (self.opts.mixed_english || (self.opts.numbers && is_digits(&test))) && !is_terminator(c) && c != '7' && looks_english(eng, &test, false) {
             self.to_english(test); // 2025, 100: digits that cannot be one syllable are a number
             return;
         }
-        if matches!(c, '3' | '4' | '6' | '7') && is_digits(&self.pending) && !real_syllable(eng, &test) {
+        if self.opts.numbers && matches!(c, '3' | '4' | '6' | '7') && is_digits(&self.pending) && !real_syllable(eng, &test) {
             self.to_english(test); // 13, 24: Bopomofo digits + a tone that make no syllable
             return;
         }
@@ -959,7 +1171,8 @@ impl Session {
             Key::Char(c)
                 if !shift
                     && matches!(c, '3' | '4' | '6' | '7')
-                    && (self.opts.mixed_english || matches!(self.items.get(i), Some(Item::Eng(t)) if is_number_word(t))) =>
+                    && (self.opts.mixed_english
+                        || (self.opts.numbers && matches!(self.items.get(i), Some(Item::Eng(t)) if is_number_word(t)))) =>
             {
                 // Chinese typed straight after an English word: its syllable ends with a tone key.
                 let split = match self.items.get(i) {
@@ -1084,7 +1297,7 @@ impl Session {
     /// Like [`Session::finalize_pending`], but keys that are only digits (typed without a tone)
     /// become a number: 5 + Enter types 5.
     fn finalize_pending_or_number(&mut self) {
-        if is_digits(&self.pending) {
+        if self.opts.numbers && is_digits(&self.pending) {
             let t = std::mem::take(&mut self.pending);
             self.to_english(t);
             self.eng_item = None;
@@ -1118,14 +1331,22 @@ impl Session {
             }
         }
         self.refresh(eng);
+        let mut last_word = None;
         if let Some(v) = self.view.take() {
             for run in &v.runs {
                 let words: Vec<&str> = run.best.iter().map(|s| s.text.as_str()).collect();
                 eng.learn(&words);
+                // The sentence ends with this run's last word (not punctuation or English).
+                if run.first + run.input.len() == self.items.len() {
+                    last_word = run.best.last().filter(|s| !s.unk).map(|s| s.text.clone());
+                }
             }
             self.commit.push_str(&v.text);
         }
         self.reset();
+        if self.opts.assoc {
+            self.assoc_from = last_word;
+        }
     }
 
     // ------------------------------------------------------- bracket menu
@@ -1298,6 +1519,7 @@ impl Session {
             return;
         };
         let seg = &run.best[k];
+        let reading = crate::bopomofo::format_reading(&run.input[seg.start..seg.end]);
         let unk = seg.unk; // no lexicon word: only English / emoji alternatives are possible
         let word_id = |s: &Segment| eng.lex.word_id(&s.text).filter(|&id| id > UNK).unwrap_or(UNK);
         let v = if k >= 1 { word_id(&run.best[k - 1]) } else { BOS };
@@ -1344,7 +1566,7 @@ impl Session {
                 })
                 .collect();
             let digits = typed.trim_end_matches(' ');
-            if is_digits(digits) {
+            if self.opts.numbers && is_digits(digits) {
                 cands.insert(cands.len().min(1), Cand { text: digits.to_string(), len: cur_len, english: true });
             }
         }
@@ -1375,7 +1597,7 @@ impl Session {
         if cands.is_empty() {
             return;
         }
-        self.choosing = Some(Choosing { cands, page: 0, sel: 0, first_item: run.first + seg.start });
+        self.choosing = Some(Choosing { cands, page: 0, sel: 0, first_item: run.first + seg.start, expanded: false, reading });
     }
 
     fn select(&mut self, eng: &mut Engine, idx: usize) {
@@ -1400,7 +1622,87 @@ impl Session {
         self.cursor = end;
     }
 
+    /// Expand the candidate list into a grid, or back (Tab, or the window's expand button).
+    pub fn toggle_grid(&mut self, eng: &mut Engine) -> bool {
+        if self.choosing.is_none() {
+            return false;
+        }
+        let pp = self.per_page();
+        let cols = pp.min(6);
+        let ch = self.choosing.as_mut().unwrap();
+        let ps_old = if ch.expanded { cols * GRID_ROWS } else { pp };
+        let global = ch.page * ps_old + ch.sel;
+        ch.expanded = !ch.expanded;
+        let ps_new = if ch.expanded { cols * GRID_ROWS } else { pp };
+        ch.page = global / ps_new;
+        ch.sel = global % ps_new;
+        self.refresh(eng);
+        true
+    }
+
+    fn dispatch_grid(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        let (cols, ps) = (self.grid_cols(), self.page_size());
+        let (len, page, sel) = {
+            let c = self.choosing.as_ref().unwrap();
+            (c.cands.len(), c.page, c.sel)
+        };
+        let pages = (len + ps - 1) / ps;
+        let on_page = ps.min(len - page * ps);
+        let set = |s: &mut Self, page: usize, sel: usize| {
+            let c = s.choosing.as_mut().unwrap();
+            c.page = page;
+            c.sel = sel;
+        };
+        match key {
+            Key::Char(c) if !shift && self.opts.select_keys[..cols].contains(&c) => {
+                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+                let idx = page * ps + (sel / cols) * cols + k;
+                if idx < len {
+                    self.select(eng, idx);
+                }
+            }
+            Key::Right => set(self, page, (sel + 1) % on_page),
+            Key::Left => set(self, page, (sel + on_page - 1) % on_page),
+            Key::Down => {
+                if sel + cols < on_page {
+                    set(self, page, sel + cols);
+                } else {
+                    let np = (page + 1) % pages;
+                    let n = ps.min(len - np * ps);
+                    set(self, np, (sel % cols).min(n - 1));
+                }
+            }
+            Key::Up => {
+                if sel >= cols {
+                    set(self, page, sel - cols);
+                } else {
+                    let np = (page + pages - 1) % pages;
+                    let n = ps.min(len - np * ps);
+                    let last_row = (n - 1) / cols;
+                    set(self, np, (last_row * cols + sel % cols).min(n - 1));
+                }
+            }
+            Key::PageDown | Key::Char(' ') => set(self, (page + 1) % pages, 0),
+            Key::PageUp => set(self, (page + pages - 1) % pages, 0),
+            Key::Enter => self.select(eng, page * ps + sel),
+            Key::Tab | Key::Esc => {
+                self.toggle_grid(eng);
+            }
+            _ => {
+                self.choosing = None;
+                return self.dispatch_normal(eng, key, shift);
+            }
+        }
+        true
+    }
+
     fn dispatch_choosing(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        if self.choosing.as_ref().is_some_and(|c| c.expanded) {
+            return self.dispatch_grid(eng, key, shift);
+        }
+        if key == Key::Tab {
+            return self.toggle_grid(eng);
+        }
         let pp = self.per_page();
         let (len, page, sel) = {
             let c = self.choosing.as_ref().unwrap();

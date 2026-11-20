@@ -187,7 +187,7 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    8
+    9
 }
 
 // ---------------------------------------------------------------- sessions
@@ -218,6 +218,9 @@ pub struct ZhuinSession {
     title: CString,
     /// Text to copy, set right after a "copy" action (empty otherwise).
     clipboard: CString,
+    /// Kind and flags of each candidate on the page (GROUP_* | FLAG_*).
+    infos: Vec<u32>,
+    reading: CString,
 }
 
 impl ZhuinSession {
@@ -234,6 +237,12 @@ impl ZhuinSession {
         self.cands = page.iter().map(|(_, t)| CString::new(t.as_str()).unwrap_or_default()).collect();
         self.labels = page.iter().map(|(k, _)| CString::new(k.to_string()).unwrap_or_default()).collect();
         self.title = CString::new(self.session.title().replace('\0', "")).unwrap_or_default();
+        self.reading = CString::new(self.session.reading()).unwrap_or_default();
+        // SAFETY: as above.
+        self.infos = match unsafe { self.engine.as_ref() } {
+            Some(eng) => self.session.page_info(&eng.engine),
+            None => Vec::new(),
+        };
     }
 }
 
@@ -307,6 +316,8 @@ pub unsafe extern "C" fn zhuin_session_new(e: *mut ZhuinEngine) -> *mut ZhuinSes
             labels: Vec::new(),
             title: CString::default(),
             clipboard: CString::default(),
+            infos: Vec::new(),
+            reading: CString::default(),
         }))
     })
 }
@@ -414,6 +425,52 @@ pub unsafe extern "C" fn zhuin_set_learning(e: *mut ZhuinEngine, on: i32) {
     guard((), || {
         if let Some(e) = e.as_mut() {
             e.engine.set_learning(on != 0);
+        }
+    })
+}
+
+/// A light-tone reading (這個 ˙ㄍㄜ) also matches other typed tones (1, default) or only
+/// the light tone and Space (0).
+///
+/// # Safety
+/// `e` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_set_light_tone_lenient(e: *mut ZhuinEngine, on: i32) {
+    guard((), || {
+        if let Some(e) = e.as_mut() {
+            e.engine.opts.light_tone_lenient = on != 0;
+        }
+    })
+}
+
+/// Number keys type digits where they cannot be Bopomofo (1, default) or are always Bopomofo (0).
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_set_numbers(s: *mut ZhuinSession, on: i32) {
+    guard((), || {
+        if let Some(s) = sess(s) {
+            let mut o = s.session.options().clone();
+            o.numbers = on != 0;
+            s.session.set_options(o);
+            s.sync();
+        }
+    })
+}
+
+/// Associated phrases after a commit (1, default) or not (0).
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_set_assoc(s: *mut ZhuinSession, on: i32) {
+    guard((), || {
+        if let Some(s) = sess(s) {
+            let mut o = s.session.options().clone();
+            o.assoc = on != 0;
+            s.session.set_options(o);
+            s.sync();
         }
     })
 }
@@ -530,6 +587,50 @@ pub unsafe extern "C" fn zhuin_session_candidate_menu(s: *mut ZhuinSession, row:
         let Some(s) = sess(s) else { return 0 };
         let eng = &mut (*s.engine);
         let r = s.session.open_candidate_menu(&mut eng.engine, row as usize);
+        s.sync();
+        r as i32
+    })
+}
+
+/// Kind of candidate `i` on the page (low byte: 0 other, 1 word, 2 single character, 3 emoji,
+/// 4 English, 5 number) with flags 0x100 (the user's own word) and 0x200 (picked before).
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_candidate_info(s: *mut ZhuinSession, i: u32) -> u32 {
+    sess(s).and_then(|s| s.infos.get(i as usize).copied()).unwrap_or(0)
+}
+
+/// Bopomofo of the word whose candidates are listed (e.g. "ㄍㄜˋ"), "" for other lists.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_reading(s: *mut ZhuinSession) -> *const c_char {
+    sess(s).map_or(std::ptr::null(), |s| s.reading.as_ptr())
+}
+
+/// Columns of the expanded candidate grid, 0 for a normal list. Rows are laid out left to
+/// right, top to bottom; only the highlighted row has select-key labels.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_grid_cols(s: *mut ZhuinSession) -> u32 {
+    sess(s).map_or(0, |s| s.session.grid_cols() as u32)
+}
+
+/// Expand the candidate list into a grid or back (same as Tab). Returns 1 if a list was open.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_toggle_grid(s: *mut ZhuinSession) -> i32 {
+    guard(0, || {
+        let Some(s) = sess(s) else { return 0 };
+        let eng = &mut (*s.engine);
+        let r = s.session.toggle_grid(&mut eng.engine);
         s.sync();
         r as i32
     })

@@ -318,6 +318,31 @@ impl Lm {
         c + if self.use_overlay { self.ov.tri.get(&(u, v, w)).copied().unwrap_or(0.0) } else { 0.0 }
     }
 
+    /// Words seen after `v`, with their (raw) bigram counts, user learning included; unsorted.
+    pub fn successors(&self, v: u32) -> Vec<(u32, f32)> {
+        let mut out: Vec<(u32, f32)> = Vec::new();
+        if (v as usize) < self.n_words {
+            let s = self.s();
+            let lo = u32_at(s, self.off[2] + 4 * v as usize) as usize;
+            let hi = u32_at(s, self.off[2] + 4 * (v as usize + 1)) as usize;
+            for i in lo..hi {
+                let o = self.off[3] + 12 * i;
+                out.push((u32_at(s, o), f32_at(s, o + 4)));
+            }
+        }
+        if self.use_overlay {
+            for (&(a, w), &(c, _)) in &self.ov.bi {
+                if a == v {
+                    match out.iter_mut().find(|(x, _)| *x == w) {
+                        Some(e) => e.1 += c,
+                        None => out.push((w, c)),
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// ln of the word's share of the frequency prior (0 when the model has no prior).
     /// Words the prior does not know get a floor equal to a very rare word.
     pub fn log_prior(&self, w: u32) -> f64 {

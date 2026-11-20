@@ -35,6 +35,16 @@ ZhuinSettings LoadSettings() {
   s.emoji = GetInt(L"Emoji", 1, path) != 0;
   s.mixedEnglish = GetInt(L"MixedEnglish", 1, path) != 0;
   s.fontSize = GetInt(L"FontSize", s.fontSize, path);
+  s.numbers = GetInt(L"Numbers", 1, path) != 0;
+  s.lightTone = GetInt(L"LightTone", 1, path) != 0;
+  s.assoc = GetInt(L"Assoc", 1, path) != 0;
+  s.layout = GetInt(L"Layout", 0, path) == 1 ? 1 : 0;
+  s.theme = GetInt(L"Theme", 0, path);
+  if (s.theme < 0 || s.theme > 2) s.theme = 0;
+  s.showReading = GetInt(L"ShowReading", 1, path) != 0;
+  s.groups = GetInt(L"Groups", 1, path) != 0;
+  s.markers = GetInt(L"Markers", 1, path) != 0;
+  s.zoom = GetInt(L"Zoom", 1, path) != 0;
   if (s.perPage < 3) s.perPage = 3;
   if (s.perPage > static_cast<int>(s.selectKeys.size())) s.perPage = static_cast<int>(s.selectKeys.size());
   if (s.fontSize < 10) s.fontSize = 10;
@@ -59,6 +69,15 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"Emoji", s.emoji);
   putInt(L"MixedEnglish", s.mixedEnglish);
   putInt(L"FontSize", s.fontSize);
+  putInt(L"Numbers", s.numbers);
+  putInt(L"LightTone", s.lightTone);
+  putInt(L"Assoc", s.assoc);
+  putInt(L"Layout", s.layout);
+  putInt(L"Theme", s.theme);
+  putInt(L"ShowReading", s.showReading);
+  putInt(L"Groups", s.groups);
+  putInt(L"Markers", s.markers);
+  putInt(L"Zoom", s.zoom);
   return ok;
 }
 

@@ -4,6 +4,7 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <msi.h>
+#include <algorithm>
 #include <string>
 #include "settings.h"
 
@@ -16,11 +17,13 @@
 namespace {
 
 enum Id {
-  kKeys = 101, kPerPage, kFont, kCommitPunct, kChinesePunct, kStartChinese, kStartFull, kStartFullEn, kLearn, kEmoji, kMixed, kWords, kFolder, kAddKeyboard, kDefault, kUninstall, kOk, kCancel
+  kKeys = 101, kPerPage, kFont, kCommitPunct, kChinesePunct, kStartChinese, kStartFull, kStartFullEn, kLearn, kEmoji, kMixed, kWords, kFolder, kAddKeyboard, kDefault, kUninstall, kOk, kCancel,
+  kLayout, kTheme, kReading, kGroups, kMarkers, kZoom, kAssoc, kNumbers, kLightTone
 };
 
 HFONT g_font = nullptr;
 HWND g_keys, g_perPage, g_fontSize, g_commitPunct, g_chinesePunct, g_startChinese, g_startFull, g_startFullEn, g_learn, g_emoji, g_mixed;
+HWND g_layout, g_theme, g_reading, g_groups, g_markers, g_zoom, g_assoc, g_numbers, g_lightTone;
 int g_dpi = 96;
 
 int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -106,6 +109,16 @@ void Load() {
   SendMessageW(g_learn, BM_SETCHECK, s.learn ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_emoji, BM_SETCHECK, s.emoji ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_mixed, BM_SETCHECK, s.mixedEnglish ? BST_CHECKED : BST_UNCHECKED, 0);
+  SendMessageW(g_layout, CB_SETCURSEL, s.layout, 0);
+  SendMessageW(g_theme, CB_SETCURSEL, s.theme, 0);
+  auto check = [](HWND h, bool on) { SendMessageW(h, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0); };
+  check(g_reading, s.showReading);
+  check(g_groups, s.groups);
+  check(g_markers, s.markers);
+  check(g_zoom, s.zoom);
+  check(g_assoc, s.assoc);
+  check(g_numbers, s.numbers);
+  check(g_lightTone, s.lightTone);
 }
 
 bool Save(HWND hwnd) {
@@ -121,6 +134,16 @@ bool Save(HWND hwnd) {
   s.learn = SendMessageW(g_learn, BM_GETCHECK, 0, 0) == BST_CHECKED;
   s.emoji = SendMessageW(g_emoji, BM_GETCHECK, 0, 0) == BST_CHECKED;
   s.mixedEnglish = SendMessageW(g_mixed, BM_GETCHECK, 0, 0) == BST_CHECKED;
+  auto checked = [](HWND h) { return SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED; };
+  s.layout = static_cast<int>(SendMessageW(g_layout, CB_GETCURSEL, 0, 0)) == 1 ? 1 : 0;
+  s.theme = std::max(0, static_cast<int>(SendMessageW(g_theme, CB_GETCURSEL, 0, 0)));
+  s.showReading = checked(g_reading);
+  s.groups = checked(g_groups);
+  s.markers = checked(g_markers);
+  s.zoom = checked(g_zoom);
+  s.assoc = checked(g_assoc);
+  s.numbers = checked(g_numbers);
+  s.lightTone = checked(g_lightTone);
   if (s.perPage > static_cast<int>(s.selectKeys.size())) s.perPage = static_cast<int>(s.selectKeys.size());
   if (!SaveSettings(s)) {
     MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);  // 無法寫入設定檔。
@@ -162,8 +185,30 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       Add(hwnd, L"STATIC", L"設定會在切換視窗後生效。", 0, 16, 442, 344, 20);  // 設定會在切換視窗後生效。
 
       Add(hwnd, L"BUTTON", L"解除安裝 Zhuin…", BS_PUSHBUTTON | WS_TABSTOP, 16, 476, 136, 28, kUninstall);
-      Add(hwnd, L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 192, 476, 80, 28, kOk);      // 確定
-      Add(hwnd, L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 280, 476, 80, 28, kCancel);  // 取消
+      // Right column: the candidate window and smart input.
+      Add(hwnd, L"BUTTON", L"候選字視窗", BS_GROUPBOX, 384, 8, 352, 268);
+      Add(hwnd, L"STATIC", L"排列方式：", 0, 400, 36, 110, 20);
+      g_layout = Add(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 520, 32, 200, 200, kLayout);
+      SendMessageW(g_layout, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"直式（一列一個）"));
+      SendMessageW(g_layout, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"橫式（排成一列）"));
+      Add(hwnd, L"STATIC", L"外觀：", 0, 400, 72, 110, 20);
+      g_theme = Add(hwnd, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 520, 68, 200, 200, kTheme);
+      for (const wchar_t* t : {L"跟隨 Windows", L"淺色", L"深色"})
+        SendMessageW(g_theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(t));
+      g_reading = Add(hwnd, L"BUTTON", L"上方顯示讀音（例如 ㄍㄜˋ）", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 108, 320, 22, kReading);
+      g_groups = Add(hwnd, L"BUTTON", L"詞、單字、Emoji、英數之間加分隔線", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 136, 320, 22, kGroups);
+      g_markers = Add(hwnd, L"BUTTON", L"標示自訂詞與選過的詞", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 164, 320, 22, kMarkers);
+      g_zoom = Add(hwnd, L"BUTTON", L"滑鼠停在候選字上時放大顯示", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 192, 320, 22, kZoom);
+      Add(hwnd, L"STATIC", L"候選清單按 Tab 可展開成表格。", 0, 400, 224, 320, 20);
+      Add(hwnd, L"STATIC", L"右鍵點候選字：選用／加入自訂詞／清除學習／複製。", 0, 400, 246, 330, 20);
+
+      Add(hwnd, L"BUTTON", L"智慧輸入", BS_GROUPBOX, 384, 288, 352, 120);
+      g_assoc = Add(hwnd, L"BUTTON", L"聯想詞：送出後列出常接的詞（Shift＋選字鍵）", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 312, 330, 22, kAssoc);
+      g_numbers = Add(hwnd, L"BUTTON", L"數字鍵自動判斷（2025、3、5＋Enter 輸出數字）", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 340, 330, 22, kNumbers);
+      g_lightTone = Add(hwnd, L"BUTTON", L"輕聲字可用本調輸入（這個 ＝ ㄓㄜˋ ㄍㄜˋ）", BS_AUTOCHECKBOX | WS_TABSTOP, 400, 368, 330, 22, kLightTone);
+
+      Add(hwnd, L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 560, 476, 80, 28, kOk);      // 確定
+      Add(hwnd, L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 652, 476, 80, 28, kCancel);  // 取消
       Load();
       return 0;
     }
@@ -228,7 +273,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   wc.lpszClassName = L"ZhuinSettings";
   RegisterClassExW(&wc);
 
-  RECT r = {0, 0, S(376), S(520)};
+  RECT r = {0, 0, S(752), S(520)};
   DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
   AdjustWindowRect(&r, style, FALSE);
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Zhuin 注音輸入法 設定", style, CW_USEDEFAULT,

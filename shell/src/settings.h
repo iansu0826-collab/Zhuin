@@ -16,6 +16,16 @@ struct ZhuinSettings {
   bool startFullWidth = true;              // Chinese mode starts full-width (punctuation and symbols)
   bool startFullWidthEnglish = false;      // English mode starts full-width (every printable key)
   int fontSize = 14;                       // candidate window font size (pt)
+  bool numbers = true;                     // number keys type digits where they cannot be Bopomofo
+  bool lightTone = true;                   // light-tone syllables may be typed with the character's own tone
+  bool assoc = true;                       // associated phrases after a commit (Shift + select key)
+  // Candidate window
+  int layout = 0;                          // 0 vertical list, 1 horizontal row
+  int theme = 0;                           // 0 follow Windows, 1 light, 2 dark
+  bool showReading = true;                 // Bopomofo of the word above its candidates
+  bool groups = true;                      // separators between words / characters / emoji / English
+  bool markers = true;                     // marks on the user's own and learned words
+  bool zoom = true;                        // enlarged glyph while the mouse is over a candidate
 };
 
 std::wstring UserDataDir();    // %APPDATA%\Zhuin (created if missing)
