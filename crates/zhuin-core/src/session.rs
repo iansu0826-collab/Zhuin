@@ -58,6 +58,8 @@ pub struct Options {
     pub numbers: bool,
     /// After a word is committed, offer the words that usually follow it (picked with Shift+key).
     pub assoc: bool,
+    /// Typing an opening bracket also adds the closing one, with the cursor between them.
+    pub auto_pair: bool,
 }
 
 impl Default for Options {
@@ -73,6 +75,7 @@ impl Default for Options {
             mixed_english: true,
             numbers: true,
             assoc: true,
+            auto_pair: true,
         }
     }
 }
@@ -224,6 +227,8 @@ pub struct Session {
     clipboard: Option<String>,
     /// `word<TAB>reading` the user asked to add to the user word list.
     new_user_word: Option<String>,
+    /// Index of a closing bracket added automatically (typing it again steps over it).
+    auto_close: Option<usize>,
 }
 
 /// Chinese punctuation typed with Ctrl (+ Shift), matching ASUS Smart Input / Microsoft New Phonetic:
@@ -435,6 +440,16 @@ fn symbol_key(c: char, shift: bool) -> Option<char> {
 const OPEN_BRACKETS: &[&str] = &["「", "『", "《", "〈", "（", "【", "〔", "〖", "｛", "［", "“", "‘", "﹁", "﹃"];
 const CLOSE_BRACKETS: &[&str] = &["」", "』", "》", "〉", "）", "】", "〕", "〗", "｝", "］", "”", "’", "﹂", "﹄"];
 const OTHER_PUNCT: &[&str] = &["，", "。", "、", "；", "：", "？", "！", "…", "—", "～", "·", "‧", "﹏"];
+
+/// Brackets that are closed automatically (when auto-pairing is on): (opening, closing).
+const PAIRS: &[(&str, &str)] = &[
+    ("「", "」"), ("『", "』"), ("（", "）"), ("《", "》"), ("〈", "〉"), ("【", "】"), ("〔", "〕"), ("〖", "〗"),
+    ("｛", "｝"), ("［", "］"), ("“", "”"), ("‘", "’"), ("﹁", "﹂"), ("﹃", "﹄"), ("(", ")"), ("[", "]"), ("{", "}"),
+];
+
+fn closer_for(open: &str) -> Option<&'static str> {
+    PAIRS.iter().find(|(o, _)| *o == open).map(|(_, c)| *c)
+}
 
 /// Symbol categories of the `` ` `` menu: (title, symbols).
 const SYMBOL_CATEGORIES: &[(&str, &[&str])] = &[
@@ -818,6 +833,7 @@ impl Session {
         self.choosing = None;
         self.cand_menu = None;
         self.assoc = None;
+        self.auto_close = None;
         self.symbols = None;
         self.punct_menu = None;
         self.eng_item = None;
@@ -996,10 +1012,24 @@ impl Session {
                     cands.push(x);
                 }
             }
+            if c == ']' && self.pending.is_empty() && self.auto_close == Some(self.cursor) {
+                // the closing bracket is already there: step over it
+                self.auto_close = None;
+                self.cursor += 1;
+                self.refresh(eng);
+                return true;
+            }
             self.finalize_pending();
             self.pins_insert(self.cursor);
             self.items.insert(self.cursor, Item::Punct(cands[0].clone()));
             self.cursor += 1;
+            if c == '[' && self.opts.auto_pair {
+                if let Some(close) = closer_for(&cands[0]) {
+                    self.pins_insert(self.cursor);
+                    self.items.insert(self.cursor, Item::Punct(close.to_string()));
+                    self.auto_close = Some(self.cursor);
+                }
+            }
             self.punct_menu = Some(PunctMenu { item: self.cursor - 1, cands, page: 0, sel: 0, english_keys: None, english_split: None });
         } else {
             self.punct(eng, &conv(p));
@@ -1154,6 +1184,13 @@ impl Session {
                 if !self.pending.is_empty() {
                     self.pending.pop();
                 } else if self.cursor > 0 {
+                    // an empty auto-paired 「」: both go
+                    let empty_pair = self.auto_close == Some(self.cursor)
+                        && matches!(self.items.get(self.cursor - 1), Some(Item::Punct(o)) if closer_for(o).is_some());
+                    if empty_pair {
+                        self.items.remove(self.cursor);
+                        self.pins_remove(self.cursor);
+                    }
                     self.items.remove(self.cursor - 1);
                     self.pins_remove(self.cursor - 1);
                     self.cursor -= 1;
@@ -1381,6 +1418,11 @@ impl Session {
 
     /// An item was inserted at `pos`: later choices move right; a choice split by it is dropped.
     fn pins_insert(&mut self, pos: usize) {
+        if let Some(c) = self.auto_close.as_mut() {
+            if pos <= *c {
+                *c += 1;
+            }
+        }
         self.pins.retain(|p| !(p.start < pos && pos < p.end));
         for p in self.pins.iter_mut() {
             if p.start >= pos {
@@ -1392,6 +1434,11 @@ impl Session {
 
     /// The item at `pos` was removed: a choice covering it is dropped, later ones move left.
     fn pins_remove(&mut self, pos: usize) {
+        self.auto_close = match self.auto_close {
+            Some(c) if c == pos => None,
+            Some(c) if pos < c => Some(c - 1),
+            other => other,
+        };
         self.pins.retain(|p| !(p.start <= pos && pos < p.end));
         for p in self.pins.iter_mut() {
             if p.start > pos {
@@ -1427,7 +1474,17 @@ impl Session {
     }
 
     fn punct(&mut self, eng: &mut Engine, p: &str) {
-        if !self.is_composing() {
+        // Typing the closing bracket that was added automatically steps over it.
+        if self.pending.is_empty() && self.auto_close == Some(self.cursor) && matches!(self.items.get(self.cursor), Some(Item::Punct(c)) if c == p) {
+            self.auto_close = None;
+            self.cursor += 1;
+            if self.opts.commit_on_punct {
+                self.commit_all(eng);
+            }
+            return;
+        }
+        let pair = if self.opts.auto_pair { closer_for(p) } else { None };
+        if !self.is_composing() && pair.is_none() {
             self.commit.push_str(p);
             return;
         }
@@ -1435,7 +1492,14 @@ impl Session {
         self.pins_insert(self.cursor);
         self.items.insert(self.cursor, Item::Punct(p.to_string()));
         self.cursor += 1;
-        if self.opts.commit_on_punct {
+        if let Some(close) = pair {
+            // 「」 with the cursor between: what is typed next goes inside.
+            self.pins_insert(self.cursor);
+            self.items.insert(self.cursor, Item::Punct(close.to_string()));
+            self.auto_close = Some(self.cursor);
+            return;
+        }
+        if self.opts.commit_on_punct && self.auto_close.is_none() {
             self.commit_all(eng);
         }
     }
@@ -1528,10 +1592,22 @@ impl Session {
         if matches!(self.items.get(m.item), Some(Item::Eng(_))) {
             return; // English word kept as is
         }
-        if let (Some(t), Some(Item::Punct(p))) = (chosen, self.items.get_mut(m.item)) {
-            *p = t;
+        if let Some(t) = chosen {
+            if let Some(Item::Punct(p)) = self.items.get_mut(m.item) {
+                *p = t.clone();
+            }
+            // the automatic closing bracket follows the chosen opening one (or goes)
+            if self.auto_close == Some(m.item + 1) {
+                match closer_for(&t) {
+                    Some(close) => self.items[m.item + 1] = Item::Punct(close.to_string()),
+                    None => {
+                        self.items.remove(m.item + 1);
+                        self.pins_remove(m.item + 1);
+                    }
+                }
+            }
         }
-        if self.opts.commit_on_punct {
+        if self.opts.commit_on_punct && self.auto_close.is_none() {
             self.commit_all(eng);
         }
     }

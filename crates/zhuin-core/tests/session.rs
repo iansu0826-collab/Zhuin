@@ -85,6 +85,7 @@ fn ctrl_punctuation_follows_the_asus_table() {
     ];
     for (c, shift, want) in table {
         let (mut e, mut s) = (engine(), Session::new());
+        s.set_options(Options { auto_pair: false, ..Options::default() }); // the table itself
         assert!(s.would_handle_ctrl(*c, *shift), "{c} {shift}");
         assert!(ctrl(&mut s, &mut e, *c, *shift), "{c} {shift}");
         if *c == '[' || *c == ']' {
@@ -117,7 +118,7 @@ fn ctrl_punctuation_while_composing() {
 }
 
 fn half(s: &mut Session) {
-    s.set_options(Options { full_width: false, ..Options::default() });
+    s.set_options(Options { full_width: false, auto_pair: false, ..Options::default() });
 }
 
 #[test]
@@ -138,6 +139,7 @@ fn half_width_shift_symbols_are_left_to_the_application() {
 #[test]
 fn full_width_symbol_keys_are_typed_full_width() {
     let (mut e, mut s) = (engine(), Session::new()); // full width is the default
+    s.set_options(Options { auto_pair: false, ..Options::default() }); // one symbol per key here
     for (c, shift, want) in [('9', true, "（"), ('0', true, "）"), ('/', true, "？"), ('1', true, "！"),
                              (',', true, "＜"), ('[', false, "［"), (']', true, "｝"), ('=', false, "＝"),
                              ('\'', true, "＂"), ('`', true, "～"), ('2', true, "＠")] {
@@ -640,6 +642,7 @@ fn picks_persist_through_the_picks_file() {
 #[test]
 fn ctrl_bracket_opens_a_list_of_all_brackets_and_punctuation() {
     let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { auto_pair: false, ..Options::default() }); // the list itself
     assert!(s.ctrl_key(&mut e, '[', false));
     assert_eq!(s.title(), "標點符號");
     assert_eq!(s.preedit(), "「"); // the default is already there
@@ -1090,6 +1093,40 @@ fn deleted_user_words_disappear() {
     e.retain_user_words(&std::collections::HashSet::new()); // deleted from user_words.tsv
     let after: Vec<String> = e.convert(&reading, 5).iter().map(|c| c.text.clone()).collect();
     assert!(!after.contains(&"佳家".to_string()), "{after:?}");
+}
+
+#[test]
+fn brackets_are_closed_automatically() {
+    let (mut e, mut s) = (engine(), Session::new());
+    // Ctrl+[ : 「」 with the cursor inside; typing goes in between
+    ctrl(&mut s, &mut e, '[', false);
+    s.handle_key(&mut e, Key::Esc, false); // keep the default bracket
+    typ(&mut s, &mut e, "su3");
+    assert_eq!(s.preedit(), "「你」");
+    // typing the closing bracket steps over the automatic one
+    ctrl(&mut s, &mut e, ']', false);
+    typ(&mut s, &mut e, "cl3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "「你」好");
+    // Shift+9 (full width): （）
+    s.handle_key(&mut e, Key::Char('9'), true);
+    typ(&mut s, &mut e, "su3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "（你）");
+    // Backspace on an empty pair removes both
+    s.handle_key(&mut e, Key::Char('9'), true);
+    s.handle_key(&mut e, Key::Backspace, false);
+    assert!(!s.is_composing());
+    // choosing another bracket from the list changes the closing one too
+    ctrl(&mut s, &mut e, '[', false);
+    let i = s.page_candidates().iter().position(|(_, t)| t == "《").unwrap();
+    s.select_row(&mut e, i);
+    assert_eq!(s.preedit(), "《》");
+    s.reset();
+    // switched off
+    s.set_options(Options { auto_pair: false, ..Options::default() });
+    s.handle_key(&mut e, Key::Char('9'), true);
+    assert_eq!(s.take_commit(), "（");
 }
 
 #[test]

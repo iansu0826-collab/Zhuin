@@ -950,9 +950,9 @@ mod tests {
             assert_eq!(zhuin_session_grid_cols(s), 6);
             zhuin_session_key(s, ZHUIN_KEY_TAB, 0);
             assert!(CStr::from_ptr(zhuin_session_title(s)).to_str().unwrap().starts_with("括號"));
-            assert_eq!(zhuin_session_select_row(s, 0), 1); // mouse click on 「
+            assert_eq!(zhuin_session_select_row(s, 1), 1); // mouse click on 」 (「 would open a pair)
             assert_eq!(zhuin_session_choosing(s), 0);
-            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "「");
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "」");
             assert_eq!(zhuin_session_select_row(s, 0), 0); // nothing open any more
             // picking a word candidate is remembered in picks.tsv
             type_keys(s, "g4");
