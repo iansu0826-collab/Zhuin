@@ -60,6 +60,8 @@ pub struct Options {
     pub assoc: bool,
     /// Typing an opening bracket also adds the closing one, with the cursor between them.
     pub auto_pair: bool,
+    /// Show and type Simplified Chinese (converted from the Traditional result).
+    pub simplified: bool,
 }
 
 impl Default for Options {
@@ -76,6 +78,7 @@ impl Default for Options {
             numbers: true,
             assoc: true,
             auto_pair: true,
+            simplified: false,
         }
     }
 }
@@ -643,6 +646,15 @@ impl Session {
         self.view.as_ref().map_or(0, |v| v.cursor_u16)
     }
 
+    /// Text as shown and typed: Simplified Chinese when that option is on.
+    fn shown(&self, text: &str) -> String {
+        if self.opts.simplified {
+            crate::t2s::to_simplified(text)
+        } else {
+            text.to_string()
+        }
+    }
+
     fn per_page(&self) -> usize {
         self.opts.per_page.min(self.opts.select_keys.len()).max(1)
     }
@@ -696,7 +708,7 @@ impl Session {
                 .skip(a.page * pp)
                 .take(pp)
                 .enumerate()
-                .map(|(i, t)| (self.opts.select_keys[i], t.clone()))
+                .map(|(i, t)| (self.opts.select_keys[i], self.shown(t)))
                 .collect();
         }
         let Some(ch) = &self.choosing else { return Vec::new() };
@@ -710,7 +722,7 @@ impl Session {
                 .skip(ch.page * ps)
                 .take(ps)
                 .enumerate()
-                .map(|(i, c)| (if i / cols == row { self.opts.select_keys[i % cols] } else { ' ' }, c.text.clone()))
+                .map(|(i, c)| (if i / cols == row { self.opts.select_keys[i % cols] } else { ' ' }, self.shown(&c.text)))
                 .collect();
         }
         ch.cands
@@ -718,7 +730,7 @@ impl Session {
             .skip(ch.page * pp)
             .take(pp)
             .enumerate()
-            .map(|(i, c)| (self.opts.select_keys[i], c.text.clone()))
+            .map(|(i, c)| (self.opts.select_keys[i], self.shown(&c.text)))
             .collect()
     }
     /// Highlighted row within the current page.
@@ -1078,7 +1090,8 @@ impl Session {
         let Some(a) = self.assoc.take() else { return };
         let Some(text) = a.cands.get(idx) else { return };
         eng.record_pick(text);
-        self.commit.push_str(text);
+        let typed = self.shown(text);
+        self.commit.push_str(&typed);
         self.assoc_from = Some(text.clone()); // and offer what follows it
     }
 
@@ -2093,6 +2106,7 @@ impl Session {
                 }
             }
         }
+        let (before, after) = (self.shown(&before), self.shown(&after));
         let pend = keys_to_bopomofo(&self.pending);
         let cursor_u16 = before.encode_utf16().count() + pend.encode_utf16().count();
         View { text: format!("{before}{pend}{after}"), cursor_u16, runs }

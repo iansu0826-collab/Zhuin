@@ -193,7 +193,33 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    10
+    11
+}
+
+/// Switch a session option by name: "auto_pair", "simplified", "numbers", "assoc", "emoji",
+/// "mixed_english". Returns 1 if the name is known.
+///
+/// # Safety
+/// `s` must be valid and `name` a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *const c_char, on: i32) -> i32 {
+    guard(0, || {
+        let (Some(s), Some(name)) = (sess(s), cstr(name)) else { return 0 };
+        let mut o = s.session.options().clone();
+        let on = on != 0;
+        match name {
+            "auto_pair" => o.auto_pair = on,
+            "simplified" => o.simplified = on,
+            "numbers" => o.numbers = on,
+            "assoc" => o.assoc = on,
+            "emoji" => o.emoji = on,
+            "mixed_english" => o.mixed_english = on,
+            _ => return 0,
+        }
+        s.session.set_options(o);
+        s.sync();
+        1
+    })
 }
 
 /// Forget what was learned (`picks`: pick counts and single-character defaults; `sentences`:

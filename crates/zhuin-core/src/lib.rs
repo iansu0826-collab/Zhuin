@@ -10,6 +10,7 @@ pub mod lexicon;
 pub mod lm;
 pub mod model;
 pub mod session;
+pub mod t2s;
 pub mod train;
 
 pub use bopomofo::Syllable;

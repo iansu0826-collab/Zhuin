@@ -1130,6 +1130,26 @@ fn brackets_are_closed_automatically() {
 }
 
 #[test]
+fn simplified_output() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { simplified: true, ..Options::default() });
+    typ(&mut s, &mut e, "rup wu0 ");
+    s.handle_key(&mut e, Key::Down, false);
+    s.handle_key(&mut e, Key::Esc, false);
+    typ(&mut s, &mut e, "u.3");
+    s.handle_key(&mut e, Key::Enter, false);
+    let out = s.take_commit();
+    assert!(out.starts_with("今天"), "{out}");
+    assert!(!out.contains('個'));
+    typ(&mut s, &mut e, "w96j0 "); // 台灣
+    assert_eq!(s.preedit(), "台湾");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "台湾");
+    // a character that differs: 臺 / 台 -> 台, 說 -> 说
+    assert_eq!(zhuin_core::t2s::to_simplified("說臺灣"), "说台湾");
+}
+
+#[test]
 fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English

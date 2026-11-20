@@ -1,0 +1,5 @@
+These conversion tables (TWVariantsRevPhrases.txt, TWVariantsRev.txt, TSPhrases.txt,
+TSCharacters.txt) are from OpenCC, Open Chinese Convert (https://github.com/BYVoid/OpenCC),
+Copyright (C) 2010-2024 Carbo Kuo and contributors, licensed under the Apache License,
+Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0). They are used unmodified, as the
+Taiwan-standard Traditional to Simplified chain of OpenCC's tw2s configuration.
