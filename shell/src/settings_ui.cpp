@@ -404,12 +404,12 @@ float SettingsUI::Measure(const std::wstring& s, IDWriteTextFormat* fmt) const {
 
 void SettingsUI::Layout() {
   if (pages_.empty() || !bodyFmt_) return;
-  const float body = kBodySize * ts_, small = kSmallSize * ts_;
+  const float body = kBodySize * ts_, smallSz = kSmallSize * ts_;
   navW_ = std::round(200 + 50 * ts_);
   navItemH_ = std::round(std::max(40.0f, body * 2.6f));
   navTop_ = std::round(kAppSize * ts_ * 1.6f + 44);
   itemsTop_ = std::round(20 + kTitleSize * ts_ * 1.6f + 16);
-  const float lineBody = std::round(body * 1.55f), lineSmall = std::round(small * 1.5f);
+  const float lineBody = std::round(body * 1.55f), lineSmall = std::round(smallSz * 1.5f);
   const float cardPlain = std::max(52.0f, lineBody + 28), cardDesc = std::max(68.0f, lineBody + lineSmall + 26);
   const float controlH = std::max(32.0f, std::round(body * 2.1f));
 
