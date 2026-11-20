@@ -38,7 +38,8 @@ ZhuinSettings LoadSettings() {
   s.fontSize = GetInt(L"FontSize", s.fontSize, path);
   s.numbers = GetInt(L"Numbers", 1, path) != 0;
   s.lightTone = GetInt(L"LightTone", 1, path) != 0;
-  s.assoc = GetInt(L"Assoc", 1, path) != 0;
+  // "Associations" (not the old "Assoc", saved as 1 by earlier versions): off unless switched on again.
+  s.assoc = GetInt(L"Associations", 0, path) != 0;
   s.autoPair = GetInt(L"AutoPair", 1, path) != 0;
   s.simplified = GetInt(L"Simplified", 0, path) != 0;
   s.appModes = GetInt(L"AppModes", 1, path) != 0;
@@ -84,7 +85,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"FontSize", s.fontSize);
   putInt(L"Numbers", s.numbers);
   putInt(L"LightTone", s.lightTone);
-  putInt(L"Assoc", s.assoc);
+  putInt(L"Associations", s.assoc);
   putInt(L"AutoPair", s.autoPair);
   putInt(L"Simplified", s.simplified);
   putInt(L"AppModes", s.appModes);

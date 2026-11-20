@@ -399,7 +399,7 @@ void SettingsUI::BuildPages() {
                     {toggle(L"中英混打", L"拼不成注音的字母自動變成英文，例如 iPhone、hello", &ZhuinSettings::mixedEnglish),
                      toggle(L"數字鍵自動判斷", L"2025、單按 3、5＋Enter 等輸出數字", &ZhuinSettings::numbers),
                      toggle(L"輕聲字可用本調輸入", L"「這個」打成 ㄓㄜˋ ㄍㄜˋ 也能選對", &ZhuinSettings::lightTone),
-                     toggle(L"聯想詞", L"送出後列出常接在後面的詞，用 Shift＋選字鍵選取", &ZhuinSettings::assoc),
+                     toggle(L"聯想詞", L"送出後列出常接在後面的詞，用 Shift＋選字鍵選取（預設關閉）", &ZhuinSettings::assoc),
                      toggle(L"Emoji 候選", L"候選清單中出現相關的 Emoji", &ZhuinSettings::emoji),
                      toggle(L"輸出簡體字", L"照常打注音、看繁體候選，送出時轉成簡體；工作列的中／英選單也能切換", &ZhuinSettings::simplified)}});
 

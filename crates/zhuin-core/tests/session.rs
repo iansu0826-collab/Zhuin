@@ -922,6 +922,7 @@ fn forgetting_a_candidate_clears_its_learning() {
 #[test]
 fn associated_phrases_after_a_commit() {
     let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { assoc: true, ..Options::default() }); // off by default
     typ(&mut s, &mut e, "rup wu0 "); // 今天
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "今天");

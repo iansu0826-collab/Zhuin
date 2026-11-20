@@ -226,6 +226,103 @@ impl Lexicon {
         self.variants_done = self.entries.len();
     }
 
+    /// Like [`Lexicon::apply_word_counts`], but a single character's count is split over its
+    /// readings by how the character is used, instead of evenly. A text corpus does not say which
+    /// reading was meant, so an even split lets an archaic reading of a common character
+    /// (區 ㄍㄡ, 句 ㄍㄡ) outrank the characters really read that way (溝, 勾).
+    ///
+    /// Evidence comes from longer words: how often the character occurs with each reading inside
+    /// them (a word with several readings counts only for its `primary` one, 大家 ㄉㄚˋ ㄐㄧㄚ).
+    /// A character standing alone mostly has its primary reading, so another reading gets `beta`
+    /// times its in-word occurrences, a light-tone reading at least `light_floor` of the count
+    /// (的 ˙ㄉㄜ, 個 ˙ㄍㄜ), the primary reading the rest but at least `primary_floor`, and every
+    /// reading at least `min_share`, so that it stays in the candidate list.
+    pub fn apply_word_counts_by_reading_use(
+        &mut self,
+        counts: &HashMap<u32, f64>,
+        primary: &HashMap<String, Syllable>,
+        primary_words: &HashMap<String, Vec<Syllable>>,
+        beta: f64,
+        primary_floor: f64,
+        light_floor: f64,
+        min_share: f64,
+    ) {
+        // How often each (character, reading) occurs inside longer words.
+        let mut inside: HashMap<(char, u16), f64> = HashMap::new();
+        for (&w, &c) in counts {
+            let ids = &self.word_entries[w as usize];
+            let word = &self.strings[w as usize];
+            let chars: Vec<char> = word.chars().collect();
+            if ids.is_empty() || chars.len() < 2 {
+                continue;
+            }
+            let main = primary_words.get(word.as_str()).filter(|m| ids.iter().any(|&e| &self.entries[e as usize].reading == *m));
+            for &eid in ids {
+                let e = &self.entries[eid as usize];
+                let share = match main {
+                    Some(m) if ids.len() > 1 => {
+                        if &e.reading == m { 1.0 } else { 0.0 }
+                    }
+                    _ => 1.0 / ids.len() as f64,
+                };
+                for (ch, syl) in chars.iter().zip(&e.reading) {
+                    *inside.entry((*ch, syl.raw())).or_default() += c * share;
+                }
+            }
+        }
+        for (&w, &c) in counts {
+            let ids = self.word_entries[w as usize].clone();
+            if ids.is_empty() {
+                continue;
+            }
+            let word = &self.strings[w as usize];
+            let mut chars = word.chars();
+            let mut amounts = vec![c / ids.len() as f64; ids.len()];
+            if let (Some(ch), None, true) = (chars.next(), chars.next(), ids.len() > 1) {
+                let reading = |eid: u32| self.entries[eid as usize].reading[0];
+                let ev: Vec<f64> = ids.iter().map(|&eid| *inside.get(&(ch, reading(eid).raw())).unwrap_or(&0.0)).collect();
+                let total: f64 = ev.iter().sum();
+                let main = primary.get(word.as_str()).copied().filter(|&m| ids.iter().any(|&e| reading(e) == m));
+                if let Some(m) = main {
+                    let mut rest = c;
+                    for (i, &eid) in ids.iter().enumerate() {
+                        let r = reading(eid);
+                        if r == m {
+                            continue;
+                        }
+                        let mut a = (beta * ev[i]).min(c);
+                        if r.tone() == 5 {
+                            a = a.max(light_floor * c);
+                        }
+                        amounts[i] = a.max(min_share * c);
+                        rest -= amounts[i];
+                    }
+                    for (i, &eid) in ids.iter().enumerate() {
+                        if reading(eid) == m {
+                            amounts[i] = rest.max(primary_floor * c);
+                        }
+                    }
+                } else if total > 0.0 {
+                    for (i, &eid) in ids.iter().enumerate() {
+                        let mut share = ev[i] / total;
+                        if reading(eid).tone() == 5 {
+                            share = share.max(light_floor);
+                        }
+                        amounts[i] = c * share.max(min_share);
+                    }
+                }
+                let sum: f64 = amounts.iter().sum();
+                for a in amounts.iter_mut() {
+                    *a *= c / sum;
+                }
+            }
+            for (&eid, a) in ids.iter().zip(amounts) {
+                self.entries[eid as usize].count += a;
+            }
+        }
+        self.finalize();
+    }
+
     /// Add corpus counts to a word, split evenly over its readings.
     pub fn apply_word_counts(&mut self, counts: &HashMap<u32, f64>) {
         for (&w, &c) in counts {

@@ -125,7 +125,7 @@ const std::vector<HelpTopic> kTopics = {
     {kSpecial, L"聯想詞",
      L"聯想 接著 下一個詞 預測 自動完成 推薦 Shift 數字 suggestion predict",
      L"按 Enter 送出後，會列出常接在後面的詞（例如「謝謝」→ 你、您、大家），用 Shift＋選字鍵選取，可以一直接下去；"
-     L"直接繼續打字或按其他鍵就會關閉。可在設定「智慧輸入」關閉。"},
+     L"直接繼續打字或按其他鍵就會關閉。預設關閉，在設定「智慧輸入」開啟。"},
 
     // ---- words and learning
     {kWords, L"自訂詞彙",

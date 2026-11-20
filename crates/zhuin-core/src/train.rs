@@ -51,6 +51,24 @@ pub fn train_merge<R: BufRead>(
     merge: Option<&HashSet<String>>,
     list_only: Option<&HashSet<String>>,
 ) -> io::Result<Lm> {
+    train_ext(lex, corpus, prune, prior, &TrainExtra { merge, list_only, primary: None })
+}
+
+/// Optional training inputs (see [`train_merge`] and [`Lexicon::apply_word_counts_by_reading_use`]).
+#[derive(Default)]
+pub struct TrainExtra<'a> {
+    /// Words to find in runs of single-character tokens.
+    pub merge: Option<&'a HashSet<String>>,
+    /// Words offered in candidate lists but never counted.
+    pub list_only: Option<&'a HashSet<String>>,
+    /// Each character's (and multi-reading word's) most common reading: with it, a single
+    /// character's count is split over its readings by how it is used
+    /// (see `Lexicon::apply_word_counts_by_reading_use`).
+    pub primary: Option<&'a HashMap<String, Vec<crate::bopomofo::Syllable>>>,
+}
+
+pub fn train_ext<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune, prior: Option<&Prior>, extra: &TrainExtra) -> io::Result<Lm> {
+    let (merge, list_only) = (extra.merge, extra.list_only);
     let hidden: HashSet<u32> = list_only
         .map(|set| set.iter().filter_map(|w| lex.word_id(w)).filter(|&id| id > UNK).collect())
         .unwrap_or_default();
@@ -151,7 +169,14 @@ pub fn train_merge<R: BufRead>(
         }
     }
 
-    lex.apply_word_counts(&uni);
+    match extra.primary {
+        Some(primary) => {
+            let chars: HashMap<String, crate::bopomofo::Syllable> =
+                primary.iter().filter(|(_, r)| r.len() == 1).map(|(w, r)| (w.clone(), r[0])).collect();
+            lex.apply_word_counts_by_reading_use(&uni, &chars, primary, 0.2, 0.5, 0.25, 0.00001)
+        }
+        None => lex.apply_word_counts(&uni),
+    }
     if let Some(p) = prior {
         let mut by_id = vec![0f64; lex.num_words()];
         for (w, &f) in &p.freq {

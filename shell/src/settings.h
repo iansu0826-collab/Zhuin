@@ -19,7 +19,7 @@ struct ZhuinSettings {
   int fontSize = 14;                       // candidate window font size (pt)
   bool numbers = true;                     // number keys type digits where they cannot be Bopomofo
   bool lightTone = true;                   // light-tone syllables may be typed with the character's own tone
-  bool assoc = true;                       // associated phrases after a commit (Shift + select key)
+  bool assoc = false;                      // associated phrases after a commit (Shift + select key); off by default
   bool autoPair = true;                    // an opening bracket adds the closing one, cursor between
   bool simplified = false;                 // output Simplified Chinese characters
   bool appModes = true;                    // remember Chinese / English per program (terminals start in English)

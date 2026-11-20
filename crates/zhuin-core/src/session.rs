@@ -76,7 +76,7 @@ impl Default for Options {
             emoji: true,
             mixed_english: true,
             numbers: true,
-            assoc: true,
+            assoc: false, // off by default (switched on in the settings)
             auto_pair: true,
             simplified: false,
         }

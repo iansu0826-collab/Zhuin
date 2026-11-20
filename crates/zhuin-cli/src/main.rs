@@ -14,7 +14,7 @@ zhuin - Zhuyin conversion engine tools
 
 USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
-                [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--list-only <rare chars file>]
+                [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--list-only <rare chars file>] [--primary <char readings file>]
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
@@ -113,14 +113,23 @@ fn main() -> std::io::Result<()> {
                 eprintln!("list-only: {} words", set.len());
                 set
             });
-            let lm = train::train_merge(
-                &mut lex,
-                BufReader::with_capacity(1 << 20, reader),
-                prune,
-                prior.as_ref(),
-                merge.as_ref(),
-                list_only.as_ref(),
-            )?;
+            // --primary <file>: "word<TAB>reading" lines, the most common reading of each character
+            // (and word) that has several.
+            let primary: Option<std::collections::HashMap<String, Vec<zhuin_core::bopomofo::Syllable>>> = flag(rest, "--primary").map(|p| {
+                let text = std::fs::read_to_string(&p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+                let map: std::collections::HashMap<_, _> = text
+                    .lines()
+                    .filter_map(|l| {
+                        let (c, r) = l.split_once('\t')?;
+                        let syl = zhuin_core::bopomofo::parse_reading(r.trim());
+                        (syl.len() == c.chars().count()).then(|| (c.to_string(), syl))
+                    })
+                    .collect();
+                eprintln!("primary readings: {}", map.len());
+                map
+            });
+            let extra = train::TrainExtra { merge: merge.as_ref(), list_only: list_only.as_ref(), primary: primary.as_ref() };
+            let lm = train::train_ext(&mut lex, BufReader::with_capacity(1 << 20, reader), prune, prior.as_ref(), &extra)?;
             fs::create_dir_all(&out)?;
             lex.write_tsv(BufWriter::new(File::create(out.join("lexicon.tsv"))?))?;
             zhuin_core::model::write_bin(&lex, &lm, BufWriter::new(File::create(out.join("model.bin"))?))?;
