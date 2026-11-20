@@ -73,13 +73,17 @@ class SettingsUI {
   const std::wstring& ActionData() const { return actionData_; }
   // The "add a word" edit boxes on the current page (window coordinates); false if none.
   bool FormRects(Rect* word, Rect* reading) const;
+  // The help search box on the current page (window coordinates); false if none.
+  bool SearchRect(Rect* box) const;
+  void SetSearch(const std::wstring& query);  // filter the help topics
+  int HelpPage() const;
 
   int Page() const { return page_; }
   void SetPage(int page);
   int PageCount() const;
 
  private:
-  enum class Kind { Header, Toggle, Choice, Button, Info, Preview, Form };
+  enum class Kind { Header, Toggle, Choice, Button, Info, Preview, Form, Search, Help };
   struct Item {
     Kind kind;
     std::wstring title, desc;
@@ -90,6 +94,7 @@ class SettingsUI {
     Action action = Action::None;                      // Button, Form
     std::wstring button;                               // Button / Form label
     std::wstring data;                                 // e.g. the word a "delete" button removes
+    std::wstring tag;                                  // Help: its category, shown in search results
     bool danger = false;
     // geometry (DIPs, content coordinates: before scrolling)
     Rect card, control, edit1, edit2;
@@ -107,6 +112,7 @@ class SettingsUI {
   void Layout();
   Palette Colors() const;
   float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const;
+  float MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, float width) const;
   bool ItemFocusable(const Item& it) const;
   std::vector<int> Focusables() const;  // -1-n: navigation entries, >= 0: items of the page
   Action Activate(int item);
@@ -130,6 +136,7 @@ class SettingsUI {
   std::wstring version_, model_, userDir_;
   std::vector<UserWord> words_;
   size_t learnedPicks_ = 0, learnedSentences_ = 0;
+  std::wstring search_;
 
   IDWriteFactory* dwrite_ = nullptr;
   std::wstring iconFont_;
@@ -140,5 +147,6 @@ class SettingsUI {
   IDWriteTextFormat* headerFmt_ = nullptr;  // section headers
   IDWriteTextFormat* iconFmt_ = nullptr;    // navigation icons
   IDWriteTextFormat* iconSmallFmt_ = nullptr;
+  IDWriteTextFormat* wrapFmt_ = nullptr;    // help text, wrapped
   std::unique_ptr<CandidateWindow> sample_;  // draws the candidate window preview
 };

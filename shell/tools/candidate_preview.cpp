@@ -8,6 +8,7 @@
 #include <wincodec.h>
 #include "candidate_window.h"
 #include "settings_ui.h"
+#include "help.h"
 
 HINSTANCE g_hInst = nullptr;
 
@@ -183,6 +184,26 @@ int wmain(int argc, wchar_t** argv) {
       wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
       failed += ok ? 0 : 1;
     }
+  }
+  // Help: the page, a search, and how sample queries rank (printed to the log).
+  for (int theme : {1, 2}) {
+    SettingsUI ui;
+    if (!ui.Init()) break;
+    ui.Settings().theme = theme;
+    ui.SetSize(960, 680);
+    ui.SetPage(ui.HelpPage());
+    const wchar_t* name = theme == 1 ? L"help-light" : L"help-dark";
+    bool ok = SettingsPng(dir + L"\\settings-" + name + L".png", ui, 960, 680);
+    ui.SetSearch(L"希臘");
+    ok = ok && SettingsPng(dir + L"\\settings-" + name + L"-search.png", ui, 960, 680);
+    wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", name);
+    failed += ok ? 0 : 1;
+  }
+  for (const wchar_t* q : {L"希臘", L"grek", L"全形", L"刪詞", L"表情", L"emjoi", L"英打", L"ㄅㄆㄇ", L"字太小", L"怎麼打英文"}) {
+    std::wstring line = std::wstring(L"search ") + q + L" ->";
+    const auto found = SearchHelp(q);
+    for (size_t i = 0; i < found.size() && i < 3; ++i) line += std::wstring(L" [") + HelpTopics()[found[i]].title + L"]";
+    wprintf(L"%ls\n", line.c_str());
   }
   return failed;
 }

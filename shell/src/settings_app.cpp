@@ -110,11 +110,11 @@ ID2D1HwndRenderTarget* g_rt = nullptr;
 UINT g_dpi = 96;
 bool g_tracking = false;
 bool g_mica = false;               // the Mica backdrop is on (transparent client area)
-HWND g_editWord = nullptr, g_editReading = nullptr;
+HWND g_editWord = nullptr, g_editReading = nullptr, g_editSearch = nullptr;
 HFONT g_editFont = nullptr;
 HBRUSH g_editBrush = nullptr;
 COLORREF g_editBg = 0, g_editText = 0;
-RECT g_editRect[2] = {};
+RECT g_editRect[3] = {};
 
 float Dip(int px) { return px * 96.0f / static_cast<float>(g_dpi); }
 int Px(float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(g_dpi) / 96.0f)); }
@@ -192,19 +192,20 @@ void UpdateEditFont() {
   if (g_editFont) DeleteObject(g_editFont);
   g_editFont = CreateFontW(-Px(g_ui->BodySize()), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft JhengHei UI");
-  for (HWND e : {g_editWord, g_editReading})
+  for (HWND e : {g_editWord, g_editReading, g_editSearch})
     if (e) SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(g_editFont), TRUE);
 }
 
 // The edit boxes of the "add a word" card: child windows inside the frames drawn by SettingsUI.
 void PlaceEdits() {
-  SettingsUI::Rect a, b;
-  const bool show = g_ui->FormRects(&a, &b);
-  HWND edits[2] = {g_editWord, g_editReading};
-  const SettingsUI::Rect* rects[2] = {&a, &b};
-  for (int i = 0; i < 2; ++i) {
+  SettingsUI::Rect a, b, c;
+  const bool form = g_ui->FormRects(&a, &b), search = g_ui->SearchRect(&c);
+  HWND edits[3] = {g_editWord, g_editReading, g_editSearch};
+  const SettingsUI::Rect* rects[3] = {&a, &b, &c};
+  const bool shown[3] = {form, form, search};
+  for (int i = 0; i < 3; ++i) {
     if (!edits[i]) continue;
-    if (!show) {
+    if (!shown[i]) {
       ShowWindow(edits[i], SW_HIDE);
       continue;
     }
@@ -222,7 +223,7 @@ void Save(HWND hwnd) {
   if (!SaveSettings(g_ui->Settings())) MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);
   ApplyTheme(hwnd);
   ApplyBackdrop(hwnd);
-  for (HWND e : {g_editWord, g_editReading})
+  for (HWND e : {g_editWord, g_editReading, g_editSearch})
     if (e) InvalidateRect(e, nullptr, TRUE);  // colours may have changed
 }
 
@@ -422,12 +423,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_dpi = WindowDpi(hwnd);
       ApplyTheme(hwnd);
       ApplyBackdrop(hwnd);
-      for (HWND* e : {&g_editWord, &g_editReading}) {
+      for (HWND* e : {&g_editWord, &g_editReading, &g_editSearch}) {
         *e = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, nullptr,
                              g_hInst, nullptr);
       }
       SendMessageW(g_editWord, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"詞，例如：班詞"));
       SendMessageW(g_editReading, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"注音（可省略），例如：ㄅㄢ ㄘˊ 或 1j0 h6"));
+      SendMessageW(g_editSearch, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"搜尋說明，例如：全形、希臘字母、刪除詞、emoji"));
+      SendMessageW(g_editSearch, EM_LIMITTEXT, 60, 0);
       SendMessageW(g_editWord, EM_LIMITTEXT, 16, 0);
       SendMessageW(g_editReading, EM_LIMITTEXT, 120, 0);
       UpdateEditFont();
@@ -448,6 +451,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       SetBkColor(dc, bg);
       return reinterpret_cast<LRESULT>(g_editBrush);
     }
+    case WM_COMMAND:
+      if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == g_editSearch) {
+        g_ui->SetSearch(EditText(g_editSearch));  // results as you type
+        Redraw(hwnd);
+        return 0;
+      }
+      break;
     case WM_ACTIVATE:
       if (LOWORD(wp) != WA_INACTIVE && g_ui->RefreshTextScale()) {  // Windows text size changed meanwhile
         UpdateEditFont();
@@ -582,6 +592,25 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    // F1 anywhere: the help page, ready to search.
+    if (msg.message == WM_KEYDOWN && msg.wParam == VK_F1) {
+      g_ui->SetPage(g_ui->HelpPage());
+      Redraw(hwnd);
+      SetFocus(g_editSearch);
+      continue;
+    }
+    // In the search box: Esc clears it (then leaves it); Enter does nothing.
+    if (msg.message == WM_KEYDOWN && msg.hwnd == g_editSearch) {
+      if (msg.wParam == VK_ESCAPE) {
+        if (GetWindowTextLengthW(g_editSearch) > 0) SetWindowTextW(g_editSearch, L"");
+        else SetFocus(hwnd);
+        continue;
+      }
+      if (msg.wParam == VK_RETURN || msg.wParam == VK_TAB) {
+        if (msg.wParam == VK_TAB) SetFocus(hwnd);
+        continue;
+      }
+    }
     // In the edit boxes: Enter adds the word, Tab moves on, Esc goes back to the window.
     if (msg.message == WM_KEYDOWN && (msg.hwnd == g_editWord || msg.hwnd == g_editReading)) {
       if (msg.wParam == VK_RETURN) {

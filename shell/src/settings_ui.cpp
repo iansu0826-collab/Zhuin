@@ -7,6 +7,7 @@
 #include <cmath>
 
 #include "candidate_window.h"
+#include "help.h"
 
 namespace {
 const wchar_t kFont[] = L"Microsoft JhengHei UI";
@@ -95,6 +96,7 @@ void SettingsUI::ReleaseFormats() {
   Release(headerFmt_);
   Release(iconFmt_);
   Release(iconSmallFmt_);
+  Release(wrapFmt_);
 }
 
 bool SettingsUI::Init() {
@@ -137,7 +139,49 @@ bool SettingsUI::CreateFormats() {
          make(kFont, kSmallSize, DWRITE_FONT_WEIGHT_NORMAL, L, &smallFmt_) &&
          make(kFont, kHeaderSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, &headerFmt_) &&
          make(iconFont_.c_str(), kIconSize, DWRITE_FONT_WEIGHT_NORMAL, C, &iconFmt_) &&
-         make(iconFont_.c_str(), 12, DWRITE_FONT_WEIGHT_NORMAL, C, &iconSmallFmt_);
+         make(iconFont_.c_str(), 12, DWRITE_FONT_WEIGHT_NORMAL, C, &iconSmallFmt_) &&
+         make(kFont, kSmallSize + 1, DWRITE_FONT_WEIGHT_NORMAL, L, &wrapFmt_) &&
+         SUCCEEDED(wrapFmt_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)) &&
+         SUCCEEDED(wrapFmt_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)) &&
+         SUCCEEDED(wrapFmt_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, (kSmallSize + 1) * ts_ * 1.6f,
+                                            (kSmallSize + 1) * ts_ * 1.25f));
+}
+
+float SettingsUI::MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, float width) const {
+  IDWriteTextLayout* layout = nullptr;
+  float h = 0;
+  if (dwrite_ && SUCCEEDED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, std::max(width, 50.0f), 10000,
+                                                     &layout))) {
+    DWRITE_TEXT_METRICS m = {};
+    if (SUCCEEDED(layout->GetMetrics(&m))) h = m.height;
+    layout->Release();
+  }
+  return std::ceil(h);
+}
+
+int SettingsUI::HelpPage() const {
+  for (int i = 0; i < PageCount(); ++i)
+    if (pages_[i].name == L"說明") return i;
+  return 0;
+}
+
+void SettingsUI::SetSearch(const std::wstring& query) {
+  if (query == search_) return;
+  search_ = query;
+  BuildPages();
+  scroll_ = 0;
+  hoverItem_ = -1;
+  Layout();
+}
+
+bool SettingsUI::SearchRect(Rect* box) const {
+  for (const Item& it : pages_[page_].items) {
+    if (it.kind != Kind::Search) continue;
+    *box = it.edit1;
+    box->top -= scroll_, box->bottom -= scroll_;
+    return true;
+  }
+  return false;
 }
 
 bool SettingsUI::RefreshTextScale() {
@@ -383,6 +427,32 @@ void SettingsUI::BuildPages() {
   words.push_back(button(L"使用者資料夾", userDir_.empty() ? L"%APPDATA%\\Zhuin" : userDir_, L"開啟", Action::OpenFolder));
   pages_.push_back({L"\xE8F1", L"詞彙與學習", std::move(words)});
 
+  // Help: every topic by category, or the search results.
+  std::vector<Item> help;
+  help.push_back(Item{Kind::Search});
+  auto topic = [](const HelpTopic& t, bool withCategory) {
+    Item it{Kind::Help};
+    it.title = t.title;
+    it.desc = t.body;
+    if (withCategory) it.tag = t.category;
+    return it;
+  };
+  const auto& topics = HelpTopics();
+  if (search_.find_first_not_of(L" \x3000") == std::wstring::npos) {
+    for (const std::wstring& cat : HelpCategories()) {
+      help.push_back(header(cat));
+      for (const HelpTopic& t : topics)
+        if (cat == t.category) help.push_back(topic(t, false));
+    }
+  } else {
+    const std::vector<int> found = SearchHelp(search_);
+    help.push_back(header(L"搜尋結果（" + std::to_wstring(found.size()) + L" 項）"));
+    if (found.empty())
+      help.push_back(info(L"找不到符合的說明", L"換個說法試試，例如：全形、希臘字母、刪除詞、emoji、數字、聯想"));
+    for (int i : found) help.push_back(topic(topics[i], true));
+  }
+  pages_.push_back({L"\xE897", L"說明", std::move(help)});
+
   pages_.push_back({L"\xE946", L"關於",
                     {info(L"Zhuin 注音輸入法", version_.empty() ? L"版本資訊無法取得" : version_),
                      info(L"語言模型", model_.empty() ? L"找不到 model.bin" : model_),
@@ -430,6 +500,8 @@ void SettingsUI::Layout() {
       h = 26 + lineBody + lineSmall * lines;
     }
     if (it.kind == Kind::Form) h = cardDesc + controlH + 12;
+    if (it.kind == Kind::Search) h = controlH + 28;
+    if (it.kind == Kind::Help) h = 14 + lineBody + 6 + MeasureWrapped(it.desc, wrapFmt_, (x1 - 20) - (x0 + 20)) + 16;
     if (it.kind == Kind::Preview) {
       CandidateWindow::Style st;
       st.horizontal = s_.layout == 1;
@@ -464,6 +536,10 @@ void SettingsUI::Layout() {
         it.control = {x1 - 20 - bw, cy - controlH / 2, x1 - 20, cy + controlH / 2};
         break;
       }
+      case Kind::Search:
+        it.edit1 = {x0 + 52, cy - controlH / 2, x1 - 20, cy + controlH / 2};
+        it.control = {};
+        break;
       case Kind::Form: {
         // second row: [word] [reading] [add]
         const float top = y + cardDesc - 6, bw = std::max(96.0f, Measure(it.button, bodyFmt_) + 40);
@@ -582,6 +658,27 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
       rt->SetTransform(cur);
       continue;
     }
+    if (it.kind == Kind::Search) {
+      text(L"\xE721", iconFmt_, {c.left + 14, c.top, c.left + 44, c.bottom}, p.sub);  // magnifier
+      round(it.edit1, 4, p.control, p.controlA);
+      outline(it.edit1, 4, p.controlBorder, p.controlBorderA);
+      continue;
+    }
+    if (it.kind == Kind::Help) {
+      const float top = c.top + 14;
+      if (!it.tag.empty()) {
+        const float tw = Measure(it.tag, smallFmt_) + 16;
+        const Rect tagBox = {c.right - 20 - tw, top + 2, c.right - 20, top + lineBody - 2};
+        round(tagBox, 4, p.accent, 0.12f);
+        centered(it.tag, smallFmt_, tagBox, p.text);
+      }
+      text(it.title, headerFmt_, {tx, top, c.right - 20, top + lineBody}, p.text);
+      brush->SetColor(Color(p.text, 0.88f));
+      rt->DrawText(it.desc.c_str(), static_cast<UINT32>(it.desc.size()), wrapFmt_,
+                   D2D1::RectF(tx, top + lineBody + 6, c.right - 20, c.bottom), brush,
+                   static_cast<D2D1_DRAW_TEXT_OPTIONS>(0x4 /*colour font*/));
+      continue;
+    }
     if (it.kind == Kind::Info) {
       text(it.title, bodyFmt_, {tx, c.top + 12, c.right - 20, c.top + 12 + lineBody}, p.text);
       size_t start = 0;
@@ -679,7 +776,9 @@ bool SettingsUI::MouseMove(float x, float y) {
     const auto& items = pages_[page_].items;
     for (size_t i = 0; i < items.size(); ++i) {
       const Item& it = items[i];
-      if (it.kind == Kind::Header || it.kind == Kind::Info || it.kind == Kind::Preview) continue;
+      if (it.kind == Kind::Header || it.kind == Kind::Info || it.kind == Kind::Preview || it.kind == Kind::Search ||
+          it.kind == Kind::Help)
+        continue;
       const bool onControl = it.kind == Kind::Button || it.kind == Kind::Form;
       if (onControl ? it.control.Contains(x, cy) : it.card.Contains(x, cy)) item = static_cast<int>(i);
     }

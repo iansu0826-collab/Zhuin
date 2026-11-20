@@ -1,0 +1,276 @@
+#include "help.h"
+
+#include <algorithm>
+#include <cwctype>
+
+namespace {
+const wchar_t kBasic[] = L"基本輸入";
+const wchar_t kWindow[] = L"候選字視窗";
+const wchar_t kSymbols[] = L"標點與符號";
+const wchar_t kSpecial[] = L"特殊輸入";
+const wchar_t kWords[] = L"詞彙與學習";
+const wchar_t kSystem[] = L"安裝與系統";
+
+const std::vector<HelpTopic> kTopics = {
+    // ---- basic typing
+    {kBasic, L"打注音、整句自動選字",
+     L"注音 打字 輸入 大千 鍵盤 聲調 一聲 空白 整句 選字 自動 轉換 組字 typing input tone bopomofo zhuyin",
+     L"用大千鍵盤打注音，每個字打完按聲調鍵（3 ˇ、4 ˋ、6 ˊ、7 ˙），一聲按空白。\n"
+     L"打字時組字區會自動顯示整句最可能的結果（有底線），不需要每個字都選；打完按 Enter 送出。"},
+    {kBasic, L"修改選錯的字",
+     L"改字 換字 錯字 選錯 候選 候選字 清單 下 方向鍵 選字 candidate fix",
+     L"用 ← → 把游標移到選錯的字，按 ↓（或空白）打開候選清單，用數字鍵或滑鼠選取。\n"
+     L"只會替換游標所在的那個詞，其他字不變；選過的字詞會被記住，下次排在前面。"},
+    {kBasic, L"送出、取消與刪除",
+     L"Enter Esc Backspace Delete Home End 送出 取消 刪除 退格 清除 游標 移動 commit cancel",
+     L"Enter 送出整個組字區；Esc 取消。\n"
+     L"Backspace 先刪正在打的注音按鍵，再刪前一個字；Delete 刪游標後的字；← → Home End 在組字區內移動游標。"},
+    {kBasic, L"切換中文／英文",
+     L"Shift 中英 中文 英文 英數 模式 切換 工作列 switch english",
+     L"單按 Shift 切換中文／英文輸入；也可以點工作列右下角的「中／英」。"},
+    {kBasic, L"全形與半形",
+     L"全形 半形 全型 半型 Shift+空白 寬度 標點 fullwidth halfwidth",
+     L"Shift＋空白切換目前模式的全形／半形。中文與英數模式各自記住設定（預設：中文全形、英數半形），"
+     L"可在設定「一般」改預設值。中文模式的全形會影響標點與符號。"},
+    {kBasic, L"選字鍵與每頁候選字數",
+     L"選字鍵 asdf asdfghjkl 1234567890 每頁 數量 幾個 候選 select keys",
+     L"設定「一般」可以改選字鍵（123456789、1234567890 或 asdfghjkl）與每頁顯示幾個候選字。"},
+
+    // ---- candidate window
+    {kWindow, L"翻頁",
+     L"翻頁 下一頁 上一頁 滾輪 PageDown PageUp 箭頭 頁碼 scroll page",
+     L"候選清單中按 PageUp／PageDown、← → 或空白翻頁；也可以把滑鼠停在清單上滾動滾輪，或點底部的 ‹ ›。"},
+    {kWindow, L"展開成表格",
+     L"Tab 表格 展開 更多 同音字 一次 看更多 grid expand",
+     L"清單開著時按 Tab（或點頁碼旁的小箭頭）展開成 6 欄表格，一次看更多候選字。\n"
+     L"方向鍵移動，數字鍵選目前那一列，Tab 或 Esc 收回。"},
+    {kWindow, L"候選字右鍵選單",
+     L"右鍵 滑鼠右鍵 複製 加入自訂詞 固定 清除學習 選單 right click copy",
+     L"在候選字上按滑鼠右鍵：選用、加入自訂詞彙（固定優先）、清除學習紀錄、複製。按 Esc 回到清單。"},
+    {kWindow, L"排列方式、深色模式與字型大小",
+     L"橫式 直式 排列 深色 淺色 暗色 主題 外觀 字型 字級 字太小 字太大 dark light theme font",
+     L"設定「候選字視窗」可以改排列方式（直式／橫式）、外觀（跟隨 Windows／淺色／深色）與字型大小，"
+     L"頁面上方有即時預覽。"},
+    {kWindow, L"讀音、分隔線、標記與放大",
+     L"讀音 分隔線 分組 標記 自訂 圓點 放大 放大鏡 hover zoom",
+     L"清單上方顯示正在改的詞的讀音；詞、單字、Emoji、英文之間有分隔線；自訂詞標「自訂」，選過的詞有小圓點；"
+     L"滑鼠停在候選字上時，旁邊會放大顯示。每一項都可以在設定「候選字視窗」關閉。"},
+
+    // ---- punctuation and symbols
+    {kSymbols, L"Ctrl 快速標點",
+     L"Ctrl 標點 逗號 句號 頓號 分號 冒號 問號 驚嘆號 刪節號 破折號 華碩 punctuation comma period",
+     L"Ctrl＋,＝，　Ctrl＋.＝。　Ctrl＋'＝、　Ctrl＋;＝；\n"
+     L"Ctrl＋Shift＋:＝：　Ctrl＋Shift＋?＝？　Ctrl＋Shift＋!＝！　Ctrl＋Shift＋( )＝（）　Ctrl＋Shift＋_＝—\n"
+     L"與華碩智慧輸入法相同；可在設定「標點與全形」關閉。"},
+    {kSymbols, L"括號與標點清單",
+     L"括號 引號 書名號 Ctrl+[ Ctrl+] 「」 『』 《》 〈〉 （） 【】 bracket quote",
+     L"Ctrl＋[ 先放入「，同時列出所有開括號與中文標點可以替換；Ctrl＋] 是閉括號」；加 Shift 為『』。\n"
+     L"用數字鍵、↑↓＋Enter 或滑鼠選取；按 Esc 或繼續打字就保留預設的括號。"},
+    {kSymbols, L"符號選單（` 鍵）",
+     L"` 重音 波浪 符號 特殊符號 選單 數學 箭頭 圖形 序號 單位 貨幣 symbol menu",
+     L"按數字 1 左邊的 ` 鍵，先列出分類：常用標點、括號、數學、工程符號、希臘字母、上下標與分數、單位貨幣、"
+     L"箭頭、圖形、序號、注音符號、快捷文字。\n"
+     L"選分類後符號以表格顯示：方向鍵、數字鍵或滑鼠選取，Tab 換分類，Backspace 回到分類，再按一次 ` 關閉。"},
+    {kSymbols, L"希臘字母與工程符號",
+     L"希臘 字母 alpha beta gamma pi sigma omega greek α β γ π σ Ω 歐姆 微 µ 角度 積分 偏微分 微分 無限大 "
+     L"約等於 不等於 小於等於 工程 數學 物理 電學 上標 下標 平方 分數 math engineering",
+     L"` → 希臘字母：大小寫共 48 個（α β γ … Ω）。\n"
+     L"` → 工程符號：Ω ℧ µ ° ∠ ⊥ ∆ ∇ ∂ ∫ ∮ ∑ √ ∞ ≈ ≠ ≤ ≥ ± × ÷ ∈ ⊂ ∪ ∩ ∀ ∃ ℏ ℝ 等。\n"
+     L"` → 上下標與分數：⁰ ¹ ² ³ ₀ ₁ ₂ ½ ¼ ¾ 等。"},
+    {kSymbols, L"直接輸入注音符號與聲調",
+     L"注音符號 ㄅㄆㄇ ㄏㄏ 聲調 調號 ˇ ˋ ˊ ˙ 符號 ↑ 上 方向鍵 不轉換 raw",
+     L"組字中按 ↑：不轉換，直接送出打的注音（含聲調），例如 su3cl3 ＋ ↑ ＝ ㄋㄧˇㄏㄠˇ、cc ＋ ↑ ＝ ㄏㄏ。\n"
+     L"單獨的注音符號或聲調（ˉ ˊ ˇ ˋ ˙）：` → 注音符號。"},
+    {kSymbols, L"快捷文字",
+     L"快捷文字 常用語 片語 自訂符號 quick text phrase",
+     L"在使用者資料夾的 quick_text.tsv 每行寫一個項目（例如 【】 或常用句子），會出現在符號選單的「快捷文字」分類。"
+     L"修改後要重新開啟程式才會載入。"},
+
+    // ---- special input
+    {kSpecial, L"中英混打",
+     L"英文 英打 混打 中英 單字 hello iphone 大寫 Shift 自動 判斷 english mixed",
+     L"中文模式下可以直接打英文：拼不成注音的字母會自動變成英文（例如 hello）。英文後按空白輸出「單字＋空格」。\n"
+     L"按 Shift＋字母開始大寫單字（iPhone、eBay）；英文後面直接打中文時，按聲調鍵會切回中文（release對吧）。"
+     L"在英文上按 ↓ 可以改用注音解讀。可在設定「智慧輸入」關閉。"},
+    {kSpecial, L"輸入數字",
+     L"數字 號碼 年份 金額 價錢 電話 2025 3 4 6 數字鍵 number digit",
+     L"拼不成字的數字（2025、100、3.14）會自動變成數字；沒有注音時單按 3、4、6 是數字；"
+     L"注音數字鍵後按 Enter 或標點也會輸出數字（5＋Enter＝5）。\n"
+     L"能拼成字的（0＋空白＝安、94＝愛）仍是中文，在那個字上按 ↓ 可以改選數字。可在設定「智慧輸入」關閉。"},
+    {kSpecial, L"輕聲字",
+     L"輕聲 這個 本調 ˙ 的 了 嗎 桌子 light tone",
+     L"「這個」「桌子」等輕聲字，照本調打（ㄓㄜˋ ㄍㄜˋ）也能選對；打輕聲仍然最優先。可在設定「智慧輸入」關閉。"},
+    {kSpecial, L"Emoji",
+     L"emoji 表情 表情符號 顏文字 貼圖 笑臉 哈哈 讚 愛心 😀 👍",
+     L"候選清單第一頁會出現與詞語相關的 Emoji，例如「哈」→ 😂、「讚」→ 👍；選了會取代該詞。"
+     L"可在設定「智慧輸入」關閉。"},
+    {kSpecial, L"聯想詞",
+     L"聯想 接著 下一個詞 預測 自動完成 推薦 Shift 數字 suggestion predict",
+     L"按 Enter 送出後，會列出常接在後面的詞（例如「謝謝」→ 你、您、大家），用 Shift＋選字鍵選取，可以一直接下去；"
+     L"直接繼續打字或按其他鍵就會關閉。可在設定「智慧輸入」關閉。"},
+
+    // ---- words and learning
+    {kWords, L"自訂詞彙",
+     L"自訂詞 新增詞 加詞 造詞 人名 地名 專有名詞 公司 詞庫 刪除詞 刪詞 user words dictionary",
+     L"設定「詞彙與學習」→ 新增詞彙：輸入詞與注音（注音可留空，或打注音符號、大千按鍵如 su3cl3），按「加入」。"
+     L"清單中的詞可以刪除。\n也可以在候選字上按右鍵 →「加入自訂詞彙」。"},
+    {kWords, L"選字學習",
+     L"學習 記住 排序 習慣 順序 自動 調整 智慧 learn",
+     L"你選過的字詞會排在前面，送出的句子也會學習詞語的接續（例如「這個」常接「問題」）。"
+     L"設定「詞彙與學習」→「根據選字調整候選順序」可以關閉，關閉時不記錄也不套用。"},
+    {kWords, L"單字的預設選擇",
+     L"單字 預設 上次 記住 同音字 單打",
+     L"從清單選了某個字並送出後，下次單獨打同一個音時，預設就是那個字。"},
+    {kWords, L"清除學習紀錄",
+     L"清除 重設 歸零 忘記 刪除 學習 紀錄 選錯 reset clear",
+     L"設定「詞彙與學習」可以分別清除「選字紀錄」與「整句學習」。\n"
+     L"只想讓某一個詞不再優先：在候選字上按右鍵 →「清除學習紀錄」。"},
+    {kWords, L"備份與使用者資料",
+     L"資料夾 備份 還原 檔案 appdata 搬家 換電腦 設定檔 backup",
+     L"自訂詞彙、學習紀錄與設定都存在 %APPDATA%\\Zhuin（設定「詞彙與學習」→ 使用者資料夾 → 開啟）。"
+     L"複製這個資料夾就能備份，或搬到另一台電腦。"},
+
+    // ---- install and system
+    {kSystem, L"切換輸入法與設為預設",
+     L"Win+Space 切換 預設 輸入法 鍵盤 鍵盤清單 新增鍵盤 消失 不見 default keyboard",
+     L"按 Win＋Space 在輸入法之間切換。設定「一般」→「設為預設輸入法」讓新開的視窗預設使用 Zhuin；"
+     L"如果鍵盤清單裡沒有 Zhuin，按「加入鍵盤清單」。"},
+    {kSystem, L"工作列「中／英」",
+     L"工作列 中 英 圖示 指示 右鍵 選單 taskbar indicator",
+     L"左鍵：切換中文／英文。右鍵：切換中文標點、全形，或開啟編輯自訂詞彙與設定。"},
+    {kSystem, L"設定視窗",
+     L"設定 Mica 文字大小 字太小 背景 透明 深色 還原 預設值 即時 F1 settings",
+     L"所有設定改了立即生效；文字大小跟隨 Windows「協助工具 → 文字大小」；Windows 11 可使用 Mica 半透明背景"
+     L"（在「一般」可關閉）；「一般」→「還原預設值」回到初始設定。按 F1 隨時打開說明。"},
+    {kSystem, L"更新到新版",
+     L"更新 新版 下載 版本 升級 update upgrade download",
+     L"設定「關於」→ 下載頁面。下載新版 MSI 後雙擊安裝，會自動取代舊版，設定與學習紀錄都會保留；裝完請登出再登入。"},
+    {kSystem, L"解除安裝",
+     L"解除安裝 移除 刪除程式 卸載 uninstall remove",
+     L"開始功能表 Zhuin → Uninstall Zhuin、設定「關於」→ 解除安裝，或 Windows 設定 → 應用程式。"
+     L"使用者資料（自訂詞彙、學習紀錄）會保留。"},
+};
+
+// Lower case, full-width ASCII as half-width; spaces and most punctuation dropped.
+std::wstring Normalize(const std::wstring& s) {
+  std::wstring out;
+  for (wchar_t c : s) {
+    if (c >= 0xFF01 && c <= 0xFF5E) c = static_cast<wchar_t>(c - 0xFEE0);
+    if (c == L' ' || c == 0x3000 || c == L'\n' || c == L'\t') continue;
+    if (c == L',' || c == L'.' || c == L'?' || c == L'!' || c == L'"') continue;
+    if (c == L'，' || c == L'。' || c == L'、' || c == L'；' || c == L'：' || c == L'「' || c == L'」' || c == L'（' || c == L'）')
+      continue;
+    out += static_cast<wchar_t>(towlower(c));
+  }
+  return out;
+}
+
+std::vector<std::wstring> Words(const std::wstring& s) {
+  std::vector<std::wstring> out;
+  std::wstring cur;
+  for (wchar_t c : s + L" ") {
+    if (c == L' ' || c == 0x3000 || c == L'\n') {
+      if (!cur.empty()) out.push_back(cur);
+      cur.clear();
+    } else {
+      cur += c;
+    }
+  }
+  return out;
+}
+
+bool IsAsciiWord(const std::wstring& s) {
+  return !s.empty() && std::all_of(s.begin(), s.end(), [](wchar_t c) { return c < 0x80 && iswalnum(c); });
+}
+
+// Typing mistakes between two words: insertions, deletions, substitutions and swapped
+// neighbours (optimal string alignment distance).
+size_t EditDistance(const std::wstring& a, const std::wstring& b) {
+  const size_t n = a.size(), m = b.size();
+  std::vector<std::vector<size_t>> d(n + 1, std::vector<size_t>(m + 1));
+  for (size_t i = 0; i <= n; ++i) d[i][0] = i;
+  for (size_t j = 0; j <= m; ++j) d[0][j] = j;
+  for (size_t i = 1; i <= n; ++i) {
+    for (size_t j = 1; j <= m; ++j) {
+      d[i][j] = std::min({d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
+      if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) d[i][j] = std::min(d[i][j], d[i - 2][j - 2] + 1);
+    }
+  }
+  return d[n][m];
+}
+
+// How well one query word matches a topic.
+double ScoreWord(const HelpTopic& t, const std::wstring& raw) {
+  const std::wstring w = Normalize(raw);
+  if (w.empty()) return 0;
+  const std::wstring title = Normalize(t.title), keys = Normalize(t.keywords), body = Normalize(t.body);
+  const std::wstring cat = Normalize(t.category);
+  if (title.find(w) != std::wstring::npos) return title.rfind(w, 0) == 0 ? 130 : 100;
+  for (const std::wstring& k : Words(t.keywords))
+    if (Normalize(k) == w) return 95;  // a keyword exactly
+  if (keys.find(w) != std::wstring::npos) return 85;
+  if (cat.find(w) != std::wstring::npos) return 45;
+  if (body.find(w) != std::wstring::npos) return 40;
+  double score = 0;
+  // Typos in English words: "grek" -> greek, "emjoi" -> emoji.
+  if (IsAsciiWord(w) && w.size() >= 3) {
+    const size_t allowed = w.size() >= 6 ? 2 : 1;
+    for (const std::wstring& k : Words(std::wstring(t.keywords) + L" " + t.title)) {
+      std::wstring kn = Normalize(k);
+      if (!IsAsciiWord(kn) || kn.size() + 2 < w.size()) continue;
+      // also against the start of longer words ("emoj" for "emoji")
+      const bool close = EditDistance(w, kn) <= allowed ||
+                         (kn.size() > w.size() && EditDistance(w, kn.substr(0, w.size())) <= 1);
+      if (close) score = std::max(score, 60.0);
+    }
+  }
+  // Letters in common mean nothing for English words: only whole words or typos count.
+  if (IsAsciiWord(w)) return score;
+  // Characters in common, wherever they are ("刪詞" -> 自訂詞彙 / 刪除詞).
+  const std::wstring head = title + keys;
+  size_t inHead = 0, inBody = 0;
+  for (wchar_t c : w) {
+    if (head.find(c) != std::wstring::npos) ++inHead;
+    else if (body.find(c) != std::wstring::npos) ++inBody;
+  }
+  const double cover = static_cast<double>(inHead) / w.size(), coverAll = static_cast<double>(inHead + inBody) / w.size();
+  if (w.size() >= 2 && cover >= 0.5) score += 55 * cover;
+  else if (w.size() >= 2 && coverAll >= 0.6) score += 20 * coverAll;
+  // Two-character pieces in common.
+  for (size_t i = 0; i + 1 < w.size(); ++i) {
+    const std::wstring bi = w.substr(i, 2);
+    if (head.find(bi) != std::wstring::npos) score += 15;
+    else if (body.find(bi) != std::wstring::npos) score += 5;
+  }
+  return score;
+}
+}  // namespace
+
+const std::vector<HelpTopic>& HelpTopics() { return kTopics; }
+
+std::vector<std::wstring> HelpCategories() {
+  std::vector<std::wstring> out;
+  for (const HelpTopic& t : kTopics)
+    if (std::find(out.begin(), out.end(), t.category) == out.end()) out.push_back(t.category);
+  return out;
+}
+
+std::vector<int> SearchHelp(const std::wstring& query) {
+  const std::vector<std::wstring> words = Words(query);
+  std::vector<std::pair<double, int>> scored;
+  for (size_t i = 0; i < kTopics.size(); ++i) {
+    double total = 0;
+    bool all = true;
+    for (const std::wstring& w : words) {
+      const double s = ScoreWord(kTopics[i], w);
+      total += s;
+      if (s < 20) all = false;
+    }
+    // Every word should match a little; one strong match is enough for a single word.
+    if (!words.empty() && total >= 30 && (all || words.size() == 1)) scored.push_back({total, static_cast<int>(i)});
+  }
+  std::stable_sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+  std::vector<int> out;
+  for (const auto& s : scored) out.push_back(s.second);
+  return out;
+}
