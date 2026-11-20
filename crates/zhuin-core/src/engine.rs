@@ -433,6 +433,19 @@ impl Engine {
         }
         self.last_choice.get(&syl.raw()).map(|s| s.as_str())
     }
+    /// Forget what was learned about `text`: its pick count and any syllable for which it is the
+    /// remembered single-character choice. (Recorded so the files can replay it.)
+    pub fn forget(&mut self, text: &str) {
+        if self.picks.remove(text).is_some() {
+            self.unsaved_picks.push(format!("\t{text}")); // a line starting with TAB resets the count
+        }
+        let syls: Vec<u16> = self.last_choice.iter().filter(|(_, t)| t.as_str() == text).map(|(&k, _)| k).collect();
+        for k in syls {
+            self.last_choice.remove(&k);
+            self.unsaved_last_choice.push((k, String::new())); // an empty text removes the entry
+        }
+    }
+
     /// New last-choice records as `syllable<TAB>text` lines (syllable = packed number); marks them saved.
     pub fn take_unsaved_last_choices(&mut self) -> String {
         let mut out = String::new();
@@ -447,9 +460,13 @@ impl Engine {
         for line in r.lines() {
             let line = line?;
             if let Some((k, t)) = line.trim_end_matches(['\r', '\n']).split_once('\t') {
-                if let (Ok(k), false) = (k.parse::<u16>(), t.is_empty()) {
-                    self.last_choice.insert(k, t.to_string());
-                    n += 1;
+                if let Ok(k) = k.parse::<u16>() {
+                    if t.is_empty() {
+                        self.last_choice.remove(&k); // forgotten
+                    } else {
+                        self.last_choice.insert(k, t.to_string());
+                        n += 1;
+                    }
                 }
             }
         }
@@ -471,7 +488,9 @@ impl Engine {
         for line in r.lines() {
             let line = line?;
             let t = line.trim_end_matches(['\r', '\n']);
-            if !t.is_empty() {
+            if let Some(forgotten) = t.strip_prefix('\t') {
+                self.picks.remove(forgotten);
+            } else if !t.is_empty() {
                 *self.picks.entry(t.to_string()).or_default() += 1;
                 n += 1;
             }

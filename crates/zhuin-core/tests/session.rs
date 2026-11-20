@@ -830,6 +830,69 @@ fn digits_that_spell_a_syllable_offer_the_number_in_the_list() {
 }
 
 #[test]
+fn mouse_wheel_turns_pages() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { per_page: 2, ..Options::default() });
+    typ(&mut s, &mut e, "u4"); // ㄧˋ: several candidates
+    s.handle_key(&mut e, Key::Down, false);
+    assert!(s.page_count() > 1);
+    let first = s.page_candidates();
+    assert!(s.turn_page(&mut e, 1));
+    assert_eq!(s.page(), 1);
+    assert_ne!(s.page_candidates(), first);
+    assert!(s.turn_page(&mut e, -1));
+    assert_eq!(s.page(), 0);
+    s.reset();
+    assert!(!s.turn_page(&mut e, 1)); // nothing open
+}
+
+#[test]
+fn right_click_actions_on_a_candidate() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let labels = |s: &Session| s.page_candidates().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+    typ(&mut s, &mut e, "su3cl3"); // 你好
+    s.handle_key(&mut e, Key::Down, false);
+    let cands = labels(&s);
+    // copy: the text is handed out once, and the list comes back
+    assert!(s.open_candidate_menu(&mut e, 0));
+    assert_eq!(s.title(), format!("「{}」", cands[0]));
+    let actions = labels(&s);
+    assert_eq!(actions[0], "選用");
+    let copy = actions.iter().position(|a| a == "複製").unwrap();
+    s.select_row(&mut e, copy);
+    assert_eq!(s.take_clipboard().as_deref(), Some(cands[0].as_str()));
+    assert_eq!(s.take_clipboard(), None);
+    assert_eq!(labels(&s), cands); // back in the candidate list
+    // Esc goes back too
+    s.open_candidate_menu(&mut e, 0);
+    s.handle_key(&mut e, Key::Esc, false);
+    assert_eq!(labels(&s), cands);
+    // pin: chosen, and offered as a user word with the typed reading
+    s.open_candidate_menu(&mut e, 0);
+    let pin = labels(&s).iter().position(|a| a.starts_with("加入自訂詞彙")).expect("pin offered");
+    s.select_row(&mut e, pin);
+    let line = s.take_new_user_word().expect("user word line");
+    assert!(line.starts_with(&format!("{}\t", cands[0])), "{line}");
+    assert!(!s.is_choosing());
+}
+
+#[test]
+fn forgetting_a_candidate_clears_its_learning() {
+    let (mut e, mut s) = (engine(), Session::new());
+    e.record_pick("好");
+    e.record_pick("好");
+    assert_eq!(e.pick_count("好"), 2);
+    e.forget("好");
+    assert_eq!(e.pick_count("好"), 0);
+    // the files replay the forgetting
+    let picks = e.take_unsaved_picks();
+    let mut e2 = engine();
+    e2.load_picks(std::io::BufReader::new(picks.as_bytes())).unwrap();
+    assert_eq!(e2.pick_count("好"), 0);
+    let _ = &mut s;
+}
+
+#[test]
 fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English

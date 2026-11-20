@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 7
+#define ZHUIN_ABI_VERSION 8
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -93,6 +93,12 @@ uint32_t zhuin_session_candidate_selected(ZhuinSession*);
 int32_t zhuin_session_select_row(ZhuinSession*, uint32_t row);
 uint32_t zhuin_session_page(ZhuinSession*);
 uint32_t zhuin_session_page_count(ZhuinSession*);
+/* Next (delta > 0) / previous (delta < 0) page of the open list (mouse wheel, page arrows). */
+int32_t zhuin_session_turn_page(ZhuinSession*, int32_t delta);
+/* Right-click on row `row`: show that candidate's actions in the list. Returns 1 if opened. */
+int32_t zhuin_session_candidate_menu(ZhuinSession*, uint32_t row);
+/* Text the user just chose to copy (UTF-8), or "". */
+const char* zhuin_session_clipboard(ZhuinSession*);
 
 #ifdef __cplusplus
 }
