@@ -1,24 +1,24 @@
-# Zhuin 0.10.2 安裝檔
+# Zhuin 0.11.0 安裝檔
 
-**單一檔案下載**：到本儲存庫的 Releases 頁面（v0.10.2）下載 `Zhuin-0.10.2.msi`，直接雙擊安裝。
+**單一檔案下載**：到本儲存庫的 Releases 頁面（v0.11.0）下載 `Zhuin-0.11.0.msi`，直接雙擊安裝。
 
 以下是分割檔的下載方式（備用）。
 
-GitHub 單檔上限 100 MB，所以 `Zhuin-0.10.2.msi` 切成 3 份。
+GitHub 單檔上限 100 MB，所以 `Zhuin-0.11.0.msi` 切成 3 份。
 
 1. 分別點開下列三個檔案，按右上角的 **下載（Download raw file）** 按鈕，存到同一個資料夾：
-   - `Zhuin-0.10.2.msi.001`
-   - `Zhuin-0.10.2.msi.002`
-   - `Zhuin-0.10.2.msi.003`
+   - `Zhuin-0.11.0.msi.001`
+   - `Zhuin-0.11.0.msi.002`
+   - `Zhuin-0.11.0.msi.003`
 2. 在該資料夾開 **命令提示字元（cmd）**，合併：
 
-       copy /b Zhuin-0.10.2.msi.001+Zhuin-0.10.2.msi.002+Zhuin-0.10.2.msi.003 Zhuin-0.10.2.msi
+       copy /b Zhuin-0.11.0.msi.001+Zhuin-0.11.0.msi.002+Zhuin-0.11.0.msi.003 Zhuin-0.11.0.msi
 
-3. （建議）在 PowerShell 確認完整，結果應為 `A1F867B688EB46C110311BB2D6B3D171F29F6F65A29BE8F1DFB030D10FB63E16`：
+3. （建議）在 PowerShell 確認完整，結果應為 `5476CDD037DFF71957B22D7B11E19740484321DE11AA8D6D7B1170306FA942C1`：
 
-       Get-FileHash .\Zhuin-0.10.2.msi
+       Get-FileHash .\Zhuin-0.11.0.msi
 
-4. 雙擊 `Zhuin-0.10.2.msi` 安裝（會自動升級舊版，不需要關閉其他程式）。
+4. 雙擊 `Zhuin-0.11.0.msi` 安裝（會自動升級舊版，不需要關閉其他程式）。
 
 這個分支只放安裝檔，下載完可以在 GitHub 上刪除。
 
