@@ -2,7 +2,7 @@
 
 use crate::lexicon::{Lexicon, UNK};
 use crate::lm::{Lm, LmBuilder, Prune};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 
 fn is_cjk(c: char) -> bool {
@@ -34,6 +34,20 @@ pub fn train_with<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune) -> io:
 
 /// Like [`train_with`], optionally mixing in a word-frequency [`Prior`].
 pub fn train_full<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune, prior: Option<&Prior>) -> io::Result<Lm> {
+    train_merge(lex, corpus, prune, prior, None)
+}
+
+/// Like [`train_full`]; in a pre-segmented corpus, runs of single-character tokens (where the
+/// segmenter did not know a word) are searched for the words in `merge` (longest first), so
+/// words added to the lexicon after segmentation get their counts.
+pub fn train_merge<R: BufRead>(
+    lex: &mut Lexicon,
+    corpus: R,
+    prune: Prune,
+    prior: Option<&Prior>,
+    merge: Option<&HashSet<String>>,
+) -> io::Result<Lm> {
+    let merge_max = merge.map_or(0, |m| m.iter().map(|w| w.chars().count()).max().unwrap_or(0));
     let mut uni: HashMap<u32, f64> = HashMap::new();
     let mut builder = LmBuilder::new();
 
@@ -57,17 +71,55 @@ pub fn train_full<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune, prior:
             // clause; tokens missing from the lexicon are re-segmented by
             // maximum matching so their known sub-words still count.
             let mut toks: Vec<u32> = Vec::new();
+            let mut run: Vec<char> = Vec::new(); // single-character tokens in a row
+            let known = |lex: &Lexicon, t: &str| lex.word_id(t).filter(|&id| id > UNK && lex.has_entries(id));
+            let flush = |lex: &Lexicon, run: &mut Vec<char>, toks: &mut Vec<u32>| {
+                let mut i = 0;
+                while i < run.len() {
+                    let mut step = 1;
+                    if let Some(m) = merge {
+                        for len in (2..=merge_max.min(run.len() - i)).rev() {
+                            let w: String = run[i..i + len].iter().collect();
+                            if m.contains(&w) {
+                                if let Some(id) = known(lex, &w) {
+                                    toks.push(id);
+                                    step = len;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if step == 1 {
+                        let c = run[i].to_string();
+                        match known(lex, &c) {
+                            Some(id) => toks.push(id),
+                            None => toks.extend(lex.segment(&c)),
+                        }
+                    }
+                    i += step;
+                }
+                run.clear();
+            };
             for t in line.split_whitespace() {
+                let mut cs = t.chars();
+                if let (Some(c), None, true) = (cs.next(), cs.next(), merge.is_some()) {
+                    if is_cjk(c) {
+                        run.push(c);
+                        continue;
+                    }
+                }
+                flush(lex, &mut run, &mut toks);
                 if !t.chars().all(is_cjk) {
                     if !toks.is_empty() {
                         handle_clause(std::mem::take(&mut toks));
                     }
-                } else if let Some(id) = lex.word_id(t).filter(|&id| id > UNK && lex.has_entries(id)) {
+                } else if let Some(id) = known(lex, t) {
                     toks.push(id);
                 } else {
                     toks.extend(lex.segment(t));
                 }
             }
+            flush(lex, &mut run, &mut toks);
             if !toks.is_empty() {
                 handle_clause(toks);
             }

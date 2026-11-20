@@ -73,3 +73,24 @@ target/release/zhuin eval --model model --test data/regress/colloquial.tsv --ver
 ```
 
 CC-100 的授權：「不主張擁有權，使用須遵守 Common Crawl 使用條款」。模型只含詞與 n-gram 統計，不含原文，但散布前請自行確認。
+
+## 新詞發掘（v7）
+
+jieba 斷詞時關掉 HMM，不認得的詞會被切成一連串單字。`tools/newword` 在這些「連續單字」中統計 2–5 字的子字串，
+算出內部凝固度（最弱切分的 PMI）與左右鄰字的資訊熵；`tools/filter_new_words.py` 再篩選並用 pypinyin 標注音。
+
+```bash
+cargo build --release --manifest-path tools/newword/Cargo.toml
+tools/newword/target/release/newword data/build/corpus_all_seg.txt 100 > data/build/newword_cands.tsv   # 約 8 分鐘
+python3 tools/filter_new_words.py data/build/newword_cands.tsv --lexicon data/build/lexicon_ext.tsv > data/build/new_words.tsv
+cp data/build/lexicon_ext.tsv data/build/lexicon_v7.tsv
+awk -F'\t' '{print $1"\t"$2"\t1"}' data/build/new_words.tsv >> data/build/lexicon_v7.tsv
+# --merge：在連續單字中找出這些新詞（最長優先），讓它們得到語料計數；不需要重新斷詞
+target/release/zhuin train --lexicon data/build/lexicon_v7.tsv --corpus data/build/corpus_all_seg.txt \
+  --out model --prior data/build/prior.tsv --prior-weight 0.5 --trigram-min 3 --bigram-min 3 --ctx-min 3 \
+  --merge data/build/new_words.tsv
+```
+
+篩選條件（預設）：出現 ≥ 200 次、PMI ≥ 5、左右熵都 ≥ 2；繁體且經「繁→簡→臺灣繁」往返不變（擋掉語料中簡轉繁的錯字，如「密蘇裡」「幹擾」）；
+不含「的／了／著」；每個字都至少出現在詞庫 3 個多字詞中（擋掉異體字，如「硏究」）；3 字以上若是既有詞的片段（林匹克 ⊂ 奧林匹克）則剔除；
+不是更長候選詞的片段（更長的詞出現次數達 60% 以上）。

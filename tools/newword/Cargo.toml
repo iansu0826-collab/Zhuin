@@ -1,0 +1,10 @@
+[package]
+name = "newword"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone (not part of the main workspace).
+[workspace]
+
+[profile.release]
+opt-level = 3

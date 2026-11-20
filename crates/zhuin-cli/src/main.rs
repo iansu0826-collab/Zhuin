@@ -14,7 +14,7 @@ zhuin - Zhuyin conversion engine tools
 
 USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
-                [--prior <word freq file> [--prior-weight W]]
+                [--prior <word freq file> [--prior-weight W]] [--merge <new words file>]
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
@@ -97,7 +97,15 @@ fn main() -> std::io::Result<()> {
                 }
                 None => None,
             };
-            let lm = train::train_full(&mut lex, BufReader::with_capacity(1 << 20, reader), prune, prior.as_ref())?;
+            // --merge <words file>: words (first column) to find in runs of single characters.
+            let merge: Option<std::collections::HashSet<String>> = flag(rest, "--merge").map(|p| {
+                let text = std::fs::read_to_string(&p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+                let set: std::collections::HashSet<String> =
+                    text.lines().filter_map(|l| l.split('\t').next()).filter(|w| w.chars().count() >= 2).map(String::from).collect();
+                eprintln!("merge: {} words", set.len());
+                set
+            });
+            let lm = train::train_merge(&mut lex, BufReader::with_capacity(1 << 20, reader), prune, prior.as_ref(), merge.as_ref())?;
             fs::create_dir_all(&out)?;
             lex.write_tsv(BufWriter::new(File::create(out.join("lexicon.tsv"))?))?;
             zhuin_core::model::write_bin(&lex, &lm, BufWriter::new(File::create(out.join("model.bin"))?))?;
