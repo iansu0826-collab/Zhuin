@@ -109,7 +109,10 @@ void RetirePath(const std::wstring& path, bool dir) {
   }
 }
 
+// The installer passes "<folder>\." (a folder ending in a backslash before the closing quote
+// would escape the quote): drop the "." and the separators.
 std::wstring NoTrailingSlash(std::wstring p) {
+  if (p.size() >= 2 && p.back() == L'.' && (p[p.size() - 2] == L'\\' || p[p.size() - 2] == L'/')) p.pop_back();
   while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
   return p;
 }
@@ -832,7 +835,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   // Used by the installer (no window): /enable adds Zhuin to the keyboard list, /disable removes
   // it, /default also makes it the default input method.
-  if (cmd && wcsstr(cmd, L"/retire")) {  // installer: /retire "<Program Files\Zhuin>" "<new version folder>"
+  if (cmd && wcsstr(cmd, L"/retire")) {  // installer: /retire "<Program Files\Zhuin>\." "<new version folder>\."
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     int r = argv && argc >= 4 ? RetireOldVersions(argv[2], argv[3]) : 1;

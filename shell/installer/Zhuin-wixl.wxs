@@ -88,7 +88,7 @@
          in use are renamed and deleted at the next restart), so removing the old product finds
          nothing in use and does not ask to close programs. -->
     <CustomAction Id="RetireOld" Property="ZHUINSETTINGS" Execute="deferred" Impersonate="no" Return="ignore"
-                  ExeCommand="/retire &quot;[INSTALLFOLDER]&quot; &quot;[VERSIONDIR]&quot;" />
+                  ExeCommand="/retire &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot;" />
     <CustomAction Id="RegTip64" Property="REGSVR64" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="/s &quot;[X64DIR]zhuin_tip.dll&quot;" />
     <CustomAction Id="RegTip86" Property="REGSVR32" Execute="deferred" Impersonate="no" Return="check"

@@ -100,7 +100,7 @@
          use are renamed and deleted at the next restart), so removing the old product finds nothing in
          use and does not ask to close programs. -->
     <CustomAction Id="RetireOld" FileRef="SettingsExeFile" Execute="deferred" Impersonate="no" Return="ignore"
-                  ExeCommand="/retire &quot;[INSTALLFOLDER]&quot; &quot;[VERSIONDIR]&quot;" />
+                  ExeCommand="/retire &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot;" />
     <CustomAction Id="DisableForUser" FileRef="SettingsExeFile" ExeCommand="/disable" Return="ignore" />
 
     <InstallExecuteSequence>

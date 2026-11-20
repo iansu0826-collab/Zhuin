@@ -63,7 +63,9 @@ Start-Sleep -Seconds 600
   $inUse | Select-Object -First 5 | ForEach-Object { Write-Host "      $($_.Line)" }
   $held = @($inUse | Where-Object { $_.Line -match 'being held in use' })
   Check "no 'files in use' prompt during the upgrade ($($held.Count) files held)" ($held.Count -eq 0)
-  Check 'old version folder cleared (or scheduled for deletion)' (-not (Test-Path "$old\x64\zhuin_tip.dll"))
+  Check 'old engine DLL moved away although in use' (-not (Test-Path "$old\x64\zhuin_ffi.dll"))
+  Check 'old model moved away although in use' (-not (Test-Path "$old\model\model.bin"))
+  Write-Host "INFO  left in the old folder until restart: $((Get-ChildItem $old -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
   Check 'old version no longer registered' ((Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\InprocServer32").'(default)' -like "$dest\*")
   $engineOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'engine-check.ps1') -Dest $dest -UserFile (Join-Path $env:RUNNER_TEMP 'zhuin-user2.tsv') 2>&1
   $engineOut | ForEach-Object { Write-Host $_ }
