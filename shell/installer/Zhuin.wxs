@@ -85,11 +85,19 @@
     <CustomAction Id="UnregTip86" Directory="X86DIR" Execute="deferred" Impersonate="no" Return="ignore"
                   ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot; /s /u &quot;[X86DIR]zhuin_tip.dll&quot;" />
 
+    <!-- Add Zhuin to the installing user's keyboard list after installing; take it off on a real
+         uninstall. Immediate actions, so they run as that user. -->
+    <CustomAction Id="EnableForUser" FileRef="SettingsExeFile" ExeCommand="/enable" Return="ignore" />
+    <CustomAction Id="DisableForUser" FileRef="SettingsExeFile" ExeCommand="/disable" Return="ignore" />
+
     <InstallExecuteSequence>
+      <Custom Action="DisableForUser" Before="InstallInitialize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="EnableForUser" After="InstallFinalize" Condition="NOT REMOVE" />
       <Custom Action="RegTip64" After="InstallFiles" Condition="NOT REMOVE" />
       <Custom Action="RegTip86" After="RegTip64" Condition="NOT REMOVE" />
-      <Custom Action="UnregTip64" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
-      <Custom Action="UnregTip86" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot;" />
+      <!-- Not during an upgrade: the new version registers it again, and the IME stays in the keyboard list. -->
+      <Custom Action="UnregTip64" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="UnregTip86" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
   </Package>
 </Wix>

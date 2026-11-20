@@ -22,6 +22,12 @@ Check 'COM server registered (32-bit)' (Test-Path "HKLM:\SOFTWARE\WOW6432Node\Cl
 $tip = "HKLM:\SOFTWARE\Microsoft\CTF\TIP\$clsid\LanguageProfile\0x00000404\$profile"
 Check 'TSF language profile registered' (Test-Path $tip)
 
+# Informational: the installer adds Zhuin to the installing user's keyboard list (zhuin_settings /enable).
+function UserTips { (Get-WinUserLanguageList | ForEach-Object { $_.InputMethodTips }) -join ' ' }
+$tipId = "0404:$clsid$profile"
+Write-Host "INFO  user keyboard list after install: $(UserTips)"
+Write-Host "INFO  Zhuin in the user's keyboard list: $((UserTips) -match [regex]::Escape($tipId))"
+
 Write-Host '--- engine DLL via P/Invoke (separate process, so the DLL is released before uninstall)'
 $engineOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'engine-check.ps1') -Dest $dest -UserFile (Join-Path $env:RUNNER_TEMP 'zhuin-user.tsv') 2>&1
 $engineOut | ForEach-Object { Write-Host $_ }
@@ -33,6 +39,7 @@ Check "msiexec /x exit code ($($p.ExitCode))" ($p.ExitCode -eq 0 -or $p.ExitCode
 Check 'COM server unregistered' (-not (Test-Path "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid"))
 Check 'TSF profile removed' (-not (Test-Path $tip))
 Check 'install folder removed or emptied' (-not (Test-Path "$dest\x64\zhuin_tip.dll"))
+Write-Host "INFO  Zhuin in the user's keyboard list after uninstall: $((UserTips) -match [regex]::Escape($tipId))"
 
 if ($fail -gt 0) {
   Write-Host "`n$fail check(s) failed. Install log:"

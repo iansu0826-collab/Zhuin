@@ -91,6 +91,8 @@ MSI 會安裝到 `C:\Program Files\Zhuin\`（x64、x86、model 三個子資料�
 
 升級：版本號必須變大（`-Version`）；同一個 UpgradeCode 會自動取代舊版。
 
+安裝（含升級）完成後，會自動把「注音 (Zhuin)」加入安裝者的中文（臺灣）鍵盤清單；設定程式也有「加入鍵盤清單」與「設為預設輸入法」按鈕（後者等同「設定 > 時間與語言 > 輸入 > 進階鍵盤設定 > 覆寫預設輸入法」）。命令列：`zhuin_settings.exe /enable`、`/disable`、`/default`。
+
 解除安裝（任選一種，使用者資料 `%APPDATA%\Zhuin` 都會保留）：
 - 開始功能表 > Zhuin > 「解除安裝 Zhuin」（wixl 版名稱為 Uninstall Zhuin）
 - Zhuin 設定程式左下角的「解除安裝 Zhuin…」按鈕（會先確認）
