@@ -178,7 +178,11 @@ Add-Type -AssemblyName PresentationFramework
 `$w.Add_ContentRendered({ `$tb.Focus() | Out-Null })
 `$w.ShowDialog() | Out-Null
 "@ | Set-Content $helper -Encoding ASCII
-$wp = Start-Process powershell.exe -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$helper`"" -PassThru
+# A renamed copy of Windows PowerShell hosts the window: Zhuin starts powershell.exe in English
+# (terminals do), which is not what this test is about.
+$host2 = Join-Path $env:TEMP 'zhuinwpfhost.exe'
+Copy-Item "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" $host2 -Force
+$wp = Start-Process $host2 -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$helper`"" -PassThru
 $wh = [IntPtr]::Zero
 # [NullString]::Value: `$null would become an empty class name
 for ($i = 0; $i -lt 300 -and $wh -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $wh = [T]::FindWindow([NullString]::Value, 'ZhuinTypingTest') }
@@ -188,10 +192,6 @@ Check 'WPF window in the foreground' ([T]::Focus($wh))
 for ($i = 0; $i -lt 5 -and -not ([T]::Layout($wh)).EndsWith('0404'); $i++) { [T]::RequestChinese($wh); Start-Sleep -Seconds 1 }
 Write-Host "INFO  WPF keyboard layout: $([T]::Layout($wh))"
 Check 'WPF window uses a Traditional Chinese input method' (([T]::Layout($wh)).EndsWith('0404'))
-# The window belongs to powershell.exe, which Zhuin starts in English (terminals do): a lone
-# Shift switches to Chinese, as a person would.
-[T]::Tap(0x10)
-Start-Sleep -Milliseconds 300
 function WpfText { Start-Sleep -Milliseconds 700; if (Test-Path $state) { [IO.File]::ReadAllText($state) } else { '' } }
 Start-Sleep -Seconds 1
 [T]::Type($Keys)
@@ -199,6 +199,10 @@ Start-Sleep -Seconds 1
 $t1 = WpfText
 Write-Host "INFO  text: '$t1'"
 Check "WPF text box received '$Expect'" ($t1 -eq $Expect)
+$mods = (Get-Process -Id $wp.Id).Modules | Where-Object { $_.ModuleName -like 'zhuin_*' } | ForEach-Object { $_.ModuleName }
+Write-Host "INFO  Zhuin modules in the WPF process: $($mods -join ', ')"
+$modes = Join-Path $env:APPDATA 'Zhuin\app_modes.tsv'
+if (Test-Path $modes) { Write-Host "INFO  app_modes.tsv: $((Get-Content $modes) -join ' | ')" }
 
 # Ctrl+Alt+R reconverts the characters before the caret and opens the first word's list; Enter
 # takes the highlighted candidate, Enter again commits: unchanged, and no line break (a line
