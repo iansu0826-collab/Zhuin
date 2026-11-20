@@ -148,3 +148,4 @@ shell/installer/build-msi-linux.sh /tmp/winbuild /path/to/model 0.3.2 Zhuin-0.3.
 
 - 英文後面只有 2 個按鍵的一聲字（例如 hello 後打 ㄕㄨ）不會自動拆開，以免把英文單字的結尾誤拆；在英文上按 ↓ 可選拆開的選項。
 - 簡體輸出是逐字轉換（台灣→台湾、軟體→软体），不會換成大陸用詞（软件）。
+- 32 位元程式若位址空間零碎（最大連續可用空間小於約 700 MB），無法載入模型，Zhuin 在該程式中會變成普通鍵盤；64 位元程式沒有這個問題。量測見 [docs/RESOURCES.md](../docs/RESOURCES.md)。
