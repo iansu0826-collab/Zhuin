@@ -24,7 +24,7 @@ const MenuEntry kMenu[] = {
     {kMenuWidth, L"全形 (Shift+空白)"},
     {0, nullptr},
     {kMenuUserWords, L"編輯自訂詞彙…"},
-    {kMenuSettings, L"設定…（即將推出）"},  // placeholder until the detailed settings exist
+    {kMenuSettings, L"設定…"},  // opens zhuin_settings.exe
 };
 
 // Hidden window that owns the popup menu (TrackPopupMenu needs a window on this thread).
@@ -176,7 +176,6 @@ void LangBarButton::ShowContextMenu(POINT pt) {
     if ((m.id == kMenuChinese && owner_->IsChinese()) || (m.id == kMenuEnglish && !owner_->IsChinese()) ||
         (m.id == kMenuPunct && owner_->IsChinesePunct()) || (m.id == kMenuWidth && owner_->IsFullWidth()))
       flags |= MF_CHECKED;
-    if (m.id == kMenuSettings) flags |= MF_GRAYED;
     AppendMenuW(menu, flags, m.id, m.text);
   }
   HWND owner = MenuOwner();
@@ -199,7 +198,6 @@ STDMETHODIMP LangBarButton::InitMenu(ITfMenu* menu) {
     if ((m.id == kMenuChinese && owner_->IsChinese()) || (m.id == kMenuEnglish && !owner_->IsChinese()) ||
         (m.id == kMenuPunct && owner_->IsChinesePunct()) || (m.id == kMenuWidth && owner_->IsFullWidth()))
       flags |= TF_LBMENUF_CHECKED;
-    if (m.id == kMenuSettings) flags |= TF_LBMENUF_GRAYED;
     menu->AddMenuItem(m.id, flags, nullptr, nullptr, m.text, static_cast<ULONG>(wcslen(m.text)), nullptr);
   }
   return S_OK;
@@ -216,7 +214,7 @@ STDMETHODIMP LangBarButton::OnMenuSelect(UINT id) {
       break;
     case kMenuPunct: owner_->TogglePunct(); break;
     case kMenuWidth: owner_->ToggleFullWidth(); break;
-    case kMenuSettings: break;  // detailed settings: not implemented yet
+    case kMenuSettings: owner_->OpenSettings(); break;
     case kMenuUserWords: owner_->OpenUserWords(); break;
   }
   return S_OK;
