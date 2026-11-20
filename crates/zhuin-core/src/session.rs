@@ -129,6 +129,35 @@ struct PunctMenu {
     english_keys: Option<String>,
 }
 
+/// Actions offered by right-clicking a candidate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CandAction {
+    Use,
+    Pin,
+    Forget,
+    Copy,
+}
+
+impl CandAction {
+    fn label(self) -> &'static str {
+        match self {
+            CandAction::Use => "選用",
+            CandAction::Pin => "加入自訂詞彙（固定優先）",
+            CandAction::Forget => "清除學習紀錄",
+            CandAction::Copy => "複製",
+        }
+    }
+}
+
+/// The action list for one candidate; the candidate list it came from is kept to return to.
+#[derive(Debug)]
+struct CandMenu {
+    back: Choosing,
+    idx: usize,
+    actions: Vec<CandAction>,
+    sel: usize,
+}
+
 #[derive(Debug, Default)]
 struct SymbolMenu {
     cat: usize,
@@ -149,8 +178,13 @@ pub struct Session {
     cursor: usize,
     pins: Vec<Pin>,
     choosing: Option<Choosing>,
+    cand_menu: Option<CandMenu>,
     commit: String,
     view: Option<View>,
+    /// Text the user asked to copy (the shell puts it on the clipboard).
+    clipboard: Option<String>,
+    /// `word<TAB>reading` the user asked to add to the user word list.
+    new_user_word: Option<String>,
 }
 
 /// Chinese punctuation typed with Ctrl (+ Shift), matching ASUS Smart Input / Microsoft New Phonetic:
@@ -363,11 +397,14 @@ impl Session {
     }
     /// True while a candidate list or the symbol menu is open.
     pub fn is_choosing(&self) -> bool {
-        self.choosing.is_some() || self.symbols.is_some() || self.punct_menu.is_some()
+        self.choosing.is_some() || self.symbols.is_some() || self.punct_menu.is_some() || self.cand_menu.is_some()
     }
 
     /// Title of the open list (the symbol category), empty for ordinary candidates.
     pub fn title(&self) -> String {
+        if let Some(m) = &self.cand_menu {
+            return m.back.cands.get(m.idx).map_or(String::new(), |c| format!("「{}」", c.text.trim_end()));
+        }
         if let Some(m) = &self.punct_menu {
             return if matches!(self.items.get(m.item), Some(Item::Eng(_))) { "英文 / 注音".to_string() } else { "標點符號".to_string() };
         }
@@ -421,6 +458,9 @@ impl Session {
     /// Candidates on the current page as `(select key, text)`.
     pub fn page_candidates(&self) -> Vec<(char, String)> {
         let pp = self.per_page();
+        if let Some(m) = &self.cand_menu {
+            return m.actions.iter().take(pp).enumerate().map(|(i, a)| (self.opts.select_keys[i], a.label().to_string())).collect();
+        }
         if let Some(m) = &self.punct_menu {
             return m
                 .cands
@@ -453,6 +493,9 @@ impl Session {
     }
     /// Highlighted row within the current page.
     pub fn selected(&self) -> usize {
+        if let Some(m) = &self.cand_menu {
+            return m.sel;
+        }
         if let Some(m) = &self.punct_menu {
             return m.sel;
         }
@@ -462,6 +505,9 @@ impl Session {
         }
     }
     pub fn page(&self) -> usize {
+        if self.cand_menu.is_some() {
+            return 0;
+        }
         if let Some(m) = &self.punct_menu {
             return m.page;
         }
@@ -472,6 +518,9 @@ impl Session {
     }
     pub fn page_count(&self) -> usize {
         let pp = self.per_page();
+        if self.cand_menu.is_some() {
+            return 1;
+        }
         if let Some(m) = &self.punct_menu {
             return (m.cands.len() + pp - 1) / pp;
         }
@@ -488,6 +537,11 @@ impl Session {
         let pp = self.per_page();
         if row >= pp {
             return self.is_choosing();
+        }
+        if self.cand_menu.is_some() {
+            self.run_cand_action(eng, row);
+            self.refresh(eng);
+            return true;
         }
         if let Some(m) = &self.punct_menu {
             let chosen = m.cands.get(m.page * pp + row).cloned();
@@ -528,10 +582,123 @@ impl Session {
         self.cursor = 0;
         self.pins.clear();
         self.choosing = None;
+        self.cand_menu = None;
         self.symbols = None;
         self.punct_menu = None;
         self.eng_item = None;
         self.view = None;
+    }
+
+    /// Show the next (`delta` > 0) or previous page of the open list (mouse wheel, page arrows).
+    /// Returns true if a list was open.
+    pub fn turn_page(&mut self, eng: &mut Engine, delta: i32) -> bool {
+        if !self.is_choosing() {
+            return false;
+        }
+        if self.cand_menu.is_none() && delta != 0 {
+            self.handle_key(eng, if delta > 0 { Key::Right } else { Key::Left }, false);
+        }
+        true
+    }
+
+    /// Right-click on row `row` of the candidate list: open the actions for that candidate
+    /// (use it, pin it as a user word, forget what was learned about it, copy it). Esc returns
+    /// to the list. Returns true if the actions opened.
+    pub fn open_candidate_menu(&mut self, eng: &mut Engine, row: usize) -> bool {
+        let pp = self.per_page();
+        let Some(ch) = &self.choosing else { return false };
+        let idx = ch.page * pp + row;
+        let Some(c) = ch.cands.get(idx) else { return false };
+        let mut actions = vec![CandAction::Use];
+        if self.pin_reading(ch.first_item, c).is_some() {
+            actions.push(CandAction::Pin);
+        }
+        actions.extend([CandAction::Forget, CandAction::Copy]);
+        let back = self.choosing.take().unwrap();
+        self.cand_menu = Some(CandMenu { back, idx, actions, sel: 0 });
+        self.refresh(eng);
+        true
+    }
+
+    /// The reading to store a candidate as a user word: the syllables typed for it, when it is
+    /// a Chinese word with one character per syllable.
+    fn pin_reading(&self, first: usize, c: &Cand) -> Option<String> {
+        if c.english || c.text.chars().count() != c.len {
+            return None;
+        }
+        let is_han = |ch: char| matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
+        if !c.text.chars().all(is_han) {
+            return None;
+        }
+        let mut syl = Vec::new();
+        for i in first..first + c.len {
+            match self.items.get(i) {
+                Some(Item::Syl(k)) => syl.push(item_syllable(k)),
+                _ => return None,
+            }
+        }
+        Some(crate::bopomofo::format_reading(&syl))
+    }
+
+    fn run_cand_action(&mut self, eng: &mut Engine, row: usize) {
+        let Some(m) = self.cand_menu.take() else { return };
+        let Some(&action) = m.actions.get(row) else {
+            self.cand_menu = Some(m);
+            return;
+        };
+        let cand = m.back.cands[m.idx].clone();
+        match action {
+            CandAction::Use | CandAction::Pin => {
+                if action == CandAction::Pin {
+                    if let Some(reading) = self.pin_reading(m.back.first_item, &cand) {
+                        self.new_user_word = Some(format!("{}\t{}", cand.text, reading));
+                    }
+                }
+                self.choosing = Some(m.back);
+                self.select(eng, m.idx);
+            }
+            CandAction::Forget => {
+                eng.forget(&cand.text);
+                self.choosing = Some(m.back);
+            }
+            CandAction::Copy => {
+                self.clipboard = Some(cand.text.trim_end().to_string());
+                self.choosing = Some(m.back);
+            }
+        }
+    }
+
+    fn dispatch_cand_menu(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        let (n, sel) = {
+            let m = self.cand_menu.as_ref().unwrap();
+            (m.actions.len(), m.sel)
+        };
+        match key {
+            Key::Char(c) if !shift && self.opts.select_keys.contains(&c) => {
+                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+                if k < n {
+                    self.run_cand_action(eng, k);
+                }
+            }
+            Key::Enter => self.run_cand_action(eng, sel),
+            Key::Down => self.cand_menu.as_mut().unwrap().sel = (sel + 1) % n,
+            Key::Up => self.cand_menu.as_mut().unwrap().sel = (sel + n - 1) % n,
+            Key::Esc | Key::Left | Key::Backspace => {
+                let m = self.cand_menu.take().unwrap();
+                self.choosing = Some(m.back); // back to the candidate list
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// Text to put on the clipboard (from the candidate actions); clears it.
+    pub fn take_clipboard(&mut self) -> Option<String> {
+        self.clipboard.take()
+    }
+    /// A `word<TAB>reading` line to add to the user word list (from the candidate actions); clears it.
+    pub fn take_new_user_word(&mut self) -> Option<String> {
+        self.new_user_word.take()
     }
 
     /// Commit whatever is in the buffer (e.g. on focus loss).
@@ -545,7 +712,7 @@ impl Session {
     /// While composing every key is taken; when idle only keys that start
     /// Bopomofo input or type Chinese punctuation are.
     pub fn would_handle(&self, key: Key, shift: bool) -> bool {
-        if self.is_composing() || self.choosing.is_some() || self.symbols.is_some() || self.punct_menu.is_some() {
+        if self.is_composing() || self.is_choosing() {
             return true;
         }
         match key {
@@ -602,7 +769,9 @@ impl Session {
     /// application should handle it (any text in [`Session::take_commit`]
     /// must be inserted first).
     pub fn handle_key(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
-        let handled = if self.punct_menu.is_some() {
+        let handled = if self.cand_menu.is_some() {
+            self.dispatch_cand_menu(eng, key, shift)
+        } else if self.punct_menu.is_some() {
             self.dispatch_punct_menu(eng, key, shift)
         } else if self.symbols.is_some() {
             self.dispatch_symbols(eng, key, shift)

@@ -187,7 +187,7 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    7
+    8
 }
 
 // ---------------------------------------------------------------- sessions
@@ -216,10 +216,19 @@ pub struct ZhuinSession {
     cands: Vec<CString>,
     labels: Vec<CString>,
     title: CString,
+    /// Text to copy, set right after a "copy" action (empty otherwise).
+    clipboard: CString,
 }
 
 impl ZhuinSession {
     fn sync(&mut self) {
+        if let Some(line) = self.session.take_new_user_word() {
+            // SAFETY: the engine outlives its sessions (see zhuin_session_new).
+            if let Some(eng) = unsafe { self.engine.as_mut() } {
+                add_user_word_line(eng, &line);
+            }
+        }
+        self.clipboard = CString::new(self.session.take_clipboard().unwrap_or_default().replace('\0', "")).unwrap_or_default();
         self.preedit = CString::new(self.session.preedit().replace('\0', "")).unwrap_or_default();
         let page = self.session.page_candidates();
         self.cands = page.iter().map(|(_, t)| CString::new(t.as_str()).unwrap_or_default()).collect();
@@ -238,6 +247,17 @@ fn append(path: &std::path::Path, text: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(text.as_bytes());
     }
+}
+
+/// A word pinned from the candidate actions: append it to `user_words.tsv` (so it survives a
+/// restart and can be edited there) and load it now.
+fn add_user_word_line(eng: &mut ZhuinEngine, line: &str) {
+    if let Some(p) = eng.user_words.clone() {
+        let ends_with_newline = std::fs::read(&p).map_or(true, |b| b.is_empty() || b.ends_with(b"\n"));
+        let text = if ends_with_newline { format!("{line}\n") } else { format!("\n{line}\n") };
+        append(&p, &text);
+    }
+    let _ = eng.engine.load_user_words(BufReader::new(line.as_bytes()));
 }
 
 /// Append what the engine learned (n-grams, picks) to the user files.
@@ -286,6 +306,7 @@ pub unsafe extern "C" fn zhuin_session_new(e: *mut ZhuinEngine) -> *mut ZhuinSes
             cands: Vec::new(),
             labels: Vec::new(),
             title: CString::default(),
+            clipboard: CString::default(),
         }))
     })
 }
@@ -479,6 +500,48 @@ pub unsafe extern "C" fn zhuin_session_select_row(s: *mut ZhuinSession, row: u32
         s.sync();
         r as i32
     })
+}
+
+/// Show the next (`delta` > 0) or previous (`delta` < 0) page of the open list (mouse wheel,
+/// clickable page arrows). Returns 1 if a list was open.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_turn_page(s: *mut ZhuinSession, delta: i32) -> i32 {
+    guard(0, || {
+        let Some(s) = sess(s) else { return 0 };
+        let eng = &mut (*s.engine);
+        let r = s.session.turn_page(&mut eng.engine, delta);
+        s.sync();
+        r as i32
+    })
+}
+
+/// Right-click on row `row` of the candidate list: show that candidate's actions (use, pin as
+/// a user word, forget what was learned, copy) in the list. Returns 1 if they opened.
+/// After picking "copy", `zhuin_session_clipboard` holds the text.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_candidate_menu(s: *mut ZhuinSession, row: u32) -> i32 {
+    guard(0, || {
+        let Some(s) = sess(s) else { return 0 };
+        let eng = &mut (*s.engine);
+        let r = s.session.open_candidate_menu(&mut eng.engine, row as usize);
+        s.sync();
+        r as i32
+    })
+}
+
+/// Text the user just asked to copy (UTF-8), or "" — valid until the next session call.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_clipboard(s: *mut ZhuinSession) -> *const c_char {
+    sess(s).map_or(std::ptr::null(), |s| s.clipboard.as_ptr())
 }
 
 /// Would `zhuin_session_ctrl_key` consume this key? (No side effects.)
@@ -799,6 +862,27 @@ mod tests {
             assert_eq!(CStr::from_ptr(zhuin_session_preedit(s)).to_str().unwrap(), "愛台");
             zhuin_session_reset(s);
             assert_eq!(zhuin_session_composing(s), 0);
+
+            // Right-click actions: copy hands out the text once; pinning appends user_words.tsv.
+            type_keys(s, "su3cl3");
+            zhuin_session_key(s, ZHUIN_KEY_DOWN, 0);
+            let first = CStr::from_ptr(zhuin_session_candidate_text(s, 0)).to_str().unwrap().to_string();
+            assert_eq!(zhuin_session_candidate_menu(s, 0), 1);
+            let n = zhuin_session_candidate_count(s);
+            let label = |i: u32| CStr::from_ptr(zhuin_session_candidate_text(s, i)).to_str().unwrap().to_string();
+            let copy = (0..n).find(|&i| label(i) == "複製").unwrap();
+            zhuin_session_select_row(s, copy);
+            assert_eq!(CStr::from_ptr(zhuin_session_clipboard(s)).to_str().unwrap(), first);
+            zhuin_session_key(s, ZHUIN_KEY_ESC, 0); // close the list again
+            assert_eq!(CStr::from_ptr(zhuin_session_clipboard(s)).to_str().unwrap(), "");
+            zhuin_session_key(s, ZHUIN_KEY_DOWN, 0);
+            zhuin_session_candidate_menu(s, 0);
+            let pin = (0..zhuin_session_candidate_count(s)).find(|&i| label(i).starts_with("加入自訂詞彙")).unwrap();
+            zhuin_session_select_row(s, pin);
+            let words = std::fs::read_to_string(user.with_file_name("user_words.tsv")).unwrap();
+            assert!(words.contains(&format!("{first}\t")), "{words}");
+            assert_eq!(zhuin_session_turn_page(s, 1), 0); // no list open
+            zhuin_session_reset(s);
 
             zhuin_session_set_options(s, c"asd".as_ptr(), 3, 0, 1);
             type_keys(s, "g4");

@@ -169,7 +169,9 @@ void CandidateWindow::SetContent(const std::vector<std::pair<std::wstring, std::
   selected_ = selected;
   hover_ = -1;
   title_ = title;
-  footer_ = pages > 1 ? L"‹  " + std::to_wstring(page + 1) + L" / " + std::to_wstring(pages) + L"  ›" : std::wstring();
+  pages_ = pages;
+  hoverArrow_ = 0;
+  footer_ = pages > 1 ? std::to_wstring(page + 1) + L" / " + std::to_wstring(pages) : std::wstring();
 }
 
 float CandidateWindow::MeasureDip(const std::wstring& s, IDWriteTextFormat* fmt) const {
@@ -186,7 +188,7 @@ float CandidateWindow::MeasureDip(const std::wstring& s, IDWriteTextFormat* fmt)
 void CandidateWindow::LayoutDip() {
   const float f = fontPt_ * 96.0f / 72.0f;
   rowH_ = std::round(f * 1.75f);
-  const float smallH = std::round(f * 1.45f);
+  const float smallH = std::round(f * 1.5f);
   titleH_ = title_.empty() ? 0 : smallH;
   footerH_ = footer_.empty() ? 0 : smallH;
   labelW_ = f * 0.6f;
@@ -195,7 +197,7 @@ void CandidateWindow::LayoutDip() {
   for (const auto& t : texts_) textW = std::max(textW, MeasureDip(t, textFmt_));
   float w = kPad + kInset + labelW_ + kGap + textW + kRight + kPad;
   if (!title_.empty()) w = std::max(w, MeasureDip(title_, smallFmt_) + 32);
-  if (!footer_.empty()) w = std::max(w, MeasureDip(footer_, smallFmt_) + 32);
+  if (!footer_.empty()) w = std::max(w, MeasureDip(footer_, smallFmt_) + 4 * f);  // room for both arrows
   widthDip_ = std::ceil(std::max(w, stickyWidth_));
   rowsTop_ = kPad + titleH_;
   heightDip_ = std::ceil(kPad + titleH_ + rowH_ * static_cast<float>(keys_.size()) + footerH_ + kPad);
@@ -266,6 +268,19 @@ void CandidateWindow::Draw(ID2D1RenderTarget* rt, const Palette& p) {
     brush->SetColor(ColorF(p.label));
     rt->DrawText(footer_.c_str(), static_cast<UINT32>(footer_.size()), smallFmt_,
                  D2D1::RectF(kPad, top, W - kPad, top + footerH_), brush);
+    // Clickable page arrows at both ends of the footer.
+    const float aw = footerH_ * 1.3f;
+    const wchar_t* glyph[2] = {L"‹", L"›"};
+    const D2D1_RECT_F box[2] = {D2D1::RectF(kPad, top + 1, kPad + aw, top + footerH_ - 1),
+                                D2D1::RectF(W - kPad - aw, top + 1, W - kPad, top + footerH_ - 1)};
+    for (int k = 0; k < 2; ++k) {
+      if (hoverArrow_ == (k == 0 ? -1 : 1)) {
+        brush->SetColor(ColorF(p.hover, p.hoverAlpha * 2));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(box[k], 4, 4), brush);
+      }
+      brush->SetColor(ColorF(p.text));
+      rt->DrawText(glyph[k], 1, textFmt_, box[k], brush);
+    }
   }
   brush->Release();
 }
@@ -388,6 +403,29 @@ int CandidateWindow::RowAt(int yPx) const {
   return row < static_cast<int>(keys_.size()) ? row : -1;
 }
 
+int CandidateWindow::FooterAt(int xPx, int yPx) const {
+  if (footer_.empty() || !hwnd_) return 0;
+  RECT rc;
+  GetClientRect(hwnd_, &rc);
+  float x = static_cast<float>(xPx), y = static_cast<float>(yPx), w = static_cast<float>(rc.right);
+  float top, arrowW;
+  if (UsingD2D()) {
+    const float scale = 96.0f / static_cast<float>(dpi_);
+    x *= scale;
+    y *= scale;
+    w *= scale;
+    top = rowsTop_ + rowH_ * static_cast<float>(keys_.size());
+    arrowW = footerH_ * 1.3f + kPad;
+  } else {
+    top = static_cast<float>(1 + gdiRowH_ * (static_cast<int>(keys_.size()) + (title_.empty() ? 0 : 1)));
+    arrowW = w / 3;
+  }
+  if (y < top) return 0;
+  if (x < arrowW) return -1;
+  if (x > w - arrowW) return 1;
+  return 0;
+}
+
 // ---- GDI fallback ----
 
 void CandidateWindow::ShowGdi(const RECT& anchor) {
@@ -459,7 +497,7 @@ void CandidateWindow::PaintGdi(HDC target) {
     }
     line(keys_[i] + L"  " + texts_[i], sel ? p.selText : p.text, DT_LEFT);
   }
-  if (!footer_.empty()) line(footer_, p.label, DT_CENTER);
+  if (!footer_.empty()) line(L"‹     " + footer_ + L"     ›", p.label, DT_CENTER);
   SelectObject(dc, oldFont);
   BitBlt(target, 0, 0, client.right, client.bottom, dc, 0, 0, SRCCOPY);
   SelectObject(dc, oldBmp);
@@ -480,9 +518,12 @@ LRESULT CALLBACK CandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       return MA_NOACTIVATE;  // never take the focus away from the application
     case WM_MOUSEMOVE:
       if (self) {
-        int row = self->RowAt(static_cast<short>(HIWORD(lp)));
-        if (row != self->hover_) {
+        const int x = static_cast<short>(LOWORD(lp)), y = static_cast<short>(HIWORD(lp));
+        int row = self->RowAt(y);
+        int arrow = self->FooterAt(x, y);
+        if (row != self->hover_ || arrow != self->hoverArrow_) {
           self->hover_ = row;
+          self->hoverArrow_ = arrow;
           InvalidateRect(hwnd, nullptr, FALSE);
         }
         TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
@@ -490,15 +531,44 @@ LRESULT CALLBACK CandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
       }
       return 0;
     case WM_MOUSELEAVE:
-      if (self && self->hover_ != -1) {
+      if (self && (self->hover_ != -1 || self->hoverArrow_ != 0)) {
         self->hover_ = -1;
+        self->hoverArrow_ = 0;
         InvalidateRect(hwnd, nullptr, FALSE);
       }
       return 0;
     case WM_LBUTTONUP:
-      if (self && self->onPick_) {
+      if (self) {
+        const int x = static_cast<short>(LOWORD(lp)), y = static_cast<short>(HIWORD(lp));
+        int row = self->RowAt(y);
+        int arrow = self->FooterAt(x, y);
+        if (row >= 0 && self->onPick_) {
+          self->onPick_(row);
+        } else if (arrow != 0 && self->onPage_) {
+          self->onPage_(arrow);
+        }
+      }
+      return 0;
+    case WM_RBUTTONDOWN:
+      return 0;
+    case WM_RBUTTONUP:
+      if (self && self->onMenu_) {
         int row = self->RowAt(static_cast<short>(HIWORD(lp)));
-        if (row >= 0) self->onPick_(row);
+        if (row >= 0) self->onMenu_(row);
+      }
+      return 0;  // no system context menu
+    case WM_MOUSEWHEEL:
+      if (self && self->onPage_ && self->pages_ > 1) {
+        // Wheel down = next page. Touchpads send fractions of a notch: add them up.
+        self->wheelAccum_ += GET_WHEEL_DELTA_WPARAM(wp);
+        while (self->wheelAccum_ >= WHEEL_DELTA) {
+          self->wheelAccum_ -= WHEEL_DELTA;
+          self->onPage_(-1);
+        }
+        while (self->wheelAccum_ <= -WHEEL_DELTA) {
+          self->wheelAccum_ += WHEEL_DELTA;
+          self->onPage_(1);
+        }
       }
       return 0;
     case WM_ERASEBKGND:

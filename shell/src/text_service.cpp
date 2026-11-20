@@ -111,6 +111,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   engine_.SetFullWidth(fullWidthZh_);
   window_.SetFontSize(settings_.fontSize);
   window_.SetOnPick([this](int row) { OnPick(row); });
+  window_.SetOnPage([this](int delta) { OnPage(delta); });
+  window_.SetOnMenu([this](int row) { OnCandidateMenu(row); });
 
   ITfKeystrokeMgr* keyMgr = nullptr;
   if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&keyMgr)))) {
@@ -386,7 +388,27 @@ void TextService::CheckReload() {
 
 // -------------------------------------------------------------- rendering
 
+namespace {
+void CopyToClipboard(const std::wstring& text) {
+  if (!OpenClipboard(nullptr)) return;
+  EmptyClipboard();
+  size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+  if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+    if (void* p = GlobalLock(mem)) {
+      memcpy(p, text.c_str(), bytes);
+      GlobalUnlock(mem);
+      if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+    } else {
+      GlobalFree(mem);
+    }
+  }
+  CloseClipboard();
+}
+}  // namespace
+
 void TextService::ApplyResult(ITfContext* ctx) {
+  std::wstring clip = engine_.Clipboard();  // "copy" from a candidate's right-click actions
+  if (!clip.empty()) CopyToClipboard(clip);
   std::wstring commit = engine_.TakeCommit();
   bool composing = engine_.Composing();
 
@@ -442,6 +464,14 @@ void TextService::OnPick(int row) {
   ApplyResult(ctx);
   asyncEdit_ = false;
   ctx->Release();
+}
+
+void TextService::OnPage(int delta) {
+  if (engine_.TurnPage(delta)) UpdateCandidates();  // only the list changes
+}
+
+void TextService::OnCandidateMenu(int row) {
+  if (engine_.CandidateMenu(static_cast<unsigned>(row))) UpdateCandidates();
 }
 
 void TextService::AbortAndReset() {

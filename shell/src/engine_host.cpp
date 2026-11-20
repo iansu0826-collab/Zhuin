@@ -76,6 +76,9 @@ bool EngineHost::Ensure() {
   ZHUIN_LOAD(zhuin_session_select_row)
   ZHUIN_LOAD(zhuin_session_page)
   ZHUIN_LOAD(zhuin_session_page_count)
+  ZHUIN_LOAD(zhuin_session_turn_page)
+  ZHUIN_LOAD(zhuin_session_candidate_menu)
+  ZHUIN_LOAD(zhuin_session_clipboard)
 #undef ZHUIN_LOAD
   if (!ok || zhuin_abi_version_() != ZHUIN_ABI_VERSION) return false;
 
@@ -124,6 +127,15 @@ bool EngineHost::CtrlKey(unsigned key, bool shift) {
 }
 bool EngineHost::SelectRow(unsigned row) {
   return session_ && zhuin_session_select_row_(session_, row) != 0;
+}
+bool EngineHost::TurnPage(int delta) {
+  return session_ && zhuin_session_turn_page_(session_, delta) != 0;
+}
+bool EngineHost::CandidateMenu(unsigned row) {
+  return session_ && zhuin_session_candidate_menu_(session_, row) != 0;
+}
+std::wstring EngineHost::Clipboard() {
+  return session_ ? FromUtf8(zhuin_session_clipboard_(session_)) : std::wstring();
 }
 void EngineHost::Flush() {
   if (session_) zhuin_session_flush_(session_);

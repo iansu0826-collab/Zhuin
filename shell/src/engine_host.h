@@ -27,6 +27,9 @@ class EngineHost {
   bool WouldHandleCtrl(unsigned key, bool shift);  // Ctrl(+Shift)+key: Chinese punctuation
   bool CtrlKey(unsigned key, bool shift);
   bool SelectRow(unsigned row);  // mouse click on a candidate / symbol row
+  bool TurnPage(int delta);      // mouse wheel / page arrows
+  bool CandidateMenu(unsigned row);  // right click on a candidate
+  std::wstring Clipboard();      // text the user just chose to copy, or empty
   void Flush();
   void Reset();
 
@@ -81,5 +84,8 @@ class EngineHost {
   ZHUIN_FN(zhuin_session_select_row)
   ZHUIN_FN(zhuin_session_page)
   ZHUIN_FN(zhuin_session_page_count)
+  ZHUIN_FN(zhuin_session_turn_page)
+  ZHUIN_FN(zhuin_session_candidate_menu)
+  ZHUIN_FN(zhuin_session_clipboard)
 #undef ZHUIN_FN
 };

@@ -92,6 +92,8 @@ class TextService : public ITfTextInputProcessorEx,
   void CheckReload();                  // settings / user words changed on disk?
   void InsertText(ITfContext* ctx, const std::wstring& text);
   void OnPick(int row);                // mouse click on a candidate / symbol row
+  void OnPage(int delta);              // mouse wheel / page arrows on the candidate window
+  void OnCandidateMenu(int row);       // right click on a candidate
   ITfContext* FocusContext();          // AddRef'd context to edit outside a key event, or nullptr
 
   HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);

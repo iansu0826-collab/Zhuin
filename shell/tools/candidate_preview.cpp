@@ -16,6 +16,7 @@ int wmain(int argc, wchar_t** argv) {
   using Rows = std::vector<std::pair<std::wstring, std::wstring>>;
   const Rows words = {{L"1", L"個"}, {L"2", L"各"},     {L"3", L"這個"}, {L"4", L"😀"}, {L"5", L"👍"},
                       {L"6", L"𠀋"}, {L"7", L"iPhone"}, {L"8", L"94"},   {L"9", L"鉻"}};
+  const Rows actions = {{L"1", L"選用"}, {L"2", L"加入自訂詞彙（固定優先）"}, {L"3", L"清除學習紀錄"}, {L"4", L"複製"}};
   const Rows punct = {{L"1", L"「"}, {L"2", L"『"}, {L"3", L"《"}, {L"4", L"〈"}, {L"5", L"（"}};
   struct Shot {
     const wchar_t* name;
@@ -32,6 +33,7 @@ int wmain(int argc, wchar_t** argv) {
       {L"light-150", CandidateWindow::Theme::Light, &words, 3, -1, L"", 144, 14},
       {L"dark-menu", CandidateWindow::Theme::Dark, &punct, 1, -1, L"標點符號", 96, 14},
       {L"light-20pt", CandidateWindow::Theme::Light, &punct, 0, -1, L"", 96, 20},
+      {L"light-actions", CandidateWindow::Theme::Light, &actions, 0, -1, L"「這個」", 96, 14},
   };
   int failed = 0;
   for (const Shot& s : shots) {
