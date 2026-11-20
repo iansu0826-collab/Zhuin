@@ -940,10 +940,14 @@ mod tests {
             assert_eq!(zhuin_session_would_handle_ctrl(s, ',' as u32, 0), 1);
             assert_eq!(zhuin_session_ctrl_key(s, ',' as u32, 0), 1);
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "，");
-            // backtick opens the symbol menu; Tab changes category; the title reports it
+            // backtick opens the symbol menu at its categories; a category shows a grid of symbols
             assert_eq!(zhuin_session_key(s, '`' as u32, 0), 1);
             assert_eq!(zhuin_session_choosing(s), 1);
+            assert!(CStr::from_ptr(zhuin_session_title(s)).to_str().unwrap().starts_with("符號"));
+            assert_eq!(zhuin_session_grid_cols(s), 0);
+            zhuin_session_key(s, '1' as u32, 0);
             assert!(CStr::from_ptr(zhuin_session_title(s)).to_str().unwrap().starts_with("常用標點"));
+            assert_eq!(zhuin_session_grid_cols(s), 6);
             zhuin_session_key(s, ZHUIN_KEY_TAB, 0);
             assert!(CStr::from_ptr(zhuin_session_title(s)).to_str().unwrap().starts_with("括號"));
             assert_eq!(zhuin_session_select_row(s, 0), 1); // mouse click on 「

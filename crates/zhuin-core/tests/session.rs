@@ -175,6 +175,7 @@ fn half_width_symbol_menu_shows_and_types_half_width_forms() {
     let (mut e, mut s) = (engine(), Session::new());
     half(&mut s);
     s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::Char('1'), false); // 常用標點
     assert_eq!(s.page_candidates()[0].1, ","); // ， in full width
     s.handle_key(&mut e, Key::Tab, false); // brackets
     s.handle_key(&mut e, Key::Tab, false); // math
@@ -183,7 +184,7 @@ fn half_width_symbol_menu_shows_and_types_half_width_forms() {
     assert_eq!(s.take_commit(), "+");
     // symbols without a half-width form are unchanged
     s.handle_key(&mut e, Key::Char('`'), false);
-    s.handle_key(&mut e, Key::Tab, false);
+    s.handle_key(&mut e, Key::Char('2'), false); // 括號
     let brackets: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
     assert!(brackets.contains(&"【".to_string()));
     assert!(brackets.contains(&"(".to_string()));
@@ -211,10 +212,18 @@ fn backtick_opens_the_symbol_menu_and_enter_picks_a_symbol() {
     assert!(s.would_handle(Key::Char('`'), true)); // Shift+` types a full-width ～ (default full width)
     assert!(s.handle_key(&mut e, Key::Char('`'), false));
     assert!(s.is_choosing());
-    assert_eq!(s.title(), "常用標點 (1/9)");
+    // first the categories, each with a few of its symbols
+    assert_eq!(s.title(), "符號（選擇分類）");
+    assert!(s.page_candidates()[0].1.starts_with("常用標點"));
+    assert!(s.page_candidates().iter().any(|(_, t)| t.starts_with("希臘字母")));
+    assert!(s.page_candidates().iter().any(|(_, t)| t.starts_with("工程符號")));
+    assert_eq!(s.grid_cols(), 0);
+    s.handle_key(&mut e, Key::Enter, false); // the highlighted category
+    assert_eq!(s.title(), "常用標點 (1/11)");
+    assert_eq!(s.grid_cols(), 6); // symbols in a grid
     assert_eq!(s.page_candidates()[0], ('1', "，".to_string()));
     // arrows move, Enter picks the highlighted symbol
-    s.handle_key(&mut e, Key::Down, false);
+    s.handle_key(&mut e, Key::Right, false);
     assert_eq!(s.selected(), 1);
     s.handle_key(&mut e, Key::Enter, false);
     assert!(!s.is_choosing());
@@ -225,20 +234,28 @@ fn backtick_opens_the_symbol_menu_and_enter_picks_a_symbol() {
 fn symbol_menu_categories_and_number_selection() {
     let (mut e, mut s) = (engine(), Session::new());
     s.handle_key(&mut e, Key::Char('`'), false);
-    s.handle_key(&mut e, Key::Tab, false); // next category: brackets
-    assert!(s.title().starts_with("括號"));
-    s.handle_key(&mut e, Key::Char('1'), false); // 「
-    assert_eq!(s.take_commit(), "「");
+    s.handle_key(&mut e, Key::Char('5'), false); // 希臘字母
+    assert!(s.title().starts_with("希臘字母"));
+    let greek: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    assert_eq!(greek.len(), 36); // 6 x 6
+    assert_eq!(s.page_count(), 2); // 48 letters
+    s.handle_key(&mut e, Key::Down, false); // second row: its keys are 1-6
+    assert_eq!(s.page_candidates()[6].0, '1');
+    assert_eq!(s.page_candidates()[0].0, ' ');
+    s.handle_key(&mut e, Key::Char('2'), false); // row 2 is η θ ι κ λ μ: key 2 = θ
+    assert_eq!(s.take_commit(), "θ");
 
     s.handle_key(&mut e, Key::Char('`'), false);
-    s.handle_key(&mut e, Key::PageDown, false);
-    s.handle_key(&mut e, Key::PageDown, false);
-    assert!(s.title().starts_with("數學"));
-    s.handle_key(&mut e, Key::PageUp, false);
-    assert!(s.title().starts_with("括號"));
-    s.handle_key(&mut e, Key::PageUp, false);
-    s.handle_key(&mut e, Key::PageUp, false); // wraps to the last category
+    s.handle_key(&mut e, Key::Char('4'), false); // 工程符號
+    assert!(s.title().starts_with("工程符號"));
+    assert_eq!(s.page_candidates()[0].1, "Ω");
+    s.handle_key(&mut e, Key::Tab, false); // next category
     assert!(s.title().starts_with("希臘字母"));
+    s.handle_key(&mut e, Key::Backspace, false); // back to the categories, on 希臘字母
+    assert_eq!(s.title(), "符號（選擇分類）");
+    assert_eq!(s.selected(), 4);
+    s.handle_key(&mut e, Key::PageDown, false); // second page of categories
+    assert!(s.page_candidates().iter().any(|(_, t)| t.starts_with("注音符號")));
     s.handle_key(&mut e, Key::Esc, false);
     assert!(!s.is_choosing());
     assert_eq!(s.take_commit(), "");
@@ -248,12 +265,13 @@ fn symbol_menu_categories_and_number_selection() {
 fn symbol_menu_pages_and_closes_with_backtick() {
     let (mut e, mut s) = (engine(), Session::new());
     s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::Char('4'), false); // 工程符號: two pages
     let first = s.page_candidates()[0].1.to_string();
     assert!(s.page_count() >= 2);
-    s.handle_key(&mut e, Key::Right, false);
+    assert!(s.turn_page(&mut e, 1)); // mouse wheel
     assert_eq!(s.page(), 1);
     assert_ne!(s.page_candidates()[0].1, first);
-    s.handle_key(&mut e, Key::Left, false);
+    s.handle_key(&mut e, Key::PageUp, false);
     assert_eq!(s.page(), 0);
     s.handle_key(&mut e, Key::Char('`'), false); // pressing the key again closes it
     assert!(!s.is_choosing());
@@ -265,6 +283,7 @@ fn symbol_menu_while_composing_inserts_into_the_buffer() {
     s.set_options(Options { commit_on_punct: false, ..Options::default() });
     typ(&mut s, &mut e, "su3");
     s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::Char('1'), false); // 常用標點
     s.handle_key(&mut e, Key::Char('1'), false); // ，
     assert_eq!(s.preedit(), "你，");
     typ(&mut s, &mut e, "cl3");
@@ -277,7 +296,10 @@ fn quick_text_is_the_last_symbol_category() {
     let (mut e, mut s) = (engine(), Session::new());
     s.set_quick_text(vec!["【】".to_string(), "👍".to_string()]);
     s.handle_key(&mut e, Key::Char('`'), false);
-    s.handle_key(&mut e, Key::PageUp, false); // wraps to the last
+    s.handle_key(&mut e, Key::PageUp, false); // last page of categories
+    let last = s.page_candidates().len() - 1;
+    assert!(s.page_candidates()[last].1.starts_with("快捷文字"));
+    s.select_row(&mut e, last);
     assert!(s.title().starts_with("快捷文字"));
     assert_eq!(s.page_candidates()[0], ('1', "【】".to_string()));
     s.handle_key(&mut e, Key::Char('1'), false);
@@ -495,8 +517,9 @@ fn mouse_click_picks_a_symbol_row() {
     let (mut e, mut s) = (engine(), Session::new());
     assert!(!s.select_row(&mut e, 0)); // nothing open
     s.handle_key(&mut e, Key::Char('`'), false);
-    s.handle_key(&mut e, Key::Tab, false); // brackets: 「 」 『 ...
-    assert!(s.select_row(&mut e, 1));
+    assert!(s.select_row(&mut e, 1)); // click a category: brackets 「 」 『 ...
+    assert!(s.title().starts_with("括號"));
+    assert!(s.select_row(&mut e, 1)); // click a symbol
     assert!(!s.is_choosing());
     assert_eq!(s.take_commit(), "」");
 }
@@ -505,7 +528,8 @@ fn mouse_click_picks_a_symbol_row() {
 fn mouse_click_on_a_later_page_and_out_of_range_rows() {
     let (mut e, mut s) = (engine(), Session::new());
     s.handle_key(&mut e, Key::Char('`'), false);
-    s.handle_key(&mut e, Key::Right, false); // page 2 of 常用標點
+    s.handle_key(&mut e, Key::Char('4'), false); // 工程符號
+    s.handle_key(&mut e, Key::PageDown, false); // its page 2
     let want = s.page_candidates()[0].1.to_string();
     assert!(s.select_row(&mut e, 99)); // ignored, list stays open
     assert!(s.is_choosing());
@@ -1029,16 +1053,13 @@ fn up_sends_the_typed_bopomofo() {
 fn the_symbol_menu_has_bopomofo_and_tone_marks() {
     let (mut e, mut s) = (engine(), Session::new());
     s.handle_key(&mut e, Key::Char('`'), false);
-    for _ in 0..12 {
-        if s.title().starts_with("注音符號") {
-            break;
-        }
-        s.handle_key(&mut e, Key::Tab, false);
-    }
-    assert!(s.title().starts_with("注音符號"), "{}", s.title());
-    // the tone marks are on the last page
+    s.handle_key(&mut e, Key::PageDown, false);
+    let i = s.page_candidates().iter().position(|(_, t)| t.starts_with("注音符號")).unwrap();
+    s.select_row(&mut e, i);
+    assert!(s.title().starts_with("注音符號"));
+    // the tone marks are on the second page
     while !s.page_candidates().iter().any(|(_, t)| t == "ˋ") {
-        s.handle_key(&mut e, Key::Right, false);
+        s.handle_key(&mut e, Key::PageDown, false);
     }
     let i = s.page_candidates().iter().position(|(_, t)| t == "ˋ").unwrap();
     s.select_row(&mut e, i);

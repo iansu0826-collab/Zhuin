@@ -190,9 +190,10 @@ struct CandMenu {
     sel: usize,
 }
 
+/// The `` ` `` menu: first the list of categories (`cat` = None), then a grid of symbols.
 #[derive(Debug, Default)]
 struct SymbolMenu {
-    cat: usize,
+    cat: Option<usize>,
     page: usize,
     sel: usize,
 }
@@ -409,7 +410,20 @@ const SYMBOL_CATEGORIES: &[(&str, &[&str])] = &[
     ("常用標點", &["，", "。", "、", "；", "：", "？", "！", "…", "—", "～", "·", "‧", "﹏", "＿", "／", "＼", "｜", "＆", "＠", "＃", "＊"]),
     ("括號", &["「", "」", "『", "』", "（", "）", "【", "】", "〔", "〕", "《", "》", "〈", "〉", "｛", "｝", "［", "］", "〖", "〗", "﹁", "﹂", "“", "”", "‘", "’"]),
     ("數學", &["＋", "－", "×", "÷", "＝", "≠", "≒", "≈", "＜", "＞", "≦", "≧", "±", "∞", "√", "∑", "∏", "∫", "∠", "⊥", "∥", "∽", "≡", "∴", "∵", "％", "‰", "°", "′", "″"]),
-    ("單位貨幣", &["℃", "℉", "㎝", "㎜", "㎞", "㎡", "㎏", "㎎", "㏄", "㎖", "㎳", "Ω", "μ", "NT$", "$", "¥", "€", "£", "¢", "㏕", "㎎"]),
+    ("工程符號", &[
+        "Ω", "℧", "µ", "°", "′", "″", "‰", "‱", "∠", "∡", "⊥", "∥", "∆", "∇", "∂", "∫", "∬", "∮", "∑", "∏", "√", "∛", "∜", "∞",
+        "∝", "≈", "≅", "≡", "≠", "≤", "≥", "≪", "≫", "±", "∓", "×", "÷", "⋅", "∘", "⊕", "⊗", "∈", "∉", "⊂", "⊃", "⊆", "⊇", "∪",
+        "∩", "∀", "∃", "¬", "∧", "∨", "∅", "ℏ", "ℓ", "Å", "ℝ", "ℕ", "ℤ", "ℚ", "ℂ", "⌀", "⏚", "∿",
+    ]),
+    ("希臘字母", &[
+        "α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω",
+        "Α", "Β", "Γ", "Δ", "Ε", "Ζ", "Η", "Θ", "Ι", "Κ", "Λ", "Μ", "Ν", "Ξ", "Ο", "Π", "Ρ", "Σ", "Τ", "Υ", "Φ", "Χ", "Ψ", "Ω",
+    ]),
+    ("上下標與分數", &[
+        "⁰", "¹", "²", "³", "⁴", "⁵", "⁶", "⁷", "⁸", "⁹", "⁺", "⁻", "⁼", "⁽", "⁾", "ⁿ", "ⁱ", "₀", "₁", "₂", "₃", "₄", "₅", "₆",
+        "₇", "₈", "₉", "₊", "₋", "₌", "₍", "₎", "ₓ", "½", "⅓", "⅔", "¼", "¾", "⅕", "⅛", "⅜", "⅝", "⅞",
+    ]),
+    ("單位貨幣", &["℃", "℉", "㎝", "㎜", "㎞", "㎡", "㎏", "㎎", "㏄", "㎖", "㎳", "Ω", "μ", "NT$", "$", "¥", "€", "£", "¢", "㏕"]),
     ("箭頭", &["←", "↑", "→", "↓", "↖", "↗", "↘", "↙", "↔", "↕", "⇐", "⇒", "⇔", "⇧", "⇩", "▲", "▼", "◀", "▶"]),
     ("圖形", &["○", "●", "◎", "□", "■", "△", "▲", "▽", "▼", "◇", "◆", "☆", "★", "♀", "♂", "♠", "♣", "♥", "♦", "♪", "♫", "☎", "☏", "☺", "☻", "☼", "✓", "✗"]),
     ("序號", &["①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩", "⑴", "⑵", "⑶", "⑷", "⑸", "Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ", "Ⅵ", "Ⅶ", "Ⅷ", "Ⅸ", "Ⅹ", "㈠", "㈡", "㈢", "㈣", "㈤"]),
@@ -417,8 +431,11 @@ const SYMBOL_CATEGORIES: &[(&str, &[&str])] = &[
         "ㄅ", "ㄆ", "ㄇ", "ㄈ", "ㄉ", "ㄊ", "ㄋ", "ㄌ", "ㄍ", "ㄎ", "ㄏ", "ㄐ", "ㄑ", "ㄒ", "ㄓ", "ㄔ", "ㄕ", "ㄖ", "ㄗ", "ㄘ", "ㄙ",
         "ㄧ", "ㄨ", "ㄩ", "ㄚ", "ㄛ", "ㄜ", "ㄝ", "ㄞ", "ㄟ", "ㄠ", "ㄡ", "ㄢ", "ㄣ", "ㄤ", "ㄥ", "ㄦ", "ˉ", "ˊ", "ˇ", "ˋ", "˙",
     ]),
-    ("希臘字母", &["α", "β", "γ", "δ", "ε", "ζ", "η", "θ", "ι", "κ", "λ", "μ", "ν", "ξ", "ο", "π", "ρ", "σ", "τ", "υ", "φ", "χ", "ψ", "ω", "Α", "Β", "Γ", "Δ", "Ω", "Σ", "Π", "Φ"]),
 ];
+
+/// The symbols of a category are shown in a grid of this size.
+const SYM_COLS: usize = 6;
+const SYM_ROWS: usize = 6;
 
 fn is_terminator(c: char) -> bool {
     matches!(c, ' ' | '3' | '4' | '6')
@@ -454,6 +471,9 @@ impl Session {
 
     /// Candidates per page right now (more in the expanded grid).
     fn page_size(&self) -> usize {
+        if self.symbols.is_some() {
+            return self.symbol_page_size();
+        }
         match &self.choosing {
             Some(c) if c.expanded => self.grid_cols() * GRID_ROWS,
             _ => self.per_page(),
@@ -462,6 +482,9 @@ impl Session {
 
     /// Columns of the expanded grid; 0 when the list is not expanded.
     pub fn grid_cols(&self) -> usize {
+        if let Some(SymbolMenu { cat: Some(_), .. }) = &self.symbols {
+            return SYM_COLS;
+        }
         match &self.choosing {
             Some(c) if c.expanded => self.per_page().min(6),
             _ => 0,
@@ -522,11 +545,33 @@ impl Session {
             return if matches!(self.items.get(m.item), Some(Item::Eng(_))) { "英文 / 注音".to_string() } else { "標點符號".to_string() };
         }
         match &self.symbols {
-            Some(m) => {
+            Some(SymbolMenu { cat: None, .. }) => "符號（選擇分類）".to_string(),
+            Some(SymbolMenu { cat: Some(c), .. }) => {
                 let cats = self.symbol_categories();
-                format!("{} ({}/{})", cats[m.cat].0, m.cat + 1, cats.len())
+                format!("{} ({}/{})", cats[*c].0, c + 1, cats.len())
             }
             None => String::new(),
+        }
+    }
+
+    /// Entries per page of the symbol menu: categories one per row, symbols in a grid.
+    fn symbol_page_size(&self) -> usize {
+        match &self.symbols {
+            Some(SymbolMenu { cat: Some(_), .. }) => SYM_COLS * SYM_ROWS,
+            _ => self.per_page(),
+        }
+    }
+
+    /// The entries of the symbol menu's current level: categories (name and a few symbols) or symbols.
+    fn symbol_entries(&self) -> Vec<String> {
+        let cats = self.symbol_categories();
+        match &self.symbols {
+            Some(SymbolMenu { cat: Some(c), .. }) => cats[*c].1.clone(),
+            Some(SymbolMenu { cat: None, .. }) => cats
+                .iter()
+                .map(|(name, syms)| format!("{name}　{}", syms.iter().take(5).cloned().collect::<Vec<_>>().join(" ")))
+                .collect(),
+            None => Vec::new(),
         }
     }
 
@@ -585,14 +630,17 @@ impl Session {
                 .collect();
         }
         if let Some(m) = &self.symbols {
-            let cats = self.symbol_categories();
-            let items = &cats[m.cat].1;
-            return items
-                .iter()
-                .skip(m.page * pp)
-                .take(pp)
+            let ps = self.symbol_page_size();
+            let entries = self.symbol_entries();
+            let page = entries.iter().skip(m.page * ps).take(ps);
+            if m.cat.is_none() {
+                return page.enumerate().map(|(i, t)| (self.opts.select_keys[i], t.clone())).collect();
+            }
+            // grid: the select keys pick within the row holding the highlight
+            let row = m.sel / SYM_COLS;
+            return page
                 .enumerate()
-                .map(|(i, t)| (self.opts.select_keys[i], t.clone()))
+                .map(|(i, t)| (if i / SYM_COLS == row { self.opts.select_keys[i % SYM_COLS] } else { ' ' }, t.clone()))
                 .collect();
         }
         if let Some(a) = &self.assoc {
@@ -669,9 +717,9 @@ impl Session {
         if let Some(m) = &self.punct_menu {
             return (m.cands.len() + pp - 1) / pp;
         }
-        if let Some(m) = &self.symbols {
-            let n = self.symbol_categories()[m.cat].1.len();
-            return (n + pp - 1) / pp;
+        if self.symbols.is_some() {
+            let ps = self.symbol_page_size();
+            return (self.symbol_entries().len() + ps - 1) / ps;
         }
         let ps = self.page_size();
         self.choosing.as_ref().map_or(0, |c| (c.cands.len() + ps - 1) / ps)
@@ -707,12 +755,12 @@ impl Session {
             return true;
         }
         if let Some(m) = &self.symbols {
-            let idx = m.page * pp + row;
-            let sym = {
-                let cats = self.symbol_categories();
-                cats[m.cat].1.get(idx).map(|s| s.to_string())
-            };
-            if let Some(sym) = sym {
+            let idx = m.page * self.symbol_page_size() + row;
+            if m.cat.is_none() {
+                if idx < self.symbol_categories().len() {
+                    self.symbols = Some(SymbolMenu { cat: Some(idx), page: 0, sel: 0 });
+                }
+            } else if let Some(sym) = self.symbol_entries().get(idx).cloned() {
                 self.symbols = None;
                 self.punct(eng, &sym);
             }
@@ -758,14 +806,7 @@ impl Session {
             return true;
         }
         if self.cand_menu.is_none() && delta != 0 {
-            // The symbol menu pages with Left/Right (PageUp/Down switch its category).
-            let key = match (self.symbols.is_some(), delta > 0) {
-                (true, true) => Key::Right,
-                (true, false) => Key::Left,
-                (false, true) => Key::PageDown,
-                (false, false) => Key::PageUp,
-            };
-            self.handle_key(eng, key, false);
+            self.handle_key(eng, if delta > 0 { Key::PageDown } else { Key::PageUp }, false);
         }
         true
     }
@@ -1482,55 +1523,81 @@ impl Session {
     // ------------------------------------------------------------ symbol menu
 
     fn dispatch_symbols(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
-        let pp = self.per_page();
-        let (ncat, items): (usize, Vec<String>) = {
-            let cats = self.symbol_categories();
-            let cat = self.symbols.as_ref().unwrap().cat;
-            (cats.len(), cats[cat].1.iter().map(|s| s.to_string()).collect())
-        };
+        let entries = self.symbol_entries();
+        let n = entries.len();
+        let ncat = self.symbol_categories().len();
+        let ps = self.symbol_page_size();
         let (cat, page, sel) = {
             let m = self.symbols.as_ref().unwrap();
             (m.cat, m.page, m.sel)
         };
-        let n = items.len();
-        let pages = (n + pp - 1) / pp;
-        let on_page = pp.min(n - page * pp);
-        let pick = |idx: usize| items.get(idx).cloned();
-        let mut chosen: Option<String> = None;
-        {
-            let m = self.symbols.as_mut().unwrap();
-            let mut switch = |d: isize| {
-                m.cat = ((cat as isize + d).rem_euclid(ncat as isize)) as usize;
-                m.page = 0;
-                m.sel = 0;
-            };
-            match key {
-                Key::Char(c) if !shift && self.opts.select_keys.contains(&c) => {
-                    let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
-                    chosen = pick(page * pp + k);
+        let pages = ((n + ps - 1) / ps).max(1);
+        let on_page = ps.min(n.saturating_sub(page * ps)).max(1);
+        let set = |s: &mut Self, page: usize, sel: usize| {
+            let m = s.symbols.as_mut().unwrap();
+            m.page = page;
+            m.sel = sel;
+        };
+        let open_cat = |s: &mut Self, c: usize| s.symbols = Some(SymbolMenu { cat: Some(c), page: 0, sel: 0 });
+        match (cat, key) {
+            (_, Key::Char('`')) if !shift => self.symbols = None,
+            // ---- the list of categories
+            (None, Key::Char(c)) if !shift && self.opts.select_keys.contains(&c) => {
+                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+                if page * ps + k < ncat {
+                    open_cat(self, page * ps + k);
                 }
-                Key::Tab | Key::PageDown => switch(1),
-                Key::PageUp => switch(-1),
-                Key::Down => m.sel = (sel + 1) % on_page,
-                Key::Up => m.sel = (sel + on_page - 1) % on_page,
-                Key::Right | Key::Char(' ') => {
-                    m.page = (page + 1) % pages;
-                    m.sel = 0;
-                }
-                Key::Left => {
-                    m.page = (page + pages - 1) % pages;
-                    m.sel = 0;
-                }
-                Key::Enter => chosen = pick(page * pp + sel),
-                Key::Esc | Key::Char('`') => {
-                    self.symbols = None;
-                }
-                _ => {}
             }
-        }
-        if let Some(sym) = chosen {
-            self.symbols = None;
-            self.punct(eng, &sym);
+            (None, Key::Enter) => open_cat(self, page * ps + sel),
+            (None, Key::Down) => set(self, page, (sel + 1) % on_page),
+            (None, Key::Up) => set(self, page, (sel + on_page - 1) % on_page),
+            (None, Key::Right | Key::PageDown | Key::Char(' ')) => set(self, (page + 1) % pages, 0),
+            (None, Key::Left | Key::PageUp) => set(self, (page + pages - 1) % pages, 0),
+            (None, Key::Esc | Key::Backspace) => self.symbols = None,
+            // ---- a grid of symbols
+            (Some(_), Key::Char(c)) if !shift && self.opts.select_keys[..SYM_COLS.min(self.opts.select_keys.len())].contains(&c) => {
+                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+                let idx = page * ps + (sel / SYM_COLS) * SYM_COLS + k;
+                if let Some(sym) = entries.get(idx).cloned() {
+                    self.symbols = None;
+                    self.punct(eng, &sym);
+                }
+            }
+            (Some(_), Key::Enter) => {
+                if let Some(sym) = entries.get(page * ps + sel).cloned() {
+                    self.symbols = None;
+                    self.punct(eng, &sym);
+                }
+            }
+            (Some(_), Key::Right) => set(self, page, (sel + 1) % on_page),
+            (Some(_), Key::Left) => set(self, page, (sel + on_page - 1) % on_page),
+            (Some(_), Key::Down) => {
+                if sel + SYM_COLS < on_page {
+                    set(self, page, sel + SYM_COLS);
+                } else {
+                    let np = (page + 1) % pages;
+                    let m = ps.min(n - np * ps);
+                    set(self, np, (sel % SYM_COLS).min(m - 1));
+                }
+            }
+            (Some(_), Key::Up) => {
+                if sel >= SYM_COLS {
+                    set(self, page, sel - SYM_COLS);
+                } else {
+                    let np = (page + pages - 1) % pages;
+                    let m = ps.min(n - np * ps);
+                    set(self, np, (((m - 1) / SYM_COLS) * SYM_COLS + sel % SYM_COLS).min(m - 1));
+                }
+            }
+            (Some(_), Key::PageDown | Key::Char(' ')) => set(self, (page + 1) % pages, 0),
+            (Some(_), Key::PageUp) => set(self, (page + pages - 1) % pages, 0),
+            (Some(c), Key::Tab) => open_cat(self, if shift { (c + ncat - 1) % ncat } else { (c + 1) % ncat }),
+            (Some(c), Key::Esc | Key::Backspace) => {
+                // back to the list of categories, on this category
+                let pp = self.per_page();
+                self.symbols = Some(SymbolMenu { cat: None, page: c / pp, sel: c % pp });
+            }
+            _ => {}
         }
         true
     }

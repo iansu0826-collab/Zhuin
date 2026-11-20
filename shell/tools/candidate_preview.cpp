@@ -88,6 +88,20 @@ int wmain(int argc, wchar_t** argv) {
   CandidateList assoc = Menu(L"聯想詞（Shift＋選字鍵）", {{L"1", L"你"}, {L"2", L"您"}, {L"3", L"大家"}, {L"4", L"你們"}, {L"5", L"各位"}}, 2);
   assoc.infos = {2, 2, 1, 1, 1};
   assoc.selected = -1;
+  CandidateList symbolCats = Menu(L"符號（選擇分類）",
+                                  {{L"1", L"常用標點　， 。 、 ； ："}, {L"2", L"括號　「 」 『 』 （"}, {L"3", L"數學　＋ － × ÷ ＝"},
+                                   {L"4", L"工程符號　Ω ℧ µ ° ′"}, {L"5", L"希臘字母　α β γ δ ε"}, {L"6", L"上下標與分數　⁰ ¹ ² ³ ⁴"},
+                                   {L"7", L"單位貨幣　℃ ℉ ㎝ ㎜ ㎞"}, {L"8", L"箭頭　← ↑ → ↓ ↖"}, {L"9", L"圖形　○ ● ◎ □ ■"}},
+                                  2);
+  symbolCats.selected = 4;
+  CandidateList greek = Menu(L"希臘字母 (5/11)", {}, 2);
+  {
+    const wchar_t* letters = L"αβγδεζηθικλμνξοπρστυφχψωΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩ";
+    for (int i = 0; i < 36; ++i)
+      greek.rows.push_back({i / 6 == 1 ? std::wstring(1, L'1' + i % 6) : L" ", std::wstring(1, letters[i])});
+    greek.gridCols = 6;
+    greek.selected = 7;
+  }
   struct Shot {
     const wchar_t* name;
     T theme;
@@ -107,6 +121,8 @@ int wmain(int argc, wchar_t** argv) {
       {L"grid-dark", T::Dark, false, Grid(), -1, 96, 14},
       {L"light-actions", T::Light, false, actions, -1, 96, 14},
       {L"dark-assoc", T::Dark, false, assoc, -1, 96, 14},
+      {L"symbols-light", T::Light, false, symbolCats, -1, 96, 14},
+      {L"symbols-greek-dark", T::Dark, false, greek, 10, 96, 14},
       {L"light-20pt", T::Light, false, Words(), -1, 96, 20},
   };
   int failed = 0;
