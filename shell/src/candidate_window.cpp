@@ -245,7 +245,9 @@ void CandidateWindow::LayoutDip() {
   separators_.clear();
   const std::wstring head = HeaderText();
   const float aw = smallH * 1.3f;  // a page arrow button
-  const float pageTextW = pageText_.empty() ? 0 : MeasureDip(pageText_, smallFmt_) + 22;  // + expand chevron
+  // Only ordinary candidates (no menu title) can be expanded into a grid: they get a chevron.
+  const bool expandable = title_.empty();
+  const float pageTextW = pageText_.empty() ? 0 : MeasureDip(pageText_, smallFmt_) + (expandable ? 22 : 8);
   const auto kind = [this](size_t i) { return infos_[i] & kKindMask; };
   const auto newGroup = [&](size_t i) { return style_.groups && i > 0 && kind(i) && kind(i - 1) && kind(i) != kind(i - 1); };
 
@@ -415,16 +417,19 @@ void CandidateWindow::Draw(ID2D1RenderTarget* rt, const Palette& p) {
     brush->SetColor(ColorF(p.label));
     // Page number, then a small chevron: down = expand into a grid, up = back to the list.
     const RectF& b = pageBox_;
+    const bool expandable = title_.empty();
     rt->DrawText(pageText_.c_str(), static_cast<UINT32>(pageText_.size()), smallFmt_,
-                 ToD2D(b.left, b.top, b.right - 14, b.bottom), brush);
-    if (hoverPart_ == kPageNumber) {
-      brush->SetColor(ColorF(p.hover, p.hoverAlpha * 2));
-      rt->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(b.left, b.top, b.right, b.bottom), 4, 4), brush);
+                 ToD2D(b.left, b.top, b.right - (expandable ? 14 : 0), b.bottom), brush);
+    if (expandable) {
+      if (hoverPart_ == kPageNumber) {
+        brush->SetColor(ColorF(p.hover, p.hoverAlpha * 2));
+        rt->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(b.left, b.top, b.right, b.bottom), 4, 4), brush);
+      }
+      const float cx = b.right - 9, cy = (b.top + b.bottom) / 2, h = 2.5f, up = gridCols_ > 0 ? -1.0f : 1.0f;
+      brush->SetColor(ColorF(p.text));
+      rt->DrawLine(D2D1::Point2F(cx - h * 1.4f, cy - h * up), D2D1::Point2F(cx, cy + h * up), brush, 1.4f);
+      rt->DrawLine(D2D1::Point2F(cx, cy + h * up), D2D1::Point2F(cx + h * 1.4f, cy - h * up), brush, 1.4f);
     }
-    const float cx = b.right - 9, cy = (b.top + b.bottom) / 2, h = 2.5f, up = gridCols_ > 0 ? -1.0f : 1.0f;
-    brush->SetColor(ColorF(p.text));
-    rt->DrawLine(D2D1::Point2F(cx - h * 1.4f, cy - h * up), D2D1::Point2F(cx, cy + h * up), brush, 1.4f);
-    rt->DrawLine(D2D1::Point2F(cx, cy + h * up), D2D1::Point2F(cx + h * 1.4f, cy - h * up), brush, 1.4f);
     // Clickable page arrows (only when there is more than one page).
     if (pages_ > 1) {
       const RectF* box[2] = {&prev_, &next_};
@@ -650,7 +655,7 @@ int CandidateWindow::FooterAt(int xPx, int yPx) const {
   const float x = xPx * 96.0f / static_cast<float>(dpi_), y = yPx * 96.0f / static_cast<float>(dpi_);
   if (pages_ > 1 && prev_.Contains(x, y)) return kPrev;
   if (pages_ > 1 && next_.Contains(x, y)) return kNext;
-  if (pageBox_.Contains(x, y)) return kPageNumber;
+  if (title_.empty() && pageBox_.Contains(x, y)) return kPageNumber;
   return kNone;
 }
 
