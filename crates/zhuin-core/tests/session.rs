@@ -1312,3 +1312,83 @@ fn a_user_word_listed_on_its_last_character_replaces_the_whole_word() {
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "你試");
 }
+
+#[test]
+fn numbers_can_be_written_out_in_chinese() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "12345");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "12345");
+    for (typed, expect) in [
+        ("12345", vec!["一萬二千三百四十五", "壹萬貳仟參佰肆拾伍", "12,345", "１２３４５"]),
+        ("105", vec!["一百零五", "壹佰零伍"]),
+        ("10", vec!["十", "壹拾"]),
+        ("100000", vec!["十萬", "壹拾萬"]),
+        ("10050", vec!["一萬零五十"]),
+        ("200000001", vec!["二億零一"]),
+        ("3.14", vec!["三點一四"]),
+    ] {
+        s.reset();
+        typ(&mut s, &mut e, typed);
+        s.handle_key(&mut e, Key::Down, false);
+        let mut list: Vec<String> = Vec::new();
+        for _ in 0..s.page_count() {
+            list.extend(s.page_candidates().into_iter().map(|c| c.1));
+            s.handle_key(&mut e, Key::PageDown, false);
+        }
+        for x in expect {
+            assert!(list.contains(&x.to_string()), "{typed}: {x} not in {list:?}");
+        }
+    }
+}
+
+#[test]
+fn fuzzy_sounds_match_their_counterparts() {
+    let mut e = engine();
+    let typed = zhuin_core::bopomofo::parse_reading("ㄗㄨˋ ㄧㄥ"); // 注音 typed as ㄗㄨˋ ㄧㄥ
+    assert_ne!(e.convert(&typed, 1)[0].text, "注音");
+    e.opts.fuzzy = zhuin_core::engine::FUZZY_ZH_Z | zhuin_core::engine::FUZZY_EN_ENG;
+    assert_eq!(e.convert(&typed, 1)[0].text, "注音");
+    // the exact reading still wins over a fuzzy one
+    let exact = zhuin_core::bopomofo::parse_reading("ㄐㄧㄣ ㄊㄧㄢ");
+    assert_eq!(e.convert(&exact, 1)[0].text, "今天");
+}
+
+#[test]
+fn committed_text_can_be_reconverted() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { emoji: false, ..Options::default() });
+    // A word written differently from what the IME would choose stays as written ...
+    assert!(s.reconvert(&mut e, "今天，你好"));
+    assert!(s.is_composing());
+    assert_eq!(s.preedit(), "今天，你好");
+    // ... until another candidate is picked; Enter commits.
+    s.handle_key(&mut e, Key::Down, false); // list for the first word
+    assert!(s.is_choosing());
+    s.handle_key(&mut e, Key::Esc, false);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "今天，你好");
+    // Nothing Chinese: not reconverted.
+    assert!(!s.reconvert(&mut e, "hello"));
+    assert!(!s.is_composing());
+}
+
+#[test]
+fn the_text_before_the_cursor_is_context() {
+    let mut e = engine();
+    let r = zhuin_core::bopomofo::parse_reading("ㄊㄧㄢ");
+    let alone = e.convert(&r, 1)[0].text.clone();
+    let ctx = e.context_of("今");
+    let after = e.convert_in_context(&r, 1, &[], false, &ctx)[0].text.clone();
+    assert_eq!(after, "天", "alone: {alone}");
+    assert_eq!(e.context_of("你好。"), zhuin_core::engine::Context::bos());
+    // 一 + 個 completes the word 一個: scored as its continuation, much better than 個 after
+    // the word 一 alone.
+    let ge = zhuin_core::bopomofo::parse_reading("ㄍㄜˋ");
+    let ctx = e.context_of("一");
+    let (u, v) = ctx.pair();
+    let joined = e.convert_in_context(&ge, 1, &[], false, &ctx)[0].score;
+    let plain = e.convert_in_context(&ge, 1, &[], false, &zhuin_core::engine::Context::words(u, v))[0].score;
+    assert!(joined > plain + 1.0, "joined {joined}, plain {plain}");
+    let _ = &mut e;
+}

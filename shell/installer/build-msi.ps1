@@ -29,8 +29,13 @@ if (-not (Get-Command wix -ErrorAction SilentlyContinue)) {
   dotnet tool install --global wix --version 4.0.5
   $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
 }
+# The installer pages (WelcomeDlg, ExitDialog ...) come from the WiX UI extension.
+if (-not ((& wix extension list -g) -match 'WixToolset.UI.wixext')) {
+  & wix extension add -g WixToolset.UI.wixext/4.0.5
+  if ($LASTEXITCODE -ne 0) { throw "wix extension add failed ($LASTEXITCODE)" }
+}
 
-$args = @('build', (Join-Path $here 'Zhuin.wxs'), '-arch', 'x64', '-d', "Version=$Version",
+$args = @('build', (Join-Path $here 'Zhuin.wxs'), '-loc', (Join-Path $here 'Zhuin.zh-TW.wxl'), '-ext', 'WixToolset.UI.wixext', '-arch', 'x64', '-d', "Version=$Version",
           '-d', "DistDir=$((Resolve-Path $Dist).Path)", '-d', "SrcDir=$here", '-culture', 'zh-TW', '-o', $Out)
 if ($Model) { $args += @('-d', "ModelDir=$((Resolve-Path $Model).Path)") }
 & wix @args

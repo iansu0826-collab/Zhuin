@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 11
+#define ZHUIN_ABI_VERSION 12
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -121,6 +121,12 @@ void zhuin_reload_learning(ZhuinEngine*);
 int32_t zhuin_session_set_option(ZhuinSession*, const char* name, int32_t on);
 /* Re-read quick_text.tsv (lines `code<TAB>text`; typing the code as English offers the text). */
 void zhuin_session_reload_quick_text(ZhuinSession*);
+/* The text before the cursor (UTF-8): the next words are converted as its continuation. */
+void zhuin_session_set_context(ZhuinSession*, const char* text_before);
+/* Reconversion: put committed text (the selection, UTF-8) back into the composition; returns 1
+   if it did, then replace the selection with the preedit. Options "fuzzy_en_eng", "fuzzy_zh_z",
+   "fuzzy_ch_c", "fuzzy_sh_s" of zhuin_session_set_option switch fuzzy sounds. */
+int32_t zhuin_session_reconvert(ZhuinSession*, const char* text);
 
 #ifdef __cplusplus
 }

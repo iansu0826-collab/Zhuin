@@ -16,7 +16,8 @@ class EngineHost {
   EngineHost(const EngineHost&) = delete;
   EngineHost& operator=(const EngineHost&) = delete;
 
-  bool Ensure();  // loads library + model + session on first use
+  bool Ensure();   // loads library + model + session on first use (waits for a preload)
+  void Preload();  // starts loading the model in the background, so the first key is quick
 
   void ApplySettings(const ZhuinSettings& s);
   void SetFullWidth(bool on);  // remembered and applied when the engine loads
@@ -37,6 +38,8 @@ class EngineHost {
   void ResetLearning(bool picks, bool sentences);
   void Flush();
   void Reset();
+  void SetContext(const std::wstring& before);  // text before the cursor
+  bool Reconvert(const std::wstring& text);     // committed text back into the composition
 
   std::wstring TakeCommit();
   bool Composing();
@@ -55,6 +58,9 @@ class EngineHost {
   Page GetPage();
 
  private:
+  void LoadEngine();
+  void JoinLoader();
+  HANDLE loader_ = nullptr;  // preload thread
   bool tried_ = false;
   bool fullWidth_ = true;
   bool private_ = false;
@@ -108,5 +114,7 @@ class EngineHost {
   ZHUIN_FN(zhuin_reload_learning)
   ZHUIN_FN(zhuin_session_set_option)
   ZHUIN_FN(zhuin_session_reload_quick_text)
+  ZHUIN_FN(zhuin_session_set_context)
+  ZHUIN_FN(zhuin_session_reconvert)
 #undef ZHUIN_FN
 };

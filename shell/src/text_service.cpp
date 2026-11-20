@@ -238,6 +238,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
     field_ = Field::Normal;  // checked again with the next key
     engine_.SetPrivate(false);
     CheckReload();
+    if (focus && chinese_) engine_.Preload();  // the first key then finds the model loaded
   }
   return S_OK;
 }
@@ -300,6 +301,7 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
   if (field_ == Field::Secure) return Act::None;  // password: every key as typed
 
   if (shift && !ctrl && !alt && !win && vk == VK_SPACE) return Act::ToggleWidth;
+  if (chinese_ && ctrl && alt && !shift && !win && vk == 'R' && !engine_.Composing()) return Act::Reconvert;
   // Ctrl(+Shift)+punctuation key: Chinese punctuation (ASUS Smart Input style).
   if (chinese_ && ctrl && !alt && !win) {
     KeyInfo k;
@@ -349,13 +351,22 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU) return S_OK;
 
   CheckReload();
-  if (!engine_.Composing() && !engine_.Choosing()) {  // a new word: what kind of field is this?
+  const bool fresh = !engine_.Composing() && !engine_.Choosing();
+  if (fresh) {  // a new word: what kind of field is this?
     field_ = CheckField(ctx);
     engine_.SetPrivate(field_ == Field::Private);
   }
   KeyInfo k;
   wchar_t wide = 0;
-  switch (Decide(wp, lp, &k, &wide)) {
+  const Act act = Decide(wp, lp, &k, &wide);
+  // The words typed next continue the text before the caret (it may have moved since the last
+  // commit). Only when the key starts a composition, and never in a password field.
+  std::wstring before;
+  if (fresh && act == Act::Engine && field_ != Field::Secure && TextBeforeCaret(ctx, &before)) engine_.SetContext(before);
+  switch (act) {
+    case Act::Reconvert:
+      *eaten = StartReconversion(ctx) ? TRUE : FALSE;
+      return S_OK;
     case Act::None:
       // A key the IME does not take while associated phrases are shown: close the list.
       if (engine_.Choosing() && !engine_.Composing()) {
@@ -472,6 +483,85 @@ TextService::Field TextService::CheckField(ITfContext* ctx) {
   }
   prop->Release();
   return ran ? found : field_;
+}
+
+bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
+  bool ok = false;
+  auto* session = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
+    TF_SELECTION sel = {};
+    ULONG got = 0;
+    if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
+    ITfRange* r = sel.range;
+    r->Collapse(ec, TF_ANCHOR_START);
+    LONG moved = 0;
+    if (SUCCEEDED(r->ShiftStart(ec, -16, &moved, nullptr))) {
+      wchar_t buf[17] = {};
+      ULONG n = 0;
+      if (moved == 0) {
+        ok = true;  // the caret is at the start of the document
+      } else if (SUCCEEDED(r->GetText(ec, 0, buf, 16, &n))) {
+        out->assign(buf, n);
+        ok = true;
+      }
+    }
+    r->Release();
+    return S_OK;
+  });
+  if (!session) return false;
+  HRESULT hr = E_FAIL;
+  ctx->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READ, &hr);
+  session->Release();
+  return ok;
+}
+
+namespace {
+bool IsHan(wchar_t c) { return (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xD800 && c <= 0xDFFF); }
+}  // namespace
+
+bool TextService::StartReconversion(ITfContext* ctx) {
+  if (field_ == Field::Secure || !engine_.Ensure()) return false;
+  // Select what to reconvert: the selection (at most 32 characters), or else the run of Chinese
+  // characters right before the caret (at most 8).
+  std::wstring text;
+  auto* session = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
+    TF_SELECTION sel = {};
+    ULONG got = 0;
+    if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
+    ITfRange* r = sel.range;
+    BOOL empty = TRUE;
+    r->IsEmpty(ec, &empty);
+    wchar_t buf[34] = {};
+    ULONG n = 0;
+    if (!empty) {
+      if (SUCCEEDED(r->GetText(ec, 0, buf, 33, &n)) && n > 0 && n <= 32) text.assign(buf, n);
+    } else {
+      LONG moved = 0;
+      if (SUCCEEDED(r->ShiftStart(ec, -8, &moved, nullptr)) && moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 8, &n))) {
+        ULONG k = n;
+        while (k > 0 && IsHan(buf[k - 1])) --k;
+        if (k < n && !(buf[k] >= 0xDC00 && buf[k] <= 0xDFFF)) {  // never start inside a surrogate pair
+          LONG skip = 0;
+          r->ShiftStart(ec, static_cast<LONG>(k), &skip, nullptr);
+          text.assign(buf + k, n - k);
+        }
+      }
+    }
+    if (!text.empty()) {  // the composition starts over the selection
+      sel.style.ase = TF_AE_NONE;
+      sel.style.fInterimChar = FALSE;
+      ctx->SetSelection(ec, 1, &sel);
+    }
+    r->Release();
+    return S_OK;
+  });
+  if (!session) return false;
+  HRESULT hr = E_FAIL;
+  ctx->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READWRITE, &hr);
+  session->Release();
+  if (text.empty() || !engine_.Reconvert(text)) return false;
+  engine_.Key(ZHUIN_KEY_DOWN, false);  // candidates of the first word right away
+  ApplyResult(ctx);
+  return true;
 }
 
 void TextService::TogglePunct() {

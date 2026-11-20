@@ -15,7 +15,7 @@
 use crate::bopomofo::{parse_stream, Syllable};
 use crate::engine::{Engine, Segment};
 use crate::keyboard::{dachen_key, keys_to_bopomofo};
-use crate::lexicon::{BOS, UNK};
+use crate::lexicon::UNK;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
@@ -249,6 +249,9 @@ pub struct Session {
     new_user_word: Option<String>,
     /// Index of a closing bracket added automatically (typing it again steps over it).
     auto_close: Option<usize>,
+    /// The last two words before the composition (from the document, or what was just
+    /// committed): the context the first words are converted in.
+    context: crate::engine::Context,
 }
 
 /// Chinese punctuation typed with Ctrl (+ Shift), matching ASUS Smart Input / Microsoft New Phonetic:
@@ -383,6 +386,99 @@ fn is_number_word(t: &str) -> bool {
     t.starts_with(|c: char| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
 }
 
+/// A whole number (at most 16 digits) in Chinese: everyday (一百二十三) or formal (壹佰貳拾參).
+fn chinese_number(n: u64, formal: bool) -> String {
+    let digits: [&str; 10] = if formal {
+        ["零", "壹", "貳", "參", "肆", "伍", "陸", "柒", "捌", "玖"]
+    } else {
+        ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+    };
+    let small: [&str; 4] = if formal { ["仟", "佰", "拾", ""] } else { ["千", "百", "十", ""] };
+    let big = ["", "萬", "億", "兆"];
+    if n == 0 {
+        return digits[0].to_string();
+    }
+    // groups of four digits, highest first
+    let mut groups = Vec::new();
+    let mut m = n;
+    while m > 0 {
+        groups.push((m % 10000) as u32);
+        m /= 10000;
+    }
+    let mut out = String::new();
+    let mut zero = false; // a 零 is owed before the next digit
+    for (gi, &g) in groups.iter().enumerate().rev() {
+        if g == 0 {
+            zero = !out.is_empty();
+            continue;
+        }
+        if !out.is_empty() && g < 1000 {
+            zero = true;
+        }
+        for (k, p) in [1000u32, 100, 10, 1].iter().enumerate() {
+            let d = (g / p % 10) as usize;
+            if d == 0 {
+                if !out.is_empty() {
+                    zero = true;
+                }
+                continue;
+            }
+            if zero {
+                out.push_str(digits[0]);
+                zero = false;
+            }
+            out.push_str(digits[d]);
+            out.push_str(small[k]);
+        }
+        out.push_str(big[gi]);
+        zero = false;
+    }
+    // everyday style: 十, 十五, 十萬 rather than 一十 ...
+    if !formal && out.starts_with("一十") {
+        out = out["一".len()..].to_string();
+    }
+    out
+}
+
+/// Other ways to write a typed number: 一百二十三, 壹佰貳拾參, 1,234 and full-width digits.
+fn number_forms(word: &str) -> Vec<String> {
+    let plain: String = word.chars().filter(|&c| c != ',').collect();
+    let mut out = Vec::new();
+    let (int, frac) = match plain.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (plain.as_str(), None),
+    };
+    if int.is_empty() || int.len() > 16 || !is_digits(int) || frac.is_some_and(|f| !is_digits(f) || f.is_empty()) {
+        return out;
+    }
+    let n: u64 = int.parse().unwrap_or(0);
+    let daily = ["零", "一", "二", "三", "四", "五", "六", "七", "八", "九"];
+    match frac {
+        Some(f) => {
+            let tail: String = f.chars().map(|c| daily[c as usize - '0' as usize]).collect();
+            out.push(format!("{}點{}", chinese_number(n, false), tail));
+        }
+        None => {
+            out.push(chinese_number(n, false));
+            out.push(chinese_number(n, true));
+            if int.len() >= 4 && !word.contains(',') {
+                // 1234567 -> 1,234,567
+                let mut grouped = String::new();
+                for (i, c) in int.chars().enumerate() {
+                    if i > 0 && (int.len() - i) % 3 == 0 {
+                        grouped.push(',');
+                    }
+                    grouped.push(c);
+                }
+                out.push(grouped);
+            }
+        }
+    }
+    out.push(word.chars().map(|c| char::from_u32(c as u32 + 0xFEE0).filter(|_| c.is_ascii_graphic()).unwrap_or(c)).collect());
+    out.dedup();
+    out
+}
+
 /// The end of an English word as a first-tone Chinese syllable: where the longest run of at
 /// least `min_keys` Bopomofo keys (not the whole word) that spells a real first-tone syllable
 /// starts. `auto`: for splitting by itself on Space, so endings of common English words that
@@ -514,6 +610,67 @@ fn item_syllable(keys: &str) -> Syllable {
 impl Session {
     pub fn new() -> Self {
         Session { opts: Options::default(), ..Default::default() }
+    }
+
+    /// Reconversion: put committed `text` (selected in the document) back into the composition,
+    /// so its words can be chosen again. The text is unchanged until the user picks something
+    /// else: each word is pinned to how it was written. Returns false (and changes nothing) if
+    /// it is not something to reconvert (no Chinese, too long, already composing).
+    pub fn reconvert(&mut self, eng: &mut Engine, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
+        if self.is_composing() || chars.is_empty() || chars.len() > 40 || !chars.iter().any(|&c| han(c)) {
+            return false;
+        }
+        self.reset();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if han(c) {
+                let mut j = i;
+                while j < chars.len() && han(chars[j]) {
+                    j += 1;
+                }
+                let run: String = chars[i..j].iter().collect();
+                let mut at = 0; // characters of the run done
+                let run_chars: Vec<char> = run.chars().collect();
+                for id in eng.lex.segment(&run) {
+                    let len = if id == UNK { 1 } else { eng.lex.word_str(id).chars().count() };
+                    let word: String = run_chars[at..at + len].iter().collect();
+                    at += len;
+                    match eng.lex.auto_reading(&word) {
+                        Some(reading) if reading.len() == len => {
+                            let start = self.items.len();
+                            for syl in reading {
+                                self.items.push(Item::Syl(crate::keyboard::syllable_keys(syl)));
+                            }
+                            self.pins.push(Pin { start, end: self.items.len(), text: word });
+                        }
+                        _ => self.items.push(Item::Punct(word)), // no reading: kept as it is
+                    }
+                }
+                i = j;
+            } else if c.is_ascii_alphanumeric() {
+                let mut j = i;
+                while j < chars.len() && chars[j].is_ascii_alphanumeric() {
+                    j += 1;
+                }
+                self.items.push(Item::Eng(chars[i..j].iter().collect()));
+                i = j;
+            } else {
+                self.items.push(Item::Punct(c.to_string()));
+                i += 1;
+            }
+        }
+        self.cursor = 0;
+        self.refresh(eng);
+        true
+    }
+
+    /// The text before the cursor in the document (when the program lets us read it): the
+    /// first words typed are converted as its continuation.
+    pub fn set_context(&mut self, eng: &Engine, text_before: &str) {
+        self.context = eng.context_of(text_before);
     }
 
     pub fn options(&self) -> &Options {
@@ -1057,6 +1214,7 @@ impl Session {
         }
         self.assoc = None;
         self.assoc_from = None; // focus moved: no associated phrases
+        self.context = crate::engine::Context::bos();
     }
 
     /// Would [`Session::handle_key`] consume this key right now? (No side effects.)
@@ -1562,6 +1720,14 @@ impl Session {
         let word = t.trim_end().to_string();
         let mut cands = vec![word.clone()];
         let mut keys = None;
+        if is_number_word(&word) {
+            // a typed number written out in Chinese, formal, grouped or full-width
+            for f in number_forms(&word) {
+                if !cands.contains(&f) {
+                    cands.push(f);
+                }
+            }
+        }
         if is_bopomofo_keys(&word) {
             let syl = parse_stream(&keys_to_bopomofo(&word), 0);
             if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
@@ -1725,6 +1891,8 @@ impl Session {
             self.commit.push_str(&v.text);
         }
         self.reset();
+        // What comes next continues what was just committed (until the document says otherwise).
+        self.context = eng.context_of(&self.commit);
         if self.opts.assoc {
             self.assoc_from = last_word;
         }
@@ -1949,11 +2117,16 @@ impl Session {
         let reading = crate::bopomofo::format_reading(&run.input[seg.start..seg.end]);
         let unk = seg.unk; // no lexicon word: only English / emoji alternatives are possible
         let word_id = |s: &Segment| eng.lex.word_id(&s.text).filter(|&id| id > UNK).unwrap_or(UNK);
-        let v = if k >= 1 { word_id(&run.best[k - 1]) } else { BOS };
-        let u = if k >= 2 { word_id(&run.best[k - 2]) } else { BOS };
+        // The two words before this one: earlier words of the run, else the context.
+        let ctx = if run.first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
+        let mut before = vec![ctx.u, ctx.v];
+        before.extend(run.best[..k].iter().map(word_id));
+        let (u, v) = (before[before.len() - 2], before[before.len() - 1]);
+        // The first word of the composition may also complete the text before it (一 + 個).
+        let here = if k == 0 { ctx } else { crate::engine::Context::words(u, v) };
         let cur_len = seg.end - seg.start;
 
-        let mut raw = if unk { Vec::new() } else { eng.word_candidates(&run.input, seg.start, (u, v)) };
+        let mut raw = if unk { Vec::new() } else { eng.word_candidates(&run.input, seg.start, &here) };
         // Words the user picked before move up (when learning is on).
         for c in raw.iter_mut() {
             c.2 += eng.pick_bonus(&c.1);
@@ -1968,8 +2141,9 @@ impl Session {
         // first, then best score.
         let mut user: Vec<(usize, usize, String, f64)> = Vec::new(); // (back, len, text, score)
         for s in seg.start.saturating_sub(eng.lex.max_len().saturating_sub(1))..=seg.start {
-            let (back, ctx) = (seg.start - s, if s == seg.start { (u, v) } else { (BOS, BOS) });
-            for (len, text, score) in eng.word_candidates(&run.input, s, ctx) {
+            let back = seg.start - s;
+            let ctx = if s == seg.start { here.clone() } else { crate::engine::Context::bos() };
+            for (len, text, score) in eng.word_candidates(&run.input, s, &ctx) {
                 if s + len > local && eng.is_user_word(&text) && !user.iter().any(|x| x.0 == back && x.1 == len && x.2 == text) {
                     user.push((back, len, text, score));
                 }
@@ -2012,6 +2186,12 @@ impl Session {
             let digits = typed.trim_end_matches(' ');
             if self.opts.numbers && is_digits(digits) {
                 cands.insert(cands.len().min(1), Cand { text: digits.to_string(), len: cur_len, english: true, back: 0 });
+                // ... and written out in Chinese: everyday right after it, the rest at the end
+                let forms = number_forms(digits);
+                for (j, f) in forms.into_iter().filter(|f| f != digits).enumerate() {
+                    let at = if j == 0 { cands.len().min(2) } else { cands.len() };
+                    cands.insert(at, Cand { text: f, len: cur_len, english: true, back: 0 });
+                }
             }
         }
         if self.opts.emoji {
@@ -2240,7 +2420,13 @@ impl Session {
                 // right after a typed number, measure words come first (30個, 2025年)
                 let after_number = self.opts.numbers
                     && matches!(first.checked_sub(1).and_then(|j| self.items.get(j)), Some(Item::Eng(t)) if is_number_word(t.trim_end()));
-                let best = eng.convert_ex(&input, 1, &pins, after_number).into_iter().next().map(|c| c.segments).unwrap_or_default();
+                let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
+                let best = eng
+                    .convert_in_context(&input, 1, &pins, after_number, &ctx)
+                    .into_iter()
+                    .next()
+                    .map(|c| c.segments)
+                    .unwrap_or_default();
                 runs.push(RunView { first, input, best });
             } else {
                 i += 1;

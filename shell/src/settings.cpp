@@ -38,17 +38,16 @@ ZhuinSettings LoadSettings() {
   s.fontSize = GetInt(L"FontSize", s.fontSize, path);
   s.numbers = GetInt(L"Numbers", 1, path) != 0;
   s.lightTone = GetInt(L"LightTone", 1, path) != 0;
+  s.fuzzyEnEng = GetInt(L"FuzzyEnEng", 0, path) != 0;
+  s.fuzzyZhZ = GetInt(L"FuzzyZhZ", 0, path) != 0;
+  s.fuzzyChC = GetInt(L"FuzzyChC", 0, path) != 0;
+  s.fuzzyShS = GetInt(L"FuzzyShS", 0, path) != 0;
   // "Associations" (not the old "Assoc", saved as 1 by earlier versions): off unless switched on again.
   s.assoc = GetInt(L"Associations", 0, path) != 0;
   s.autoPair = GetInt(L"AutoPair", 1, path) != 0;
   s.simplified = GetInt(L"Simplified", 0, path) != 0;
   s.appModes = GetInt(L"AppModes", 1, path) != 0;
-  s.checkUpdates = GetInt(L"CheckUpdates", 1, path) != 0;
   s.reloadLearning = GetInt(L"ReloadLearning", 0, path);
-  s.lastUpdateCheck = GetInt(L"LastUpdateCheck", 0, path);
-  wchar_t upd[32] = {};
-  GetPrivateProfileStringW(L"Zhuin", L"UpdateAvailable", L"", upd, 32, path.c_str());
-  s.updateAvailable = upd;
   s.layout = GetInt(L"Layout", 0, path) == 1 ? 1 : 0;
   s.theme = GetInt(L"Theme", 0, path);
   if (s.theme < 0 || s.theme > 2) s.theme = 0;
@@ -85,14 +84,15 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"FontSize", s.fontSize);
   putInt(L"Numbers", s.numbers);
   putInt(L"LightTone", s.lightTone);
+  putInt(L"FuzzyEnEng", s.fuzzyEnEng);
+  putInt(L"FuzzyZhZ", s.fuzzyZhZ);
+  putInt(L"FuzzyChC", s.fuzzyChC);
+  putInt(L"FuzzyShS", s.fuzzyShS);
   putInt(L"Associations", s.assoc);
   putInt(L"AutoPair", s.autoPair);
   putInt(L"Simplified", s.simplified);
   putInt(L"AppModes", s.appModes);
-  putInt(L"CheckUpdates", s.checkUpdates);
   putInt(L"ReloadLearning", s.reloadLearning);
-  putInt(L"LastUpdateCheck", s.lastUpdateCheck);
-  ok &= WritePrivateProfileStringW(L"Zhuin", L"UpdateAvailable", s.updateAvailable.c_str(), path.c_str()) != 0;
   putInt(L"Layout", s.layout);
   putInt(L"Theme", s.theme);
   putInt(L"ShowReading", s.showReading);
@@ -455,8 +455,6 @@ int ImportUserData(const std::wstring& folder, std::wstring* error) {
   s.resetPicks = before.resetPicks;
   s.resetSentences = before.resetSentences;
   s.reloadLearning = before.reloadLearning + 1;
-  s.lastUpdateCheck = before.lastUpdateCheck;
-  s.updateAvailable = before.updateAvailable;
   SaveSettings(s);
   return n;
 }

@@ -29,20 +29,19 @@ bool Load(HMODULE lib, const char* name, T& out) {
 }  // namespace
 
 EngineHost::~EngineHost() {
+  JoinLoader();
   if (session_ && zhuin_session_free_) zhuin_session_free_(session_);
   if (engine_ && zhuin_close_) zhuin_close_(engine_);
   // The library stays loaded for the life of the process (TSF DLLs are
   // unloaded unpredictably; unloading a Rust cdylib is not worth the risk).
 }
 
-bool EngineHost::Ensure() {
-  if (session_) return true;
-  if (tried_) return false;
-  tried_ = true;
-
+// Loads the library and the model (no session yet). Runs on the preload thread or, without a
+// preload, on the first key; touches only lib_, the function pointers and engine_.
+void EngineHost::LoadEngine() {
   std::wstring dir = ModuleDir();
   lib_ = LoadLibraryW((dir + L"\\zhuin_ffi.dll").c_str());
-  if (!lib_) return false;
+  if (!lib_) return;
 
   bool ok = true;
 #define ZHUIN_LOAD(name) ok &= Load(lib_, #name, name##_);
@@ -90,15 +89,43 @@ bool EngineHost::Ensure() {
   ZHUIN_LOAD(zhuin_reload_learning)
   ZHUIN_LOAD(zhuin_session_set_option)
   ZHUIN_LOAD(zhuin_session_reload_quick_text)
+  ZHUIN_LOAD(zhuin_session_set_context)
+  ZHUIN_LOAD(zhuin_session_reconvert)
 #undef ZHUIN_LOAD
-  if (!ok || zhuin_abi_version_() != ZHUIN_ABI_VERSION) return false;
+  if (!ok || zhuin_abi_version_() != ZHUIN_ABI_VERSION) return;
 
   // Model: <dll dir>\model, else the shared <dll dir>\..\model (x64/x86 side by side).
   std::wstring model = dir + L"\\model";
   if (GetFileAttributesW((model + L"\\model.bin").c_str()) == INVALID_FILE_ATTRIBUTES) model = dir + L"\\..\\model";
   std::string user = ToUtf8(UserDataDir() + L"\\user.tsv");
   engine_ = zhuin_open_(ToUtf8(model).c_str(), user.c_str());
-  if (!engine_) return false;
+}
+
+void EngineHost::Preload() {
+  if (tried_ || loader_) return;
+  loader_ = CreateThread(
+      nullptr, 0,
+      [](LPVOID self) -> DWORD {
+        static_cast<EngineHost*>(self)->LoadEngine();
+        return 0;
+      },
+      this, 0, nullptr);
+}
+
+void EngineHost::JoinLoader() {
+  if (!loader_) return;
+  WaitForSingleObject(loader_, INFINITE);
+  CloseHandle(loader_);
+  loader_ = nullptr;
+  tried_ = true;
+}
+
+bool EngineHost::Ensure() {
+  if (session_) return true;
+  if (loader_) JoinLoader();  // usually finished long ago
+  else if (!tried_) LoadEngine();
+  tried_ = true;
+  if (!engine_ || session_) return session_ != nullptr;
   session_ = zhuin_session_new_(engine_);
   if (!session_) return false;
   ApplySettings(LoadSettings());
@@ -119,6 +146,10 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   zhuin_set_light_tone_lenient_(engine_, s.lightTone ? 1 : 0);
   zhuin_session_set_option_(session_, "auto_pair", s.autoPair ? 1 : 0);
   zhuin_session_set_option_(session_, "simplified", s.simplified ? 1 : 0);
+  zhuin_session_set_option_(session_, "fuzzy_en_eng", s.fuzzyEnEng ? 1 : 0);
+  zhuin_session_set_option_(session_, "fuzzy_zh_z", s.fuzzyZhZ ? 1 : 0);
+  zhuin_session_set_option_(session_, "fuzzy_ch_c", s.fuzzyChC ? 1 : 0);
+  zhuin_session_set_option_(session_, "fuzzy_sh_s", s.fuzzyShS ? 1 : 0);
 }
 
 void EngineHost::ReloadQuickText() {
@@ -126,13 +157,13 @@ void EngineHost::ReloadQuickText() {
 }
 
 void EngineHost::ReloadLearning() {
-  if (engine_) zhuin_reload_learning_(engine_);
+  if (session_) zhuin_reload_learning_(engine_);
 }
 
 void EngineHost::SetPrivate(bool on) {
   if (on == private_) return;
   private_ = on;
-  if (engine_) zhuin_set_learning_(engine_, learn_ && !private_ ? 1 : 0);
+  if (session_) zhuin_set_learning_(engine_, learn_ && !private_ ? 1 : 0);
 }
 
 void EngineHost::SetFullWidth(bool on) {
@@ -141,7 +172,7 @@ void EngineHost::SetFullWidth(bool on) {
 }
 
 void EngineHost::ReloadUserWords() {
-  if (engine_) zhuin_reload_user_words_(engine_);
+  if (session_) zhuin_reload_user_words_(engine_);
 }
 
 bool EngineHost::WouldHandle(unsigned key, bool shift) {
@@ -166,13 +197,19 @@ bool EngineHost::CandidateMenu(unsigned row) {
   return session_ && zhuin_session_candidate_menu_(session_, row) != 0;
 }
 void EngineHost::ResetLearning(bool picks, bool sentences) {
-  if (engine_) zhuin_reset_learning_(engine_, picks ? 1 : 0, sentences ? 1 : 0);
+  if (session_) zhuin_reset_learning_(engine_, picks ? 1 : 0, sentences ? 1 : 0);
 }
 bool EngineHost::ToggleGrid() {
   return session_ && zhuin_session_toggle_grid_(session_) != 0;
 }
 std::wstring EngineHost::Clipboard() {
   return session_ ? FromUtf8(zhuin_session_clipboard_(session_)) : std::wstring();
+}
+void EngineHost::SetContext(const std::wstring& before) {
+  if (session_) zhuin_session_set_context_(session_, ToUtf8(before).c_str());
+}
+bool EngineHost::Reconvert(const std::wstring& text) {
+  return Ensure() && zhuin_session_reconvert_(session_, ToUtf8(text).c_str()) != 0;
 }
 void EngineHost::Flush() {
   if (session_) zhuin_session_flush_(session_);

@@ -9,7 +9,7 @@
 namespace {
 
 enum MenuId : UINT {
-  kMenuChinese = 1, kMenuEnglish, kMenuPunct, kMenuWidth, kMenuSettings, kMenuUserWords, kMenuSimplified, kMenuUpdate
+  kMenuChinese = 1, kMenuEnglish, kMenuPunct, kMenuWidth, kMenuSettings, kMenuUserWords, kMenuSimplified
 };
 
 // GUID_LBI_INPUTMODE: a TIP's button with this item GUID is shown by Windows 8+ in the taskbar
@@ -41,11 +41,6 @@ struct Entry {
 };
 std::vector<Entry> Entries(ModeController* o) {
   std::vector<Entry> out;
-  const std::wstring update = o->UpdateAvailable();
-  if (!update.empty()) {
-    out.push_back({kMenuUpdate, L"有新版本 " + update + L"，前往下載…", false});
-    out.push_back({0, L"", false});
-  }
   for (const MenuEntry& m : kMenu) {
     if (!m.text) {
       out.push_back({0, L"", false});
@@ -242,10 +237,6 @@ STDMETHODIMP LangBarButton::OnMenuSelect(UINT id) {
     case kMenuSettings: owner_->OpenSettings(); break;
     case kMenuUserWords: owner_->OpenUserWords(); break;
     case kMenuSimplified: owner_->ToggleSimplified(); break;
-    case kMenuUpdate:
-      ShellExecuteW(nullptr, L"open", L"https://github.com/iansu0826-collab/Zhuin/releases/latest", nullptr, nullptr,
-                    SW_SHOWNORMAL);
-      break;
   }
   return S_OK;
 }

@@ -185,11 +185,47 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    11
+    12
 }
 
-/// Switch a session option by name: "auto_pair", "simplified", "numbers", "assoc", "emoji",
-/// "mixed_english". Returns 1 if the name is known.
+/// The text before the cursor in the document (UTF-8, a few characters are enough): the first
+/// words typed next are converted as its continuation. NULL or "" = start of a sentence.
+///
+/// # Safety
+/// `s` must be valid; `text` NULL or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_set_context(s: *mut ZhuinSession, text: *const c_char) {
+    guard((), || {
+        let Some(s) = sess(s) else { return };
+        // SAFETY: the engine outlives its sessions (see zhuin_session_new).
+        let Some(e) = (unsafe { s.engine.as_ref() }) else { return };
+        let text = cstr(text).unwrap_or("");
+        s.session.set_context(&e.engine, text);
+    })
+}
+
+/// Reconversion: put committed `text` (the selection in the document, UTF-8) back into the
+/// composition, unchanged until another candidate is picked. Returns 1 if it did; then the
+/// caller replaces the selection with the composition (preedit).
+///
+/// # Safety
+/// `s` must be valid; `text` NULL or a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_reconvert(s: *mut ZhuinSession, text: *const c_char) -> i32 {
+    guard(0, || {
+        let Some(s) = sess(s) else { return 0 };
+        let Some(text) = cstr(text) else { return 0 };
+        // SAFETY: as above.
+        let Some(e) = (unsafe { s.engine.as_mut() }) else { return 0 };
+        let ok = s.session.reconvert(&mut e.engine, text);
+        s.sync();
+        i32::from(ok)
+    })
+}
+
+/// Switch an option by name: "auto_pair", "simplified", "numbers", "assoc", "emoji",
+/// "mixed_english", and the fuzzy sounds "fuzzy_en_eng" (ㄣ/ㄥ), "fuzzy_zh_z" (ㄓ/ㄗ),
+/// "fuzzy_ch_c" (ㄔ/ㄘ), "fuzzy_sh_s" (ㄕ/ㄙ). Returns 1 if the name is known.
 ///
 /// # Safety
 /// `s` must be valid and `name` a NUL-terminated string.
@@ -197,8 +233,28 @@ pub extern "C" fn zhuin_abi_version() -> u32 {
 pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *const c_char, on: i32) -> i32 {
     guard(0, || {
         let (Some(s), Some(name)) = (sess(s), cstr(name)) else { return 0 };
-        let mut o = s.session.options().clone();
         let on = on != 0;
+        // Fuzzy sounds are engine options.
+        let fuzzy = match name {
+            "fuzzy_en_eng" => Some(zhuin_core::engine::FUZZY_EN_ENG),
+            "fuzzy_zh_z" => Some(zhuin_core::engine::FUZZY_ZH_Z),
+            "fuzzy_ch_c" => Some(zhuin_core::engine::FUZZY_CH_C),
+            "fuzzy_sh_s" => Some(zhuin_core::engine::FUZZY_SH_S),
+            _ => None,
+        };
+        if let Some(bit) = fuzzy {
+            // SAFETY: the engine outlives its sessions (see zhuin_session_new).
+            if let Some(e) = unsafe { s.engine.as_mut() } {
+                if on {
+                    e.engine.opts.fuzzy |= bit;
+                } else {
+                    e.engine.opts.fuzzy &= !bit;
+                }
+            }
+            s.sync();
+            return 1;
+        }
+        let mut o = s.session.options().clone();
         match name {
             "auto_pair" => o.auto_pair = on,
             "simplified" => o.simplified = on,

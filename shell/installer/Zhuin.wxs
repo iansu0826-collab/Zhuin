@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Zhuin MSI (WiX v4). Build with installer/build-msi.ps1, or:
-    wix build installer/Zhuin.wxs -arch x64 -d Version=0.2.0 -d DistDir=<dist> -d ModelDir=<dir with model.bin> -o Zhuin.msi
+  Zhuin MSI (WiX v4 with WixToolset.UI.wixext). Build with installer/build-msi.ps1, or:
+    wix build installer/Zhuin.wxs -loc installer/Zhuin.zh-TW.wxl -ext WixToolset.UI.wixext -culture zh-TW -arch x64
+              -d Version=0.2.0 -d DistDir=<dist> -d SrcDir=<this folder> -d ModelDir=<dir with model.bin> -o Zhuin.msi
   DistDir contains x64\ and x86\ (zhuin_tip.dll, zhuin_ffi.dll; x64 also zhuin_settings.exe).
   ModelDir is optional; without it the installer ships no language model.
 -->
@@ -12,6 +13,50 @@
     <!-- The old version is removed after the new one is installed (see RetireOld). -->
     <MajorUpgrade Schedule="afterInstallFinalize" DowngradeErrorMessage="已安裝較新版本的 Zhuin，無法安裝舊版。" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Installer pages: welcome (what it does), ready, progress, then success or failure. -->
+    <UI Id="ZhuinUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Microsoft JhengHei UI" Size="9" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Microsoft JhengHei UI" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Microsoft JhengHei UI" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+      <DialogRef Id="VerifyReadyDlg" />
+      <DialogRef Id="ExitDialog" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="1" Condition="NOT Installed OR PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <!-- Finish: offer to restart programs that still use the old version; open the quick start
+           if the box is ticked (ticked on a first install). Runs as the user. -->
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="AfterInstallWelcome" Order="1"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="AfterInstall" Order="2"
+               Condition="NOT WIXUI_EXITDIALOGOPTIONALCHECKBOX AND NOT Installed" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="!(loc.QuickStartCheckBox)" />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Action="SetExitTextNew" Value="!(loc.ExitTextNew)" After="FindRelatedProducts"
+                 Sequence="ui" Condition="NOT WIX_UPGRADE_DETECTED" />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Action="SetExitTextUpgrade" Value="!(loc.ExitTextUpgrade)" After="SetExitTextNew"
+                 Sequence="ui" Condition="WIX_UPGRADE_DETECTED" />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" After="SetExitTextUpgrade" Sequence="ui"
+                 Condition="NOT WIX_UPGRADE_DETECTED AND NOT Installed" />
 
     <Icon Id="ZhuinIcon" SourceFile="$(SrcDir)\..\res\zhuin.ico" />
     <Property Id="ARPPRODUCTICON" Value="ZhuinIcon" />
@@ -102,6 +147,11 @@
     <CustomAction Id="RetireOld" FileRef="SettingsExeFile" Execute="deferred" Impersonate="no" Return="ignore"
                   ExeCommand="/retire &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot;" />
     <CustomAction Id="DisableForUser" FileRef="SettingsExeFile" ExeCommand="/disable" Return="ignore" />
+    <!-- From the last page (see ZhuinUI). -->
+    <CustomAction Id="AfterInstall" FileRef="SettingsExeFile" Return="asyncNoWait"
+                  ExeCommand="/after-install &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot;" />
+    <CustomAction Id="AfterInstallWelcome" FileRef="SettingsExeFile" Return="asyncNoWait"
+                  ExeCommand="/after-install &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot; /welcome" />
 
     <InstallExecuteSequence>
       <Custom Action="DisableForUser" Before="InstallInitialize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />

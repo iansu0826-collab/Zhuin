@@ -159,6 +159,12 @@ float SettingsUI::MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, 
   return std::ceil(h);
 }
 
+int SettingsUI::PageNamed(const wchar_t* name) const {
+  for (int i = 0; i < PageCount(); ++i)
+    if (pages_[i].name == name) return i;
+  return 0;
+}
+
 int SettingsUI::HelpPage() const {
   for (int i = 0; i < PageCount(); ++i)
     if (pages_[i].name == L"說明") return i;
@@ -223,11 +229,6 @@ void SettingsUI::SetLearningStats(size_t picks, size_t sentences) {
   Layout();
 }
 
-void SettingsUI::SetUpdateStatus(std::wstring status) {
-  updateStatus_ = std::move(status);
-  BuildPages();
-  Layout();
-}
 
 void SettingsUI::SetSize(float wDip, float hDip) {
   w_ = wDip;
@@ -401,7 +402,12 @@ void SettingsUI::BuildPages() {
                      toggle(L"輕聲字可用本調輸入", L"「這個」打成 ㄓㄜˋ ㄍㄜˋ 也能選對", &ZhuinSettings::lightTone),
                      toggle(L"聯想詞", L"送出後列出常接在後面的詞，用 Shift＋選字鍵選取（預設關閉）", &ZhuinSettings::assoc),
                      toggle(L"Emoji 候選", L"候選清單中出現相關的 Emoji", &ZhuinSettings::emoji),
-                     toggle(L"輸出簡體字", L"照常打注音、看繁體候選，送出時轉成簡體；工作列的中／英選單也能切換", &ZhuinSettings::simplified)}});
+                     toggle(L"輸出簡體字", L"照常打注音、看繁體候選，送出時轉成簡體；工作列的中／英選單也能切換", &ZhuinSettings::simplified),
+                     header(L"模糊音（分不清的音，打哪一個都找得到）"),
+                     toggle(L"ㄣ／ㄥ", L"例如 ㄓㄣ 也找得到「蒸」、ㄒㄧㄥ 也找得到「新」", &ZhuinSettings::fuzzyEnEng),
+                     toggle(L"ㄓ／ㄗ", L"例如 ㄗˋ 也找得到「至」", &ZhuinSettings::fuzzyZhZ),
+                     toggle(L"ㄔ／ㄘ", L"例如 ㄘ 也找得到「吃」", &ZhuinSettings::fuzzyChC),
+                     toggle(L"ㄕ／ㄙ", L"例如 ㄙˋ 也找得到「是」", &ZhuinSettings::fuzzyShS)}});
 
   pages_.push_back({L"\xE8C1", L"標點與全形",
                     {toggle(L"使用中文標點", L"Ctrl＋符號鍵輸入中文標點（華碩智慧輸入法風格）", &ZhuinSettings::chinesePunct),
@@ -446,6 +452,27 @@ void SettingsUI::BuildPages() {
                          Action::ImportWords));
   pages_.push_back({L"\xE8F1", L"詞彙與學習", std::move(words)});
 
+  // Quick start: shown once after the first install (zhuin_settings /welcome), and kept here.
+  pages_.push_back(
+      {L"\xE7BE", L"快速上手",
+       {header(L"1　切換到 Zhuin"),
+        info(L"Windows 鍵＋空白鍵", L"切換輸入法，直到工作列右下角出現「中」。單按 Shift 切換中文／英文。"),
+        button(L"設為預設輸入法", L"每個程式一開始就使用 Zhuin，不必每次切換", L"設為預設", Action::MakeDefault),
+        header(L"2　連續打一整句"),
+        info(L"大千鍵盤＋聲調鍵",
+             L"每個字打完按聲調鍵（3 ˇ、4 ˋ、6 ˊ、7 ˙），一聲按空白。不必每個字都選：Zhuin 依整句自動選字，"
+             L"組字區有底線，打完按 Enter 送出。\n例如打 ㄐㄧㄣ ㄊㄧㄢ ㄊㄧㄢ ㄑㄧˋ ㄏㄣˇ ㄏㄠˇ，得到「今天天氣很好」。"),
+        header(L"3　修改選錯的字"),
+        info(L"← →　↓　數字鍵", L"用 ← → 移到選錯的字，按 ↓ 打開候選清單，用數字鍵選。選過的字詞會記住，下次排在前面。"),
+        info(L"已經送出的字：Ctrl＋Alt＋R", L"選取文字（或游標停在剛打的字後面）按 Ctrl＋Alt＋R，文字回到組字區重新選字。"),
+        header(L"4　常用按鍵"),
+        info(L"送出與取消", L"Enter 送出、Esc 取消、Backspace 刪除；Shift＋空白 切換全形／半形"),
+        info(L"中文標點", L"Ctrl＋,＝，　Ctrl＋.＝。　Ctrl＋'＝、　Ctrl＋[＝「　Ctrl＋]＝」"),
+        info(L"符號與數字", L"` 鍵（數字 1 左邊）打開符號選單；數字照打，在數字上按 ↓ 可改成一百二十三、壹佰貳拾參"),
+        header(L"5　讓 Zhuin 更懂你"),
+        button(L"加入自己的詞", L"人名、專有名詞加入後永遠排在第一個；也可以在候選字上按右鍵加入", L"前往", Action::GoWords),
+        info(L"還有問題？", L"按 F1 搜尋說明，例如：全形、模糊音、刪除詞、emoji")}});
+
   // Help: every topic by category, or the search results.
   std::vector<Item> help;
   help.push_back(Item{Kind::Search});
@@ -475,10 +502,6 @@ void SettingsUI::BuildPages() {
   pages_.push_back({L"\xE946", L"關於",
                     {info(L"Zhuin 注音輸入法", version_.empty() ? L"版本資訊無法取得" : version_),
                      info(L"語言模型", model_.empty() ? L"找不到 model.bin" : model_),
-                     toggle(L"自動檢查更新", L"開啟設定時查詢 GitHub 有沒有新版本（每天最多一次）", &ZhuinSettings::checkUpdates),
-                     button(L"檢查更新", updateStatus_.empty() ? L"還沒有檢查" : updateStatus_, L"立即檢查", Action::CheckUpdate),
-                     button(s_.updateAvailable.empty() ? L"下載頁面" : L"下載新版本 " + s_.updateAvailable,
-                            L"到 GitHub Releases 取得最新版本", L"開啟", Action::OpenReleases),
                      button(L"解除安裝 Zhuin", L"自訂詞彙與學習紀錄會保留在使用者資料夾", L"解除安裝…", Action::Uninstall, true)}});
   if (page_ >= PageCount()) page_ = 0;
 }

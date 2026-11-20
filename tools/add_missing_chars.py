@@ -4,8 +4,8 @@ characters (芶, 兙 …) can still be typed.
 
 Usage: add_missing_chars.py --moe dict-revised.json --lexicon lexicon.tsv > extra_chars.tsv
 
-Characters: all Big5 (cp950) hanzi, plus CJK Unified Ideographs (basic block and Extension A)
-that are not Simplified-only forms. Readings, in this order:
+Characters: all Big5 (cp950) hanzi, plus CJK Unified Ideographs (basic block, Extension A and
+Extensions B to I) that are not Simplified-only forms. Readings, in this order:
   1. a variant (「X」的異體字 in the MOE dictionary) takes the readings of X from the lexicon;
   2. pypinyin's per-character readings (from Unicode Unihan), converted to Bopomofo.
 Characters without any reading are skipped (listed on stderr).
@@ -44,11 +44,13 @@ def main():
                 if m:
                     variant_of.setdefault(t, []).append(m.group(1))
     chars = []
-    for i in list(range(0x3400, 0x4DC0)) + list(range(0x4E00, 0xA000)) + list(range(0xF900, 0xFB00)):
+    # Extensions B to I (U+20000 ...) as well: rare characters of names and old texts.
+    ext = list(range(0x20000, 0x2A6E0)) + list(range(0x2A700, 0x2EBF0)) + list(range(0x2EBF0, 0x2EE60)) + list(range(0x30000, 0x323B0))
+    for i in list(range(0x3400, 0x4DC0)) + list(range(0x4E00, 0xA000)) + list(range(0xF900, 0xFB00)) + ext:
         c = chr(i)
         if c in readings:
             continue
-        if is_big5(c) or (i < 0xF900 and s2t(c) == c):
+        if is_big5(c) or ((i < 0xF900 or i >= 0x20000) and s2t(c) == c):
             chars.append(c)
     added = 0
     missing = []

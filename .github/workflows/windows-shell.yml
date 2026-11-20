@@ -47,7 +47,7 @@ jobs:
           Copy-Item shell/scripts/*.ps1 dist/
           # Everything needed to build an MSI with a real model: dist/installer/build-msi.ps1 (+ Zhuin.wxs) and dist/res/zhuin.ico
           New-Item -ItemType Directory -Force dist/installer, dist/res | Out-Null
-          Copy-Item shell/installer/Zhuin.wxs, shell/installer/build-msi.ps1 dist/installer/
+          Copy-Item shell/installer/Zhuin.wxs, shell/installer/Zhuin.zh-TW.wxl, shell/installer/build-msi.ps1 dist/installer/
           Copy-Item shell/res/zhuin.ico dist/res/
           Get-ChildItem -Recurse dist | Select-Object FullName, Length
       - name: Build CLI and a sample model (for the MSI smoke test)
@@ -55,16 +55,18 @@ jobs:
         run: |
           cargo build --release -p zhuin-cli --target x86_64-pc-windows-msvc
           target/x86_64-pc-windows-msvc/release/zhuin.exe train --lexicon data/sample/lexicon.tsv --corpus data/sample/corpus.txt --out build/samplemodel
-      - name: Build MSI (sample model; real models are packaged locally with build-msi.ps1)
+      - name: Build MSI (sample model; the release workflow on msi-download packages the real one)
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 4.0.5
           $env:PATH += ";$env:USERPROFILE\.dotnet\tools"
           ./shell/installer/build-msi.ps1 -Dist dist -Model build/samplemodel -Version "0.2.$env:GITHUB_RUN_NUMBER" -Out dist/Zhuin-sample-model.msi
+          # A newer version for the upgrade test (installed over the first while its files are in use).
+          ./shell/installer/build-msi.ps1 -Dist dist -Model build/samplemodel -Version "0.3.$env:GITHUB_RUN_NUMBER" -Out build/Zhuin-sample-model-next.msi
           Get-Item dist/Zhuin-sample-model.msi | Select-Object FullName, Length
-      - name: MSI install / smoke test / uninstall
+      - name: MSI install / upgrade while in use / smoke test / uninstall
         shell: pwsh
-        run: ./shell/installer/smoke-test.ps1 -Msi dist/Zhuin-sample-model.msi
+        run: ./shell/installer/smoke-test.ps1 -Msi dist/Zhuin-sample-model.msi -UpgradeMsi build/Zhuin-sample-model-next.msi
       - name: Developer tools (dumpbin)
         uses: ilammy/msvc-dev-cmd@v1
       - name: Show DLL dependencies (must be system DLLs only)
@@ -98,8 +100,37 @@ jobs:
           git commit -q -m "Windows binaries for $env:GITHUB_SHA"
           git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" windows-build
 
-  # Memory, address space and key latency of the engine with the real model (from the latest
-  # release), in a 64-bit and a 32-bit process; plus the learning files at a large size.
+  # Real typing: install the MSI, make Zhuin the default input method, press keys in Notepad and
+  # read back what it received.
+  typing:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zhuin-windows
+          path: dist
+      - name: Install
+        shell: pwsh
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$pwd\dist\Zhuin-sample-model.msi`"", '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "msiexec $($p.ExitCode)" }
+          $tip = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\CLSID\{6365A6CA-0250-43D3-9E36-62347A588B14}\InprocServer32').'(default)'
+          "SETTINGS=$(Split-Path $tip)\zhuin_settings.exe" >> $env:GITHUB_ENV
+      - name: Type into Notepad
+        shell: pwsh
+        run: ./shell/installer/typing-test.ps1 -Settings $env:SETTINGS
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: typing-test-screenshot
+          path: ${{ runner.temp }}/typing-test.png
+          retention-days: 7
+
+  # Memory, address space and key latency of the engine with the real model (the parts on the
+  # msi-download branch, which the next release packages), in a 64-bit and a 32-bit process;
+  # plus the learning files at a large size.
   resources:
     needs: build
     runs-on: windows-latest
@@ -109,17 +140,15 @@ jobs:
         with:
           name: zhuin-windows
           path: dist
-      - name: Real model from the latest release
+      - uses: actions/checkout@v4
+        with:
+          ref: msi-download
+          path: rel
+      - name: Real model (joined from the parts on msi-download)
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download --repo $env:GITHUB_REPOSITORY --pattern '*.msi' --dir rel
-          $msi = (Get-ChildItem rel/*.msi)[0].FullName
-          Start-Process msiexec.exe -ArgumentList '/a', "`"$msi`"", '/qn', "TARGETDIR=$env:RUNNER_TEMP\zx" -Wait
-          $m = Get-ChildItem "$env:RUNNER_TEMP\zx" -Recurse -Filter model.bin | Select-Object -First 1
-          Write-Host "model: $($m.FullName) $([math]::Round($m.Length / 1MB)) MB"
-          "MODEL=$($m.DirectoryName)" >> $env:GITHUB_ENV
+          ./shell/installer/join-model.ps1 -Parts rel -Out "$env:RUNNER_TEMP\model"
+          "MODEL=$env:RUNNER_TEMP\model" >> $env:GITHUB_ENV
       - name: 64-bit process
         shell: pwsh
         run: ./shell/installer/resource-check.ps1 -Dll "$pwd\dist\x64\zhuin_ffi.dll" -Model $env:MODEL -Work "$env:RUNNER_TEMP\w64"
@@ -136,50 +165,3 @@ jobs:
             Write-Host "exit code $LASTEXITCODE (largest free block about $mb MB)"
           }
           exit 0
-
-  # MSI built on Linux with wixl (same layout as Zhuin.wxs), then installed and tested on Windows.
-  wixl-msi:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: zhuin-windows
-          path: dist
-      - name: Tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q wixl msitools
-      - name: Sample model
-        run: |
-          cargo build --release -p zhuin-cli
-          target/release/zhuin train --lexicon data/sample/lexicon.tsv --corpus data/sample/corpus.txt --out build/samplemodel
-      - name: Build MSI with wixl
-        run: |
-          shell/installer/build-msi-linux.sh dist build/samplemodel "0.4.$GITHUB_RUN_NUMBER" Zhuin-wixl-sample.msi
-          # A newer version for the upgrade test (installed over the first while its files are in use).
-          shell/installer/build-msi-linux.sh dist build/samplemodel "0.5.$GITHUB_RUN_NUMBER" Zhuin-wixl-sample-next.msi
-          msiinfo export Zhuin-wixl-sample.msi InstallExecuteSequence | sort -t$'\t' -k3 -n
-          echo "Components (GUIDs must differ between versions):"
-          msiinfo export Zhuin-wixl-sample.msi Component | cut -f1,2,3 | sort
-          msiinfo export Zhuin-wixl-sample-next.msi Component | cut -f1,2,3 | sort
-      - uses: actions/upload-artifact@v4
-        with:
-          name: zhuin-wixl-sample-msi
-          path: |
-            Zhuin-wixl-sample.msi
-            Zhuin-wixl-sample-next.msi
-          retention-days: 7
-
-  wixl-smoke:
-    needs: wixl-msi
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: zhuin-wixl-sample-msi
-          path: msi
-      - name: Install / smoke test / uninstall the wixl-built MSI
-        shell: pwsh
-        run: ./shell/installer/smoke-test.ps1 -Msi msi/Zhuin-wixl-sample.msi -UpgradeMsi msi/Zhuin-wixl-sample-next.msi
-

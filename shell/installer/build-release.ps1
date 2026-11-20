@@ -1,0 +1,24 @@
+<#
+.SYNOPSIS  Build everything for a release on Windows (the release workflow on msi-download runs
+           it from the source commit): engine DLLs (x64, x86), TSF shell, settings program, MSI.
+.PARAMETER Model    folder containing model.bin
+.PARAMETER Version  product version (a.b.c)
+.PARAMETER Out      output .msi path
+Run from the repository root. Needs Rust (MSVC), CMake with Visual Studio, and the .NET SDK.
+#>
+param([Parameter(Mandatory)] [string] $Model, [Parameter(Mandatory)] [string] $Version, [Parameter(Mandatory)] [string] $Out)
+$ErrorActionPreference = 'Stop'
+function Run($exe) { & $exe @args; if ($LASTEXITCODE -ne 0) { throw "$exe $args failed ($LASTEXITCODE)" } }
+Run rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc
+Run cargo build --release -p zhuin-ffi --target x86_64-pc-windows-msvc
+Run cargo build --release -p zhuin-ffi --target i686-pc-windows-msvc
+Run cmake -S shell -B build/x64 -A x64
+Run cmake --build build/x64 --config Release
+Run cmake -S shell -B build/x86 -A Win32
+Run cmake --build build/x86 --config Release
+$dist = 'build/release-dist'
+Remove-Item $dist -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$dist/x64", "$dist/x86" | Out-Null
+Copy-Item build/x64/Release/zhuin_tip.dll, build/x64/Release/zhuin_settings.exe, target/x86_64-pc-windows-msvc/release/zhuin_ffi.dll "$dist/x64/"
+Copy-Item build/x86/Release/zhuin_tip.dll, target/i686-pc-windows-msvc/release/zhuin_ffi.dll "$dist/x86/"
+./shell/installer/build-msi.ps1 -Dist $dist -Model $Model -Version $Version -Out $Out

@@ -76,12 +76,11 @@ class TextService : public ITfTextInputProcessorEx,
   void OpenUserWords() override;
   bool IsSimplified() const override { return settings_.simplified; }
   void ToggleSimplified() override;
-  std::wstring UpdateAvailable() const override { return settings_.updateAvailable; }
 
  private:
   ~TextService();
 
-  enum class Act { None, ToggleWidth, WidthChar, Engine, CtrlPunct };
+  enum class Act { None, ToggleWidth, WidthChar, Engine, CtrlPunct, Reconvert };
   struct KeyInfo {
     unsigned code = 0;
     bool shift = false;
@@ -105,6 +104,8 @@ class TextService : public ITfTextInputProcessorEx,
   // Password and PIN fields get every key as typed; private fields (IS_PRIVATE) are not learned from.
   enum class Field { Normal, Secure, Private };
   Field CheckField(ITfContext* ctx);
+  bool TextBeforeCaret(ITfContext* ctx, std::wstring* out);  // up to 16 characters; false if unreadable
+  bool StartReconversion(ITfContext* ctx);        // Ctrl+Alt+R: the selection (or last word) back into the composition
   void SetChinese(bool on, bool remember);
 
   HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);

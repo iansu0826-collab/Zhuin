@@ -6,8 +6,8 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <msi.h>
+#include <restartmanager.h>
 #include <shobjidl.h>
-#include <winhttp.h>
 #include <d2d1.h>
 
 #include <algorithm>
@@ -29,8 +29,6 @@ HINSTANCE g_hInst = nullptr;  // used by the candidate window code (preview)
 #endif
 
 namespace {
-
-const wchar_t kReleases[] = L"https://github.com/iansu0826-collab/Zhuin/releases/latest";
 
 // The TSF profile as Windows' keyboard-list functions name it: language:{CLSID}{profile}.
 const wchar_t kProfile[] = L"0404:{6365A6CA-0250-43D3-9E36-62347A588B14}{E142AC08-0AB5-47D3-A1E5-B3628A7EA897}";
@@ -158,6 +156,103 @@ int RetireOldVersions(std::wstring installDir, std::wstring keepDir) {
   return 0;
 }
 
+// ---- Installer helper: after an upgrade, restart the programs that still use the old version
+
+// Run from the installer's last page (as the user). Programs that loaded the old IME keep it
+// until they restart. Restart Manager lists them; those that support being restarted (they
+// registered with RegisterApplicationRestart: File Explorer, Office, most browsers ...) can be
+// closed and reopened at once, after asking; the others are named so the user can do it.
+void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDir) {
+  installDir = NoTrailingSlash(installDir);
+  keepDir = NoTrailingSlash(keepDir);
+  const std::wstring keepName = keepDir.substr(keepDir.find_last_of(L'\\') + 1);
+  // The old DLLs: renamed in place by /retire (zhuin_tip.dll.old123), deleted at the next restart.
+  std::vector<std::wstring> files;
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((installDir + L"\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    const std::wstring ver = fd.cFileName;
+    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || ver == L"." ||
+        ver == L".." || _wcsicmp(ver.c_str(), keepName.c_str()) == 0)
+      continue;
+    for (const wchar_t* arch : {L"x64", L"x86"}) {
+      const std::wstring dir = installDir + L"\\" + ver + L"\\" + arch;
+      WIN32_FIND_DATAW f2;
+      HANDLE h2 = FindFirstFileW((dir + L"\\zhuin_*.dll*").c_str(), &f2);
+      if (h2 == INVALID_HANDLE_VALUE) continue;
+      do files.push_back(dir + L"\\" + f2.cFileName);
+      while (FindNextFileW(h2, &f2));
+      FindClose(h2);
+    }
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  if (files.empty()) return;
+
+  DWORD session = 0;
+  WCHAR key[CCH_RM_SESSION_KEY + 1] = {};
+  if (RmStartSession(&session, 0, key) != ERROR_SUCCESS) return;
+  std::vector<LPCWSTR> names;
+  for (const std::wstring& f : files) names.push_back(f.c_str());
+  std::vector<RM_PROCESS_INFO> procs;
+  UINT needed = 0, count = 0;
+  DWORD reasons = 0, r = RmRegisterResources(session, static_cast<UINT>(names.size()), names.data(), 0, nullptr, 0, nullptr);
+  if (r == ERROR_SUCCESS) {
+    do {
+      procs.resize(needed);
+      count = needed;
+      r = RmGetList(session, &needed, &count, procs.data(), &reasons);
+    } while (r == ERROR_MORE_DATA);
+  }
+  RmEndSession(session);
+  if (r != ERROR_SUCCESS) return;
+  procs.resize(count);
+
+  std::vector<RM_UNIQUE_PROCESS> restartable;
+  std::vector<std::wstring> autoNames, manualNames;
+  auto add = [](std::vector<std::wstring>& v, const std::wstring& n) {
+    if (!n.empty() && std::find(v.begin(), v.end(), n) == v.end()) v.push_back(n);
+  };
+  for (const RM_PROCESS_INFO& p : procs) {
+    if (p.Process.dwProcessId == GetCurrentProcessId()) continue;
+    if (p.ApplicationType == RmService || p.ApplicationType == RmCritical) continue;  // no windows to type in
+    if (p.bRestartable) {
+      restartable.push_back(p.Process);
+      add(autoNames, p.strAppName);
+    } else {
+      add(manualNames, p.strAppName);
+    }
+  }
+  if (autoNames.empty() && manualNames.empty()) return;
+  auto lines = [](const std::vector<std::wstring>& v) {
+    std::wstring s;
+    for (size_t i = 0; i < v.size() && i < 12; ++i) s += L"　• " + v[i] + L"\n";
+    if (v.size() > 12) s += L"　（還有 " + std::to_wstring(v.size() - 12) + L" 個）\n";
+    return s;
+  };
+  std::wstring text = L"新版 Zhuin 已安裝完成。下列程式在安裝前就已開啟，還在使用舊版輸入法，重新開啟後才會使用新版：\n\n";
+  if (!manualNames.empty()) text += L"請自行關閉再開啟：\n" + lines(manualNames) + L"\n";
+  if (autoNames.empty()) {
+    MessageBoxW(nullptr, text.c_str(), L"Zhuin 安裝完成", MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
+    return;
+  }
+  text += L"可以自動重新開啟（這些程式支援 Windows 的自動重新啟動，通常會回到原來的畫面；"
+          L"還沒儲存的文件，程式會先詢問）：\n" + lines(autoNames) +
+          L"\n要現在自動重新開啟這些程式嗎？選「否」也沒關係，下次開啟時就會使用新版。";
+  if (MessageBoxW(nullptr, text.c_str(), L"Zhuin 安裝完成", MB_ICONQUESTION | MB_YESNO | MB_SETFOREGROUND) != IDYES) return;
+  // A session with only those programs: shutting down asks them to close (no force), then
+  // Restart Manager starts them again.
+  if (RmStartSession(&session, 0, key) != ERROR_SUCCESS) return;
+  if (RmRegisterResources(session, 0, nullptr, static_cast<UINT>(restartable.size()), restartable.data(), 0, nullptr) == ERROR_SUCCESS) {
+    const DWORD shut = RmShutdown(session, 0, nullptr);
+    RmRestart(session, 0, nullptr);
+    if (shut != ERROR_SUCCESS)
+      MessageBoxW(nullptr, L"有些程式沒有關閉（可能正在等你儲存文件），請自行關閉再開啟。", L"Zhuin 安裝完成",
+                  MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
+  }
+  RmEndSession(session);
+}
+
 // ---- About information
 
 std::wstring InstalledVersion() {
@@ -188,104 +283,6 @@ std::wstring ModelInfo() {
     return buf;
   }
   return L"";
-}
-
-// ---- Update check (GitHub's latest release)
-
-constexpr UINT kMsgUpdate = WM_APP + 1;  // lParam: new std::wstring tag ("" = failed)
-
-std::wstring InstalledVersionNumber() {  // "0.10.0", or "" when not installed by MSI
-  wchar_t code[39] = {};
-  if (MsiEnumRelatedProductsW(L"{6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10}", 0, 0, code) != ERROR_SUCCESS) return L"";
-  wchar_t ver[64] = {};
-  DWORD n = 64;
-  if (MsiGetProductInfoW(code, INSTALLPROPERTY_VERSIONSTRING, ver, &n) != ERROR_SUCCESS) return L"";
-  return ver;
-}
-
-std::vector<int> VersionParts(const std::wstring& v) {
-  std::vector<int> out;
-  int cur = -1;
-  for (wchar_t c : v + L".") {
-    if (c >= L'0' && c <= L'9') {
-      cur = (cur < 0 ? 0 : cur) * 10 + (c - L'0');
-    } else if (cur >= 0) {
-      out.push_back(cur);
-      cur = -1;
-    }
-  }
-  return out;
-}
-
-bool IsNewer(const std::wstring& tag, const std::wstring& installed) {
-  std::vector<int> a = VersionParts(tag), b = VersionParts(installed);
-  while (a.size() < b.size()) a.push_back(0);
-  while (b.size() < a.size()) b.push_back(0);
-  return a > b;
-}
-
-// The tag of the latest release ("v0.11.0"), or "" if GitHub cannot be reached.
-std::wstring LatestReleaseTag() {
-  HINTERNET session = WinHttpOpen(L"Zhuin-Settings", 4 /*WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 8.1+*/, WINHTTP_NO_PROXY_NAME,
-                                  WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!session)
-    session = WinHttpOpen(L"Zhuin-Settings", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!session) return L"";
-  WinHttpSetTimeouts(session, 8000, 8000, 8000, 10000);
-  std::string body;
-  DWORD status = 0;
-  if (HINTERNET conn = WinHttpConnect(session, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0)) {
-    if (HINTERNET req = WinHttpOpenRequest(conn, L"GET", L"/repos/iansu0826-collab/Zhuin/releases/latest", nullptr,
-                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)) {
-      const wchar_t headers[] = L"Accept: application/vnd.github+json\r\n";
-      if (WinHttpSendRequest(req, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
-          WinHttpReceiveResponse(req, nullptr)) {
-        DWORD size = sizeof(status);
-        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status,
-                            &size, WINHTTP_NO_HEADER_INDEX);
-        char buf[8192];
-        DWORD got = 0;
-        while (WinHttpReadData(req, buf, sizeof(buf), &got) && got > 0 && body.size() < (1u << 20)) body.append(buf, got);
-      }
-      WinHttpCloseHandle(req);
-    }
-    WinHttpCloseHandle(conn);
-  }
-  WinHttpCloseHandle(session);
-  if (status != 200) return L"";
-  // "tag_name": "v0.11.0"
-  size_t k = body.find("\"tag_name\"");
-  if (k == std::string::npos) return L"";
-  size_t a = body.find('"', body.find(':', k) + 1);
-  size_t b = a == std::string::npos ? a : body.find('"', a + 1);
-  if (b == std::string::npos || b - a > 40) return L"";
-  std::wstring tag;
-  for (size_t i = a + 1; i < b; ++i) tag += static_cast<wchar_t>(static_cast<unsigned char>(body[i]));
-  return tag;
-}
-
-DWORD WINAPI UpdateThread(LPVOID param) {
-  HWND hwnd = static_cast<HWND>(param);
-  auto* tag = new std::wstring(LatestReleaseTag());
-  if (!PostMessageW(hwnd, kMsgUpdate, 0, reinterpret_cast<LPARAM>(tag))) delete tag;
-  return 0;
-}
-
-int Today() {  // days since 1601
-  FILETIME ft;
-  GetSystemTimeAsFileTime(&ft);
-  const unsigned long long t = (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-  return static_cast<int>(t / 864000000000ULL);
-}
-
-bool g_checking = false;
-
-void StartUpdateCheck(HWND hwnd) {
-  if (g_checking) return;
-  if (HANDLE h = CreateThread(nullptr, 0, UpdateThread, hwnd, 0, nullptr)) {
-    g_checking = true;
-    CloseHandle(h);
-  }
 }
 
 // ---- Backup: folder and file pickers
@@ -573,11 +570,11 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
     case A::EditWords:
       OpenUserWordsFile();
       break;
+    case A::GoWords:
+      g_ui->SetPage(g_ui->PageNamed(L"詞彙與學習"));
+      break;
     case A::OpenFolder:
       OpenUserDataFolder();
-      break;
-    case A::OpenReleases:
-      ShellExecuteW(hwnd, L"open", kReleases, nullptr, nullptr, SW_SHOWNORMAL);
       break;
     case A::Uninstall:
       Uninstall(hwnd);
@@ -643,10 +640,6 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
                   L"匯入詞彙清單", MB_ICONINFORMATION);
       break;
     }
-    case A::CheckUpdate:
-      g_ui->SetUpdateStatus(L"檢查中…");
-      StartUpdateCheck(hwnd);
-      break;
     case A::ClearPicks:
     case A::ClearSentences: {
       const bool picks = a == A::ClearPicks;
@@ -724,28 +717,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       SendMessageW(g_editReading, EM_LIMITTEXT, 120, 0);
       UpdateEditFont();
       ReloadWordsAndStats();
-      if (g_ui->Settings().checkUpdates && g_ui->Settings().lastUpdateCheck != Today()) StartUpdateCheck(hwnd);
-      return 0;
-    }
-    case kMsgUpdate: {
-      g_checking = false;
-      std::unique_ptr<std::wstring> tag(reinterpret_cast<std::wstring*>(lp));
-      ZhuinSettings& st = g_ui->Settings();
-      const std::wstring installed = InstalledVersionNumber();
-      if (tag->empty()) {
-        g_ui->SetUpdateStatus(L"無法連線到 GitHub，請稍後再試");
-      } else {
-        st.lastUpdateCheck = Today();
-        if (!installed.empty() && IsNewer(*tag, installed)) {
-          st.updateAvailable = *tag;
-          g_ui->SetUpdateStatus(L"有新版本 " + *tag + L"（目前 " + installed + L"）");
-        } else {
-          st.updateAvailable.clear();
-          g_ui->SetUpdateStatus(installed.empty() ? L"最新版本是 " + *tag : L"已是最新版本（" + installed + L"）");
-        }
-        Save(hwnd);
-      }
-      Redraw(hwnd);
       return 0;
     }
     case WM_CTLCOLOREDIT: {
@@ -860,9 +831,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
     if (argv) LocalFree(argv);
     return r;
   }
+  // Installer, last page (as the user): /after-install "<Program Files\Zhuin>\." "<new version folder>\." [/welcome]
+  bool welcome = cmd && wcsstr(cmd, L"/welcome");
+  if (cmd && wcsstr(cmd, L"/after-install")) {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv && argc >= 4) RestartProgramsUsingOldVersion(argv[2], argv[3]);
+    if (argv) LocalFree(argv);
+    if (!welcome) return 0;  // else: the quick-start page (first install)
+  }
   if (cmd && wcsstr(cmd, L"/enable")) {  // also run by the installer after an install or upgrade
-    if (!LoadSettings().updateAvailable.empty())  // the new version is the one just installed
-      WritePrivateProfileStringW(L"Zhuin", L"UpdateAvailable", L"", SettingsPath().c_str());
     return AddToKeyboards() ? 0 : 1;
   }
   if (cmd && wcsstr(cmd, L"/disable")) return RemoveFromKeyboards() ? 0 : 1;
@@ -893,6 +871,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
     return 1;
   }
   ui.SetAboutInfo(InstalledVersion(), ModelInfo(), UserDataDir());
+  if (welcome) ui.SetPage(ui.PageNamed(L"快速上手"));  // the installer, after the first install
   g_ui = &ui;
 
   WNDCLASSEXW wc = {};

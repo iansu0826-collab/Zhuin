@@ -80,3 +80,25 @@ mod tests {
         assert_eq!(r[0].tone(), 1);
     }
 }
+
+/// The Dachen keys that type `syl` (the inverse of [`dachen_key`]): Space for the first tone,
+/// 6 3 4 for the marked tones, 7 for the light tone.
+pub fn syllable_keys(syl: Syllable) -> String {
+    const KEYS: &str = "1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-";
+    let shown = syl.with_tone(1).to_string(); // the symbols without a tone mark
+    let mut out = String::new();
+    for sym in shown.chars() {
+        if let Some(k) = KEYS.chars().find(|&k| dachen_key(k) == Some(sym)) {
+            out.push(k);
+        }
+    }
+    out.push(match syl.tone() {
+        2 => '6',
+        3 => '3',
+        4 => '4',
+        5 => '7',
+        _ => ' ',
+    });
+    out
+}
+

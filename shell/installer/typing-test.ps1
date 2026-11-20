@@ -1,0 +1,163 @@
+<#
+.SYNOPSIS  End-to-end typing test (CI): with Zhuin installed, make it the default input method,
+           type Bopomofo keys into Notepad as real key presses (SendInput), and read back what
+           Notepad received. Then reconvert the text (Ctrl+Alt+R) and check it is unchanged.
+.PARAMETER Settings  zhuin_settings.exe of the installed version
+.PARAMETER Keys      Dachen keys to type (default: 今天天氣很好 with the sample model)
+.PARAMETER Expect    text Notepad must contain afterwards
+.PARAMETER Shot      screenshot written when a check fails
+#>
+param(
+  [Parameter(Mandatory)] [string] $Settings,
+  [string] $Keys = 'rup wu0 wu0 fu4cp3cl3',
+  [string] $Expect = ([regex]::Unescape('今天天氣很好')),  # 今天天氣很好 (\u: PS 5.1 reads ANSI)
+  [string] $Shot = (Join-Path $env:RUNNER_TEMP 'typing-test.png')
+)
+$ErrorActionPreference = 'Stop'
+$fail = 0
+function Check($name, $ok) { if ($ok) { Write-Host "PASS  $name" } else { Write-Host "FAIL  $name"; $script:fail++ } }
+
+Add-Type -ReferencedAssemblies System.Drawing, System.Windows.Forms -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class T {
+  [StructLayout(LayoutKind.Sequential)] struct KEYBDINPUT { public ushort wVk, wScan; public uint dwFlags, time; public IntPtr dwExtraInfo; }
+  [StructLayout(LayoutKind.Explicit)] struct INPUT { [FieldOffset(0)] public uint type; [FieldOffset(8)] public KEYBDINPUT ki; }
+  [StructLayout(LayoutKind.Explicit)] struct INPUT32 { [FieldOffset(0)] public uint type; [FieldOffset(4)] public KEYBDINPUT ki; }
+  [DllImport("user32.dll", SetLastError = true)] static extern uint SendInput(uint n, INPUT[] inputs, int size);
+  [DllImport("user32.dll")] static extern uint MapVirtualKey(uint code, uint type);
+  [DllImport("user32.dll")] static extern short VkKeyScan(char c);
+  [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern bool BringWindowToTop(IntPtr h);
+  [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint a, uint b, bool attach);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern IntPtr GetKeyboardLayout(uint thread);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, StringBuilder l);
+  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc f, IntPtr l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+
+  static void Key(ushort vk, bool up) {
+    var i = new INPUT[1];
+    i[0].type = 1;
+    i[0].ki.wVk = vk;
+    i[0].ki.wScan = (ushort)MapVirtualKey(vk, 0);
+    i[0].ki.dwFlags = up ? 2u : 0u;
+    if (SendInput(1, i, Marshal.SizeOf(typeof(INPUT))) != 1) throw new Exception("SendInput failed: " + Marshal.GetLastWin32Error());
+    System.Threading.Thread.Sleep(30);
+  }
+  public static void Tap(ushort vk) { Key(vk, false); Key(vk, true); System.Threading.Thread.Sleep(40); }
+  public static void Chord(ushort[] mods, ushort vk) {
+    foreach (var m in mods) Key(m, false);
+    Tap(vk);
+    for (int k = mods.Length - 1; k >= 0; k--) Key(mods[k], true);
+    System.Threading.Thread.Sleep(200);
+  }
+  // Keys as the keyboard sends them (virtual keys, no Unicode packets): what the IME sees.
+  public static void Type(string keys) {
+    foreach (char c in keys) {
+      short s = VkKeyScan(c);
+      if (s == -1) throw new Exception("no key for " + c);
+      bool shift = (s & 0x100) != 0;
+      if (shift) Key(0x10, false);
+      Tap((ushort)(s & 0xff));
+      if (shift) Key(0x10, true);
+    }
+  }
+  public static bool Focus(IntPtr h) {
+    ShowWindow(h, 9);
+    uint pid;
+    uint fg = GetWindowThreadProcessId(GetForegroundWindow(), out pid), me = GetCurrentThreadId();
+    AttachThreadInput(me, fg, true);
+    Tap(0x12);  // a key press allows the foreground change
+    BringWindowToTop(h);
+    bool ok = SetForegroundWindow(h);
+    AttachThreadInput(me, fg, false);
+    System.Threading.Thread.Sleep(500);
+    return ok && GetForegroundWindow() == h;
+  }
+  public static string Layout(IntPtr h) {
+    uint pid;
+    return GetKeyboardLayout(GetWindowThreadProcessId(h, out pid)).ToInt64().ToString("X8");
+  }
+  public static void RequestChinese(IntPtr h) { PostMessage(h, 0x50, IntPtr.Zero, new IntPtr(0x04040404)); }  // WM_INPUTLANGCHANGEREQUEST
+  // The text control of Notepad (classic: Edit; Windows 11: RichEditD2DPT).
+  public static IntPtr Editor(IntPtr top) {
+    IntPtr found = IntPtr.Zero;
+    EnumChildWindows(top, delegate(IntPtr h, IntPtr l) {
+      var sb = new StringBuilder(64);
+      GetClassName(h, sb, 64);
+      string c = sb.ToString();
+      if (c == "Edit" || c.StartsWith("RichEdit")) { found = h; return false; }
+      return true;
+    }, IntPtr.Zero);
+    return found;
+  }
+  public static string Text(IntPtr edit) {
+    int n = SendMessage(edit, 0x0E, IntPtr.Zero, IntPtr.Zero).ToInt32();  // WM_GETTEXTLENGTH
+    var sb = new StringBuilder(n + 1);
+    SendMessage(edit, 0x0D, new IntPtr(n + 1), sb);  // WM_GETTEXT
+    return sb.ToString();
+  }
+  public static void Screenshot(string path) {
+    var b = System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+    using (var bmp = new System.Drawing.Bitmap(b.Width, b.Height)) {
+      using (var g = System.Drawing.Graphics.FromImage(bmp)) g.CopyFromScreen(b.Location, System.Drawing.Point.Empty, b.Size);
+      bmp.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+    }
+  }
+}
+"@
+
+Write-Host '--- make Zhuin the default input method'
+$p = Start-Process $Settings -ArgumentList '/default' -Wait -PassThru
+Check "zhuin_settings /default ($($p.ExitCode))" ($p.ExitCode -eq 0)
+Write-Host "INFO  default input method: $((Get-WinDefaultInputMethodOverride) -join ' ')"
+
+Write-Host '--- Notepad'
+$np = Start-Process notepad.exe -PassThru
+$np.WaitForInputIdle(10000) | Out-Null
+$h = [IntPtr]::Zero
+for ($i = 0; $i -lt 50 -and $h -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $np.Refresh(); $h = $np.MainWindowHandle }
+Check 'Notepad window' ($h -ne [IntPtr]::Zero)
+$edit = [T]::Editor($h)
+Check 'Notepad text control' ($edit -ne [IntPtr]::Zero)
+Check 'Notepad in the foreground' ([T]::Focus($h))
+$layout = [T]::Layout($h)
+if (-not $layout.EndsWith('0404')) { [T]::RequestChinese($h); Start-Sleep -Seconds 1; $layout = [T]::Layout($h) }
+Write-Host "INFO  Notepad keyboard layout: $layout"
+Check 'Notepad uses a Traditional Chinese input method' ($layout.EndsWith('0404'))
+
+Write-Host "--- type '$Keys' and Enter"
+Start-Sleep -Seconds 2   # the IME loads the model in the background after the focus change
+[T]::Type($Keys)
+Start-Sleep -Milliseconds 500
+[T]::Tap(0x0D)
+Start-Sleep -Seconds 1
+$text = [T]::Text($edit)
+Write-Host "INFO  Notepad text: '$text'"
+Check "Notepad received '$Expect'" ($text -eq $Expect)
+
+Write-Host '--- reconvert (Ctrl+Alt+R), close the list (Esc), commit again (Enter): text unchanged'
+[T]::Chord([uint16[]](0x11, 0x12), 0x52)
+Start-Sleep -Milliseconds 800
+[T]::Tap(0x1B)
+[T]::Tap(0x0D)
+Start-Sleep -Seconds 1
+$after = [T]::Text($edit)
+Write-Host "INFO  Notepad text: '$after'"
+Check 'reconversion keeps the text' ($after -eq $Expect)
+
+if ($fail -gt 0) {
+  try { [T]::Screenshot($Shot); Write-Host "screenshot: $Shot" } catch { Write-Host "no screenshot: $_" }
+}
+Stop-Process -Id $np.Id -Force -ErrorAction SilentlyContinue
+if ($fail -gt 0) { Write-Host "`n$fail check(s) failed."; exit 1 }
+Write-Host "`nAll typing checks passed."

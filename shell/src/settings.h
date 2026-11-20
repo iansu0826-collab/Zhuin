@@ -19,11 +19,15 @@ struct ZhuinSettings {
   int fontSize = 14;                       // candidate window font size (pt)
   bool numbers = true;                     // number keys type digits where they cannot be Bopomofo
   bool lightTone = true;                   // light-tone syllables may be typed with the character's own tone
+  // Fuzzy sounds (off by default): either sound of the pair finds words with the other.
+  bool fuzzyEnEng = false;                 // ㄣ / ㄥ
+  bool fuzzyZhZ = false;                   // ㄓ / ㄗ
+  bool fuzzyChC = false;                   // ㄔ / ㄘ
+  bool fuzzyShS = false;                   // ㄕ / ㄙ
   bool assoc = false;                      // associated phrases after a commit (Shift + select key); off by default
   bool autoPair = true;                    // an opening bracket adds the closing one, cursor between
   bool simplified = false;                 // output Simplified Chinese characters
   bool appModes = true;                    // remember Chinese / English per program (terminals start in English)
-  bool checkUpdates = true;                // the settings program looks for a new release (once a day)
   // Candidate window
   int layout = 0;                          // 0 vertical list, 1 horizontal row
   int theme = 0;                           // 0 follow Windows, 1 light, 2 dark
@@ -37,10 +41,6 @@ struct ZhuinSettings {
   int resetPicks = 0, resetSentences = 0;
   // Bumped after importing user data: the IME re-reads its learning files.
   int reloadLearning = 0;
-  // Update check (written by the settings program): last check (days since 1601) and the newer
-  // release found then ("v0.11.0"), empty if none.
-  int lastUpdateCheck = 0;
-  std::wstring updateAvailable;
 };
 
 // One line of user_words.tsv.

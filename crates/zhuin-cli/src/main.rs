@@ -155,6 +155,9 @@ fn main() -> std::io::Result<()> {
             if let Some(m) = flag(rest, "--start-mix").and_then(|s| s.parse().ok()) {
                 engine.lm.start_mix = m;
             }
+            if let Some(m) = flag(rest, "--lone-mix").and_then(|s| s.parse().ok()) {
+                engine.opts.lone_mix = m;
+            }
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
             let cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
             let rep = evaluate(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"));

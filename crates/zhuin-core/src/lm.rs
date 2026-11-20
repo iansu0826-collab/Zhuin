@@ -13,17 +13,22 @@
 //!
 //! # Layout of the LM section (little endian, no alignment required)
 //!
+//! Counts are whole numbers, stored exactly up to 2047 (13 bits) or 32767 (16 bits) and on a log
+//! scale above (relative error < 0.2 % / 0.03 %): 13 bits packed with a word id (19 bits) for
+//! bigrams and trigrams, 16 bits elsewhere. Word ids must be below 2^19.
+//!
 //! ```text
-//! header (128 B): "ZHL4" | n_words u32 | d3 d2c d2r cont1_total vocab (f64 x5)
-//!                 | n_bi u64 | n_ctx3 u64 | n_tri u64 | six u64 section offsets
+//! header (192 B): "ZHL5" | n_words u32 | d3 d2c d2r cont1_total vocab (f64 x5)
+//!                 | n_bi u64 | n_ctx3 u64 | n_tri u64 | seven u64 section offsets | prior_total f64
 //! ctx2   [n_words]    x 12 B : raw_tot f32, cont_tot f32, types f32
 //! cont1  [n_words]    x  4 B : f32
 //! bioff  [n_words+1]  x  4 B : u32 offsets into bi
-//! bi     [n_bi]       x 12 B : w u32, c f32, cont f32   (sorted by (v, w))
-//! ctx3   [n_ctx3+1]   x 20 B : (u<<32|v) u64, tot f32, types f32, tri_off u32
-//! tri    [n_tri]      x  8 B : w u32, c f32             (sorted by ((u,v), w))
+//! bi     [n_bi]       x  6 B : w|q13(c) u32, q16(cont) u16             (sorted by (v, w))
+//! c3off  [n_words+1]  x  4 B : u32 offsets into ctx3, by v
+//! ctx3   [n_ctx3+1]   x 12 B : u u32, q16(tot) u16, q16(types) u16, tri_off u32  (sorted by (v, u))
+//! tri    [n_tri]      x  4 B : w|q13(c) u32                             (sorted by ((v, u), w))
 //! prior1 [n_words]    x  4 B : f32  prior mass for the unigram level (word-frequency prior,
-//!                                    scaled to continuation-count units); sum stored at header byte 120
+//!                                    scaled to continuation-count units)
 //! ```
 //!
 //! The model is immutable once built; user learning lives in a small
@@ -34,8 +39,56 @@ use crate::lexicon::{Lexicon, BOS};
 use memmap2::Mmap;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 4] = b"ZHL4";
-const HEADER: usize = 128;
+const MAGIC: &[u8; 4] = b"ZHL5";
+const HEADER: usize = 192;
+
+/// Word ids in packed bigram / trigram entries.
+const WORD_BITS: u32 = 19;
+const WORD_MASK: u32 = (1 << WORD_BITS) - 1;
+/// Counts are whole numbers: below `EXACT13` / `EXACT16` they are stored exactly, above on a
+/// log scale up to 1e9 (relative error < 0.2 % / 0.03 %).
+const EXACT13: u32 = 2048;
+const EXACT16: u32 = 32768;
+const MAX_COUNT: f64 = 1e9;
+
+fn quant(x: f32, exact: u32, codes: u32) -> u32 {
+    let x = x.max(0.0) as f64;
+    if x < exact as f64 {
+        return x.round() as u32;
+    }
+    let span = (codes - 1 - exact) as f64;
+    let q = exact as f64 + ((x / exact as f64).ln() / (MAX_COUNT / exact as f64).ln() * span).round();
+    q.min((codes - 1) as f64) as u32
+}
+fn dequant(q: u32, exact: u32, codes: u32) -> f32 {
+    if q < exact {
+        return q as f32;
+    }
+    let span = (codes - 1 - exact) as f64;
+    (exact as f64 * ((q - exact) as f64 / span * (MAX_COUNT / exact as f64).ln()).exp()) as f32
+}
+fn q13(x: f32) -> u32 {
+    quant(x, EXACT13, 8192)
+}
+fn q16(x: f32) -> u16 {
+    quant(x, EXACT16, 65536) as u16
+}
+fn lut13() -> &'static [f32] {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| (0..8192).map(|q| dequant(q, EXACT13, 8192)).collect())
+}
+fn lut16() -> &'static [f32] {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| (0..65536).map(|q| dequant(q, EXACT16, 65536)).collect())
+}
+#[inline]
+fn d13(x: u32) -> f32 {
+    lut13()[(x >> WORD_BITS) as usize]
+}
+#[inline]
+fn d16(x: u16) -> f32 {
+    lut16()[x as usize]
+}
 
 /// Owned bytes or a memory-mapped file.
 pub enum Backing {
@@ -124,7 +177,7 @@ pub struct Lm {
     n_bi: usize,
     n_ctx3: usize,
     n_tri: usize,
-    off: [usize; 6], // ctx2, cont1, bioff, bi, ctx3, tri
+    off: [usize; 7], // ctx2, cont1, bioff, bi, c3off, ctx3, tri
     ov: Overlay,
     /// Boosts for user-defined words (independent of learning; always applied).
     user_boost: FastMap<u32, f64>,
@@ -139,6 +192,10 @@ fn u32_at(s: &[u8], o: usize) -> u32 {
 #[inline]
 fn f32_at(s: &[u8], o: usize) -> f32 {
     f32::from_le_bytes(s[o..o + 4].try_into().unwrap())
+}
+#[inline]
+fn u16_at(s: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes(s[o..o + 2].try_into().unwrap())
 }
 #[inline]
 fn u64_at(s: &[u8], o: usize) -> u64 {
@@ -161,7 +218,7 @@ impl Lm {
         if &s[0..4] != MAGIC {
             return Err(bad("bad LM magic"));
         }
-        let off: [usize; 6] = std::array::from_fn(|i| u64_at(s, 72 + 8 * i) as usize);
+        let off: [usize; 7] = std::array::from_fn(|i| u64_at(s, 72 + 8 * i) as usize);
         let lm = Lm {
             order: 3,
             alpha: 0.1,
@@ -172,7 +229,7 @@ impl Lm {
             d2r: f64_at(s, 24),
             cont1_total: f64_at(s, 32),
             vocab: f64_at(s, 40),
-            prior_total: f64_at(s, 120),
+            prior_total: f64_at(s, 136),
             prior_off: 0,
             n_bi: u64_at(s, 48) as usize,
             n_ctx3: u64_at(s, 56) as usize,
@@ -186,7 +243,7 @@ impl Lm {
             use_overlay: true,
         };
         let mut lm = lm;
-        lm.prior_off = lm.off[5] + 8 * lm.n_tri;
+        lm.prior_off = lm.off[6] + 4 * lm.n_tri;
         let need = lm.prior_off + 4 * lm.n_words;
         if need > len {
             return Err(bad("LM section shorter than its header claims"));
@@ -250,14 +307,15 @@ impl Lm {
             let mut hi = u32_at(s, self.off[2] + 4 * (v as usize + 1)) as usize;
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                let o = self.off[3] + 12 * mid;
-                let k = u32_at(s, o);
+                let o = self.off[3] + 6 * mid;
+                let x = u32_at(s, o);
+                let k = x & WORD_MASK;
                 if k < w {
                     lo = mid + 1;
                 } else if k > w {
                     hi = mid;
                 } else {
-                    b = Bi { c: f32_at(s, o + 4), cont: f32_at(s, o + 8) };
+                    b = Bi { c: d13(x), cont: d16(u16_at(s, o + 4)) };
                     break;
                 }
             }
@@ -271,24 +329,26 @@ impl Lm {
 
     /// Context stats plus the stored trigram range for `(u, v)`.
     fn ctx3(&self, u: u32, v: u32) -> (Ctx3, usize, usize) {
-        let key = ((u as u64) << 32) | v as u64;
         let s = self.s();
-        let (mut lo, mut hi) = (0usize, self.n_ctx3);
         let mut c = Ctx3::default();
         let (mut ts, mut te) = (0, 0);
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            let o = self.off[4] + 20 * mid;
-            let k = u64_at(s, o);
-            if k < key {
-                lo = mid + 1;
-            } else if k > key {
-                hi = mid;
-            } else {
-                c = Ctx3 { tot: f32_at(s, o + 8), types: f32_at(s, o + 12) };
-                ts = u32_at(s, o + 16) as usize;
-                te = u32_at(s, o + 20 + 16) as usize;
-                break;
+        if (v as usize) < self.n_words {
+            let mut lo = u32_at(s, self.off[4] + 4 * v as usize) as usize;
+            let mut hi = u32_at(s, self.off[4] + 4 * (v as usize + 1)) as usize;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let o = self.off[5] + 12 * mid;
+                let k = u32_at(s, o);
+                if k < u {
+                    lo = mid + 1;
+                } else if k > u {
+                    hi = mid;
+                } else {
+                    c = Ctx3 { tot: d16(u16_at(s, o + 4)), types: d16(u16_at(s, o + 6)) };
+                    ts = u32_at(s, o + 8) as usize;
+                    te = u32_at(s, o + 12 + 8) as usize;
+                    break;
+                }
             }
         }
         if let Some(&(t, ty)) = self.ov.ctx3.get(&(u, v)).filter(|_| self.use_overlay) {
@@ -304,14 +364,14 @@ impl Lm {
         let mut c = 0.0;
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let o = self.off[5] + 8 * mid;
-            let k = u32_at(s, o);
+            let x = u32_at(s, self.off[6] + 4 * mid);
+            let k = x & WORD_MASK;
             if k < w {
                 lo = mid + 1;
             } else if k > w {
                 hi = mid;
             } else {
-                c = f32_at(s, o + 4);
+                c = d13(x);
                 break;
             }
         }
@@ -326,8 +386,8 @@ impl Lm {
             let lo = u32_at(s, self.off[2] + 4 * v as usize) as usize;
             let hi = u32_at(s, self.off[2] + 4 * (v as usize + 1)) as usize;
             for i in lo..hi {
-                let o = self.off[3] + 12 * i;
-                out.push((u32_at(s, o), f32_at(s, o + 4)));
+                let x = u32_at(s, self.off[3] + 6 * i);
+                out.push((x & WORD_MASK, d13(x)));
             }
         }
         if self.use_overlay {
@@ -416,6 +476,16 @@ impl Lm {
             _ => self.p3(u, v, w),
         }
         .ln()
+    }
+
+    /// ln P(w) for a syllable typed on its own with nothing before it: such a character is
+    /// rarely the start of a sentence, so the start-of-sentence distribution (which favours
+    /// 李, 各 …) gets only the weight `lone_mix` and the general unigram the rest.
+    pub fn log_prob_lone(&self, w: u32, lone_mix: f64) -> f64 {
+        if self.order < 3 {
+            return self.log_prob(BOS, BOS, w);
+        }
+        (lone_mix * self.p3(BOS, BOS, w) + (1.0 - lone_mix) * self.p1(w)).ln()
     }
 
     /// Add a unigram boost (pseudo-frequency) for a word, e.g. a user word.
@@ -582,23 +652,25 @@ impl LmBuilder {
         drop(bi);
         bis.sort_unstable_by_key(|&(v, w, _, _)| (v, w));
 
+        assert!(n_words <= WORD_MASK as usize + 1, "too many words for the model format ({n_words})");
+        // Contexts and trigrams sorted by (v, u), then w: contexts of the same v are contiguous.
         let mut tris: Vec<(u64, u32, f32)> = self
             .tri
             .into_iter()
             .filter(|&(_, c)| c >= prune.min_tri)
-            .map(|((u, v, w), c)| ((((u as u64) << 32) | v as u64), w, c))
+            .map(|((u, v, w), c)| ((((v as u64) << 32) | u as u64), w, c))
             .collect();
         tris.sort_unstable_by_key(|&(k, w, _)| (k, w));
         let mut ctxs: Vec<(u64, Ctx3)> = ctx3
             .into_iter()
             .filter(|(_, c)| c.tot >= min_ctx)
-            .map(|((u, v), c)| ((((u as u64) << 32) | v as u64), c))
+            .map(|((u, v), c)| ((((v as u64) << 32) | u as u64), c))
             .collect();
         ctxs.sort_unstable_by_key(|&(k, _)| k);
 
         // Serialise.
         let mut out: Vec<u8> = vec![0; HEADER];
-        let mut off = [0usize; 6];
+        let mut off = [0usize; 7];
         off[0] = out.len();
         for c in &ctx2 {
             out.extend_from_slice(&c.raw_tot.to_le_bytes());
@@ -622,34 +694,43 @@ impl LmBuilder {
         }
         off[3] = out.len();
         for &(_, w, c, cont) in &bis {
-            out.extend_from_slice(&w.to_le_bytes());
-            out.extend_from_slice(&c.to_le_bytes());
-            out.extend_from_slice(&cont.to_le_bytes());
+            out.extend_from_slice(&(w | (q13(c) << WORD_BITS)).to_le_bytes());
+            out.extend_from_slice(&q16(cont).to_le_bytes());
+        }
+        off[4] = out.len();
+        let mut c3off = vec![0u32; n_words + 1];
+        for &(k, _) in &ctxs {
+            c3off[(k >> 32) as usize + 1] += 1;
+        }
+        for i in 0..n_words {
+            c3off[i + 1] += c3off[i];
+        }
+        for o in &c3off {
+            out.extend_from_slice(&o.to_le_bytes());
         }
         // Trigram offsets per context (merge-join of two sorted lists).
-        off[4] = out.len();
+        off[5] = out.len();
         let mut ti = 0usize;
         for &(k, c) in &ctxs {
             while ti < tris.len() && tris[ti].0 < k {
                 ti += 1; // trigram whose context was dropped (cannot happen when min_ctx<=min_tri)
             }
-            out.extend_from_slice(&k.to_le_bytes());
-            out.extend_from_slice(&c.tot.to_le_bytes());
-            out.extend_from_slice(&c.types.to_le_bytes());
+            out.extend_from_slice(&(k as u32).to_le_bytes()); // u
+            out.extend_from_slice(&q16(c.tot).to_le_bytes());
+            out.extend_from_slice(&q16(c.types).to_le_bytes());
             out.extend_from_slice(&(ti as u32).to_le_bytes());
             while ti < tris.len() && tris[ti].0 == k {
                 ti += 1;
             }
         }
         // Sentinel.
-        out.extend_from_slice(&u64::MAX.to_le_bytes());
-        out.extend_from_slice(&0f32.to_le_bytes());
-        out.extend_from_slice(&0f32.to_le_bytes());
+        out.extend_from_slice(&u32::MAX.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&(tris.len() as u32).to_le_bytes());
-        off[5] = out.len();
+        off[6] = out.len();
         for &(_, w, c) in &tris {
-            out.extend_from_slice(&w.to_le_bytes());
-            out.extend_from_slice(&c.to_le_bytes());
+            out.extend_from_slice(&(w | (q13(c) << WORD_BITS)).to_le_bytes());
         }
         for p in &prior1 {
             out.extend_from_slice(&p.to_le_bytes());
@@ -661,13 +742,13 @@ impl LmBuilder {
         for (i, d) in [d3, d2c, d2r, cont1_total, vocab].iter().enumerate() {
             out[8 + 8 * i..16 + 8 * i].copy_from_slice(&d.to_le_bytes());
         }
-        out[120..128].copy_from_slice(&prior_total.to_le_bytes());
         out[48..56].copy_from_slice(&(bis.len() as u64).to_le_bytes());
         out[56..64].copy_from_slice(&(ctxs.len() as u64).to_le_bytes());
         out[64..72].copy_from_slice(&(tris.len() as u64).to_le_bytes());
         for (i, o) in off.iter().enumerate() {
             out[72 + 8 * i..80 + 8 * i].copy_from_slice(&(*o as u64).to_le_bytes());
         }
+        out[136..144].copy_from_slice(&prior_total.to_le_bytes());
         let len = out.len();
         Lm::open(Arc::new(Backing::Owned(out)), 0, len).expect("freshly built LM is valid")
     }

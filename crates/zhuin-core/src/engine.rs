@@ -25,7 +25,57 @@ pub struct Options {
     pub short_len: usize,
     /// A light-tone reading (這個 ˙ㄍㄜ) also matches the other typed tones, at a cost.
     pub light_tone_lenient: bool,
+    /// Fuzzy sounds (bit mask, see `FUZZY_*`): a syllable also matches its counterpart, at a cost.
+    pub fuzzy: u8,
+    /// A lone syllable with no text before it: weight of the start-of-sentence distribution
+    /// (the rest is the general unigram), see [`Lm::log_prob_lone`].
+    pub lone_mix: f64,
 }
+
+/// What comes before the cursor (see [`Engine::context_of`]): the last two words, and the
+/// endings of the text that a typed word may complete into a longer word (一 + 個 = 一個: the
+/// corpus has 一個 as one word, so 個 is rare right after the word 一).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Context {
+    pub u: u32,
+    pub v: u32,
+    /// (last characters, the two words before them, ln P(those characters as a word)).
+    joins: Vec<(String, (u32, u32), f64)>,
+}
+
+impl Context {
+    /// Nothing before the cursor (or the end of a sentence).
+    pub fn bos() -> Self {
+        Context { u: BOS, v: BOS, joins: Vec::new() }
+    }
+    /// Just the two preceding words.
+    pub fn words(u: u32, v: u32) -> Self {
+        Context { u, v, joins: Vec::new() }
+    }
+    pub fn pair(&self) -> (u32, u32) {
+        (self.u, self.v)
+    }
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Context::bos()
+    }
+}
+
+fn is_han(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF)
+}
+
+/// Fuzzy sounds: ㄣ/ㄥ, ㄓ/ㄗ, ㄔ/ㄘ, ㄕ/ㄙ.
+pub const FUZZY_EN_ENG: u8 = 1;
+pub const FUZZY_ZH_Z: u8 = 2;
+pub const FUZZY_CH_C: u8 = 4;
+pub const FUZZY_SH_S: u8 = 8;
+/// Cost (ln) of each syllable matched through a fuzzy sound: the exact reading still wins.
+const FUZZY_PENALTY: f64 = -1.5;
+/// Most fuzzy spellings tried for one span.
+const MAX_FUZZY_KEYS: usize = 64;
 
 impl Default for Options {
     fn default() -> Self {
@@ -38,6 +88,8 @@ impl Default for Options {
             prior_gamma_short: 0.8,
             short_len: 2,
             light_tone_lenient: true,
+            fuzzy: 0,
+            lone_mix: 0.2,
         }
     }
 }
@@ -201,34 +253,20 @@ impl Engine {
         let n = input.len();
         let gamma = if n <= self.opts.short_len { self.opts.prior_gamma_short } else { self.opts.prior_gamma };
         let mut nodes = Vec::new();
-        let mut key: Vec<u16> = Vec::new();
         for s in 0..n {
-            key.clear();
-            let max = self.lex.max_len().min(n - s);
-            for len in 1..=max {
-                key.push(input[s + len - 1].toneless().raw());
-                for &eid in self.lex.lookup(&key) {
-                    let e = self.lex.entry(eid);
-                    let mut penalty = 0.0;
-                    let ok = (0..len).all(|j| match tone_match(input[s + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient, len == 1) {
-                        Some(p) => {
-                            penalty += p;
-                            true
-                        }
-                        None => false,
+            for (len, eid, penalty) in self.matches_at(input, s) {
+                let e = self.lex.entry(eid);
+                if !self.hidden.contains(&e.word) {
+                    let (prior, chain) = self.user_prior_chain(eid, e.word);
+                    nodes.push(Node {
+                        start: s,
+                        end: s + len,
+                        word: e.word,
+                        emit: e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading),
+                        text: None,
+                        custom: false,
+                        chain,
                     });
-                    if ok && !self.hidden.contains(&e.word) {
-                        let (prior, chain) = self.user_prior_chain(eid, e.word);
-                        nodes.push(Node {
-                            start: s,
-                            end: s + len,
-                            word: e.word,
-                            emit: e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading),
-                            text: None,
-                            custom: false,
-                            chain,
-                        });
-                    }
                 }
             }
             // Fallback so every input converts, even unknown syllables.
@@ -259,6 +297,19 @@ impl Engine {
     /// Like [`Engine::convert_pinned`]; `after_number`: the syllables follow a typed number, so a
     /// measure word at the start (個, 年, 元 ...) is preferred (30個, not 30各).
     pub fn convert_ex(&self, input: &[Syllable], n_best: usize, pins: &[(usize, usize, String)], after_number: bool) -> Vec<Candidate> {
+        self.convert_in_context(input, n_best, pins, after_number, &Context::bos())
+    }
+
+    /// Like [`Engine::convert_ex`], continuing the text before the cursor (`ctx`, see
+    /// [`Engine::context_of`]).
+    pub fn convert_in_context(
+        &self,
+        input: &[Syllable],
+        n_best: usize,
+        pins: &[(usize, usize, String)],
+        after_number: bool,
+        ctx: &Context,
+    ) -> Vec<Candidate> {
         let n = input.len();
         if n == 0 || n_best == 0 {
             return Vec::new();
@@ -299,12 +350,13 @@ impl Engine {
         let mut beams: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
         beams[0].push(0);
 
+        // Before the first word: the context (two words back is ctx.0, the last word ctx.1).
         let word_of = |hyps: &[Hyp], h: u32| -> u32 {
             if h == NO_NODE {
-                return BOS;
+                return ctx.u;
             }
             let nd = hyps[h as usize].node;
-            if nd == NO_NODE { BOS } else { nodes[nd as usize].word }
+            if nd == NO_NODE { ctx.v } else { nodes[nd as usize].word }
         };
         // (two-words-back, last word) of a hypothesis
         let ctx_of = |hyps: &[Hyp], h: u32| -> (u32, u32) {
@@ -335,6 +387,7 @@ impl Engine {
                     let nd = &nodes[ni as usize];
                     let lm = match &nd.chain {
                         Some(chars) => self.user_lm(pw2, pw1, nd.word, chars),
+                        None if pos == 0 => self.lm_first(ctx, nd.word, n == 1),
                         None => self.lm.log_prob(pw2, pw1, nd.word),
                     };
                     let score = hy.score + lm + nd.emit;
@@ -371,31 +424,164 @@ impl Engine {
     /// Lexicon words that start at syllable `start` (every length), scored in
     /// the context of the two preceding word ids `(u, v)`. Returns
     /// `(length_in_syllables, text, score)`, unsorted, duplicates possible.
-    pub fn word_candidates(&self, input: &[Syllable], start: usize, ctx: (u32, u32)) -> Vec<(usize, String, f64)> {
+    pub fn word_candidates(&self, input: &[Syllable], start: usize, ctx: &Context) -> Vec<(usize, String, f64)> {
         let mut out = Vec::new();
-        let mut key: Vec<u16> = Vec::new();
         let gamma = if input.len() <= self.opts.short_len { self.opts.prior_gamma_short } else { self.opts.prior_gamma };
-        let max = self.lex.max_len().min(input.len().saturating_sub(start));
-        for len in 1..=max {
-            key.push(input[start + len - 1].toneless().raw());
-            for &eid in self.lex.lookup(&key) {
-                let e = self.lex.entry(eid);
-                let mut penalty = 0.0;
-                let ok = (0..len).all(|j| match tone_match(input[start + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient, len == 1) {
-                    Some(p) => {
-                        penalty += p;
-                        true
+        for (len, eid, penalty) in self.matches_at(input, start) {
+            let e = self.lex.entry(eid);
+            if self.hidden.contains(&e.word) {
+                continue;
+            }
+            let (prior, chain) = self.user_prior_chain(eid, e.word);
+            let lm = match &chain {
+                Some(chars) => self.user_lm(ctx.u, ctx.v, e.word, chars),
+                None => self.lm_first(ctx, e.word, input.len() == 1),
+            };
+            let score = lm + e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading);
+            out.push((len, self.lex.word_str(e.word).to_string(), score));
+        }
+        out
+    }
+
+    /// The document before the cursor as a context for [`Engine::convert_in_context`]: its last
+    /// two words (`BOS` when the text ends a sentence: punctuation, a line break, nothing, or an
+    /// unknown word), and its last one or two characters that a typed word may complete.
+    pub fn context_of(&self, text: &str) -> Context {
+        let tail: Vec<char> = text.chars().rev().take_while(|&c| is_han(c)).take(8).collect();
+        if tail.is_empty() {
+            return Context::bos();
+        }
+        let tail: Vec<char> = tail.into_iter().rev().collect();
+        let (u, v) = self.last_words(&tail);
+        let mut joins = Vec::new();
+        for k in 1..=tail.len().min(2) {
+            let end: String = tail[tail.len() - k..].iter().collect();
+            let Some(id) = self.lex.word_id(&end).filter(|&id| id > UNK && self.lex.has_entries(id)) else {
+                continue;
+            };
+            let before = self.last_words(&tail[..tail.len() - k]);
+            joins.push((end, before, self.lm.log_prob(before.0, before.1, id)));
+        }
+        Context { u, v, joins }
+    }
+
+    fn last_words(&self, chars: &[char]) -> (u32, u32) {
+        if chars.is_empty() {
+            return (BOS, BOS);
+        }
+        let text: String = chars.iter().collect();
+        let words: Vec<u32> = self.lex.segment(&text);
+        let known = |w: u32| if w > UNK && self.lex.has_entries(w) { w } else { BOS };
+        match words.as_slice() {
+            [] => (BOS, BOS),
+            [v] => (BOS, known(*v)),
+            [.., u, v] => {
+                let v = known(*v);
+                (if v == BOS { BOS } else { known(*u) }, v)
+            }
+        }
+    }
+
+    /// ln P(w) for the first word typed after the context: the usual trigram, or, when `w`
+    /// completes the end of the text into a known word (一 + 個), the chance that the text's last
+    /// characters continue as that word, whichever is larger. `lone`: w is all that is typed.
+    fn lm_first(&self, ctx: &Context, w: u32, lone: bool) -> f64 {
+        let mut best = if lone && ctx.pair() == (BOS, BOS) {
+            self.lm.log_prob_lone(w, self.opts.lone_mix)
+        } else {
+            self.lm.log_prob(ctx.u, ctx.v, w)
+        };
+        if !ctx.joins.is_empty() && w > UNK {
+            let ws = self.lex.word_str(w);
+            for (end, before, lp_end) in &ctx.joins {
+                let joined = format!("{end}{ws}");
+                if let Some(id) = self.lex.word_id(&joined) {
+                    if id > UNK && self.lex.has_entries(id) && !self.hidden.contains(&id) {
+                        best = best.max((self.lm.log_prob(before.0, before.1, id) - lp_end).min(0.0));
                     }
-                    None => false,
-                });
-                if ok && !self.hidden.contains(&e.word) {
-                    let (prior, chain) = self.user_prior_chain(eid, e.word);
-                    let lm = match &chain {
-                        Some(chars) => self.user_lm(ctx.0, ctx.1, e.word, chars),
-                        None => self.lm.log_prob(ctx.0, ctx.1, e.word),
-                    };
-                    let score = lm + e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading);
-                    out.push((len, self.lex.word_str(e.word).to_string(), score));
+                }
+            }
+        }
+        best
+    }
+
+    /// The syllable and, with fuzzy sounds on, its counterparts (ㄣ/ㄥ, ㄓ/ㄗ, ㄔ/ㄘ, ㄕ/ㄙ).
+    fn fuzzy_alts(&self, syl: Syllable) -> Vec<Syllable> {
+        let mut out = vec![syl];
+        let f = self.opts.fuzzy;
+        if f == 0 {
+            return out;
+        }
+        let (i, m, fin, t) = (syl.initial(), syl.medial(), syl.final_(), syl.tone());
+        // 1-based indices into INITIALS / FINALS: ㄓ15 ㄔ16 ㄕ17 ㄗ19 ㄘ20 ㄙ21, ㄣ10 ㄥ12
+        let swap_init = |i: u8| -> Option<u8> {
+            match i {
+                15 | 19 if f & FUZZY_ZH_Z != 0 => Some(if i == 15 { 19 } else { 15 }),
+                16 | 20 if f & FUZZY_CH_C != 0 => Some(if i == 16 { 20 } else { 16 }),
+                17 | 21 if f & FUZZY_SH_S != 0 => Some(if i == 17 { 21 } else { 17 }),
+                _ => None,
+            }
+        };
+        let swap_fin = |x: u8| -> Option<u8> {
+            match x {
+                10 | 12 if f & FUZZY_EN_ENG != 0 => Some(if x == 10 { 12 } else { 10 }),
+                _ => None,
+            }
+        };
+        let i2 = swap_init(i);
+        let f2 = swap_fin(fin);
+        if let Some(i2) = i2 {
+            out.push(Syllable::from_parts(i2, m, fin, t));
+        }
+        if let Some(f2) = f2 {
+            out.push(Syllable::from_parts(i, m, f2, t));
+            if let Some(i2) = i2 {
+                out.push(Syllable::from_parts(i2, m, f2, t));
+            }
+        }
+        out
+    }
+
+    /// Lexicon entries matching the input from syllable `s`, as `(length, entry, penalty)`:
+    /// the typed tones checked against each entry, and fuzzy spellings tried when switched on.
+    fn matches_at(&self, input: &[Syllable], s: usize) -> Vec<(usize, u32, f64)> {
+        let mut out = Vec::new();
+        let max = self.lex.max_len().min(input.len().saturating_sub(s));
+        // Toneless spellings of the span so far, with how many syllables were swapped.
+        let mut keys: Vec<(Vec<u16>, u32)> = vec![(Vec::new(), 0)];
+        for len in 1..=max {
+            let alts = self.fuzzy_alts(input[s + len - 1]);
+            let mut next = Vec::with_capacity(keys.len() * alts.len());
+            for (k, n) in &keys {
+                for (i, a) in alts.iter().enumerate() {
+                    if next.len() >= MAX_FUZZY_KEYS {
+                        break;
+                    }
+                    let mut k2 = k.clone();
+                    k2.push(a.toneless().raw());
+                    if self.lex.has_prefix(&k2) {
+                        next.push((k2, n + u32::from(i > 0)));
+                    }
+                }
+            }
+            if next.is_empty() {
+                break; // no word continues any spelling of this span
+            }
+            keys = next;
+            for (key, swapped) in &keys {
+                for eid in self.lex.lookup(key) {
+                    let e = self.lex.entry(eid);
+                    let mut penalty = *swapped as f64 * FUZZY_PENALTY;
+                    let ok = (0..len).all(|j| match tone_match(input[s + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient, len == 1) {
+                        Some(p) => {
+                            penalty += p;
+                            true
+                        }
+                        None => false,
+                    });
+                    if ok {
+                        out.push((len, eid, penalty));
+                    }
                 }
             }
         }
