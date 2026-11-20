@@ -74,6 +74,11 @@
          wixl has no "Directory + ExeCommand" actions, so the regsvr32 paths go through properties. -->
     <CustomAction Id="SetRegsvr64" Property="REGSVR64" Value="[System64Folder]regsvr32.exe" />
     <CustomAction Id="SetRegsvr32" Property="REGSVR32" Value="[SystemFolder]regsvr32.exe" />
+    <!-- Add Zhuin to the installing user's keyboard list (Settings > Language > Keyboards) after
+         installing, and take it off on a real uninstall. Runs as that user (immediate action). -->
+    <CustomAction Id="SetZhuinSettings" Property="ZHUINSETTINGS" Value="[X64DIR]zhuin_settings.exe" />
+    <CustomAction Id="EnableForUser" Property="ZHUINSETTINGS" ExeCommand="/enable" Return="ignore" />
+    <CustomAction Id="DisableForUser" Property="ZHUINSETTINGS" ExeCommand="/disable" Return="ignore" />
     <CustomAction Id="RegTip64" Property="REGSVR64" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="/s &quot;[X64DIR]zhuin_tip.dll&quot;" />
     <CustomAction Id="RegTip86" Property="REGSVR32" Execute="deferred" Impersonate="no" Return="check"
@@ -89,10 +94,15 @@
            RemoveFiles = 3500, InstallFiles = 4000. -->
       <Custom Action="SetRegsvr64" Sequence="1010" />
       <Custom Action="SetRegsvr32" Sequence="1011" />
-      <Custom Action="UnregTip64" Sequence="3490">REMOVE="ALL"</Custom>
-      <Custom Action="UnregTip86" Sequence="3491">REMOVE="ALL"</Custom>
+      <Custom Action="SetZhuinSettings" Sequence="1012" />
+      <!-- An upgrade removes the old version first: keep the IME registered (the new version
+           registers it again) so it stays in the user's keyboard list. -->
+      <Custom Action="DisableForUser" Sequence="1450">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="UnregTip64" Sequence="3490">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="UnregTip86" Sequence="3491">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="RegTip64" Sequence="4010">NOT REMOVE</Custom>
       <Custom Action="RegTip86" Sequence="4011">NOT REMOVE</Custom>
+      <Custom Action="EnableForUser" Sequence="6610">NOT REMOVE</Custom>
     </InstallExecuteSequence>
   </Product>
 </Wix>

@@ -16,7 +16,7 @@
 namespace {
 
 enum Id {
-  kKeys = 101, kPerPage, kFont, kCommitPunct, kChinesePunct, kStartChinese, kStartFull, kStartFullEn, kLearn, kEmoji, kMixed, kWords, kFolder, kUninstall, kOk, kCancel
+  kKeys = 101, kPerPage, kFont, kCommitPunct, kChinesePunct, kStartChinese, kStartFull, kStartFullEn, kLearn, kEmoji, kMixed, kWords, kFolder, kAddKeyboard, kDefault, kUninstall, kOk, kCancel
 };
 
 HFONT g_font = nullptr;
@@ -41,6 +41,27 @@ void Fill(HWND combo, std::initializer_list<const wchar_t*> items, const std::ws
   }
   SendMessageW(combo, CB_SETCURSEL, sel, 0);
 }
+
+// The TSF profile as Windows' keyboard-list functions name it: language:{CLSID}{profile}.
+const wchar_t kProfile[] = L"0404:{6365A6CA-0250-43D3-9E36-62347A588B14}{E142AC08-0AB5-47D3-A1E5-B3628A7EA897}";
+
+// InstallLayoutOrTip / SetDefaultLayoutOrTip from input.dll (documented, but not in the SDK headers).
+bool CallInputDll(const char* name, DWORD flags) {
+  HMODULE m = LoadLibraryExW(L"input.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!m) return false;
+  using Fn = BOOL(WINAPI*)(LPCWSTR, DWORD);
+  auto fn = reinterpret_cast<Fn>(GetProcAddress(m, name));
+  bool ok = fn && fn(kProfile, flags);
+  FreeLibrary(m);
+  return ok;
+}
+constexpr DWORD kIlotUninstall = 0x1;  // ILOT_UNINSTALL
+
+// Add Zhuin to this user's keyboard list (Settings > Time & language > Language & region).
+bool AddToKeyboards() { return CallInputDll("InstallLayoutOrTip", 0); }
+bool RemoveFromKeyboards() { return CallInputDll("InstallLayoutOrTip", kIlotUninstall); }
+// Make Zhuin the default input method (the "override for default input method" setting).
+bool MakeDefault() { return AddToKeyboards() && CallInputDll("SetDefaultLayoutOrTip", 0); }
 
 // Uninstalls the MSI package (found by its UpgradeCode) after asking. Learned words in
 // %APPDATA%\Zhuin are left in place.
@@ -136,11 +157,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
       Add(hwnd, L"BUTTON", L"編輯自訂詞彙…", BS_PUSHBUTTON | WS_TABSTOP, 16, 364, 168, 28, kWords);  // 編輯自訂詞彙…
       Add(hwnd, L"BUTTON", L"開啟使用者資料夾", BS_PUSHBUTTON | WS_TABSTOP, 192, 364, 168, 28, kFolder);  // 開啟使用者資料夾
-      Add(hwnd, L"STATIC", L"設定會在切換視窗後生效。", 0, 16, 406, 344, 20);  // 設定會在切換視窗後生效。
+      Add(hwnd, L"BUTTON", L"加入鍵盤清單", BS_PUSHBUTTON | WS_TABSTOP, 16, 400, 168, 28, kAddKeyboard);
+      Add(hwnd, L"BUTTON", L"設為預設輸入法", BS_PUSHBUTTON | WS_TABSTOP, 192, 400, 168, 28, kDefault);
+      Add(hwnd, L"STATIC", L"設定會在切換視窗後生效。", 0, 16, 442, 344, 20);  // 設定會在切換視窗後生效。
 
-      Add(hwnd, L"BUTTON", L"解除安裝 Zhuin…", BS_PUSHBUTTON | WS_TABSTOP, 16, 440, 136, 28, kUninstall);
-      Add(hwnd, L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 192, 440, 80, 28, kOk);      // 確定
-      Add(hwnd, L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 280, 440, 80, 28, kCancel);  // 取消
+      Add(hwnd, L"BUTTON", L"解除安裝 Zhuin…", BS_PUSHBUTTON | WS_TABSTOP, 16, 476, 136, 28, kUninstall);
+      Add(hwnd, L"BUTTON", L"確定", BS_DEFPUSHBUTTON | WS_TABSTOP, 192, 476, 80, 28, kOk);      // 確定
+      Add(hwnd, L"BUTTON", L"取消", BS_PUSHBUTTON | WS_TABSTOP, 280, 476, 80, 28, kCancel);  // 取消
       Load();
       return 0;
     }
@@ -149,6 +172,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case kWords: OpenUserWordsFile(); return 0;
         case kFolder: OpenUserDataFolder(); return 0;
         case kUninstall: Uninstall(hwnd); return 0;
+        case kAddKeyboard:
+          if (AddToKeyboards())
+            MessageBoxW(hwnd, L"已把「注音 (Zhuin)」加入中文（臺灣）的鍵盤清單，可以用 Win+Space 切換。",
+                        L"Zhuin", MB_ICONINFORMATION | MB_OK);
+          else
+            MessageBoxW(hwnd, L"無法加入鍵盤清單。請到「設定 > 時間與語言 > 語言與地區 > 中文（臺灣）> 鍵盤」手動新增。",
+                        L"Zhuin", MB_ICONWARNING | MB_OK);
+          return 0;
+        case kDefault:
+          if (MakeDefault())
+            MessageBoxW(hwnd, L"已把「注音 (Zhuin)」設為預設輸入法。\n\n之後開啟的視窗會預設使用 Zhuin；"
+                              L"要改回來，到「設定 > 時間與語言 > 輸入 > 進階鍵盤設定 > 覆寫預設輸入法」。",
+                        L"Zhuin", MB_ICONINFORMATION | MB_OK);
+          else
+            MessageBoxW(hwnd, L"無法設為預設輸入法。請到「設定 > 時間與語言 > 輸入 > 進階鍵盤設定 > 覆寫預設輸入法」選擇 Zhuin。",
+                        L"Zhuin", MB_ICONWARNING | MB_OK);
+          return 0;
         case kOk:
           if (Save(hwnd)) DestroyWindow(hwnd);
           return 0;
@@ -165,7 +205,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
+  // Used by the installer (no window): /enable adds Zhuin to the keyboard list, /disable removes
+  // it, /default also makes it the default input method.
+  if (cmd && wcsstr(cmd, L"/enable")) return AddToKeyboards() ? 0 : 1;
+  if (cmd && wcsstr(cmd, L"/disable")) return RemoveFromKeyboards() ? 0 : 1;
+  if (cmd && wcsstr(cmd, L"/default")) return MakeDefault() ? 0 : 1;
   SetProcessDPIAware();
   HDC dc = GetDC(nullptr);
   g_dpi = GetDeviceCaps(dc, LOGPIXELSX);
@@ -183,7 +228,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   wc.lpszClassName = L"ZhuinSettings";
   RegisterClassExW(&wc);
 
-  RECT r = {0, 0, S(376), S(484)};
+  RECT r = {0, 0, S(376), S(520)};
   DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
   AdjustWindowRect(&r, style, FALSE);
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Zhuin 注音輸入法 設定", style, CW_USEDEFAULT,
