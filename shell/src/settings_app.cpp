@@ -65,13 +65,15 @@ void Uninstall(HWND hwnd) {
                         L"重新安裝後可繼續使用。",
                   L"解除安裝 Zhuin", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
     return;
-  std::wstring args = std::wstring(L"/x ") + code;
+  // Progress only, no further prompts: files that running programs still use are removed at the
+  // next restart instead of asking to close those programs (the MSI suppresses the restart prompt).
+  std::wstring args = std::wstring(L"/x ") + code + L" /passive /norestart";
   if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", L"msiexec.exe", args.c_str(), nullptr, SW_SHOWNORMAL)) <= 32) {
     MessageBoxW(hwnd, L"無法啟動 Windows Installer。", L"解除安裝 Zhuin", MB_ICONERROR | MB_OK);
     return;
   }
   // Close so this program's files are not in use while they are removed.
-  DestroyWindow(hwnd);
+  if (hwnd) DestroyWindow(hwnd);
 }
 
 // ---- About information
@@ -776,6 +778,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   }
   if (cmd && wcsstr(cmd, L"/disable")) return RemoveFromKeyboards() ? 0 : 1;
   if (cmd && wcsstr(cmd, L"/default")) return MakeDefault() ? 0 : 1;
+  if (cmd && wcsstr(cmd, L"/uninstall")) {  // the Start menu's "Uninstall Zhuin"
+    Uninstall(nullptr);
+    return 0;
+  }
   g_hInst = inst;
   CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // file dialogs
 

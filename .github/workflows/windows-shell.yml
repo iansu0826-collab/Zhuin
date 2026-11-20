@@ -117,11 +117,18 @@ jobs:
       - name: Build MSI with wixl
         run: |
           shell/installer/build-msi-linux.sh dist build/samplemodel "0.4.$GITHUB_RUN_NUMBER" Zhuin-wixl-sample.msi
+          # A newer version for the upgrade test (installed over the first while its files are in use).
+          shell/installer/build-msi-linux.sh dist build/samplemodel "0.5.$GITHUB_RUN_NUMBER" Zhuin-wixl-sample-next.msi
           msiinfo export Zhuin-wixl-sample.msi InstallExecuteSequence | sort -t$'\t' -k3 -n
+          echo "Components (GUIDs must differ between versions):"
+          msiinfo export Zhuin-wixl-sample.msi Component | cut -f1,2,3 | sort
+          msiinfo export Zhuin-wixl-sample-next.msi Component | cut -f1,2,3 | sort
       - uses: actions/upload-artifact@v4
         with:
           name: zhuin-wixl-sample-msi
-          path: Zhuin-wixl-sample.msi
+          path: |
+            Zhuin-wixl-sample.msi
+            Zhuin-wixl-sample-next.msi
           retention-days: 7
 
   wixl-smoke:
@@ -135,5 +142,5 @@ jobs:
           path: msi
       - name: Install / smoke test / uninstall the wixl-built MSI
         shell: pwsh
-        run: ./shell/installer/smoke-test.ps1 -Msi msi/Zhuin-wixl-sample.msi
+        run: ./shell/installer/smoke-test.ps1 -Msi msi/Zhuin-wixl-sample.msi -UpgradeMsi msi/Zhuin-wixl-sample-next.msi
 

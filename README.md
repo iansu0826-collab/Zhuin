@@ -6,7 +6,7 @@
 
 ## 下載安裝
 
-到 [Releases](https://github.com/iansu0826-collab/Zhuin/releases/latest) 下載最新的 `Zhuin-<版本>.msi`（單一檔案，含模型），雙擊安裝後登出再登入。
+到 [Releases](https://github.com/iansu0826-collab/Zhuin/releases/latest) 下載最新的 `Zhuin-<版本>.msi`（單一檔案，含模型），雙擊安裝即可，不需要關閉其他程式；新開的程式會立即使用新版（已開著的程式重開後生效）。
 安裝時會自動把「注音 (Zhuin)」加入中文（臺灣）的鍵盤清單，用 Win+Space 切換；要設為預設輸入法，開「Zhuin 設定」>「一般」>「設為預設輸入法」。
 功能與快速鍵見 [shell/README.md](shell/README.md)。
 

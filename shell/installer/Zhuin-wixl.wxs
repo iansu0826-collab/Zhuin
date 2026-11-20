@@ -16,33 +16,38 @@
     <Property Id="ARPPRODUCTICON" Value="ZhuinIcon" />
     <!-- Do not let Restart Manager close applications that have the IME loaded; replace files at restart. -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <!-- Files of the old version still in use are deleted at the next restart: no restart prompt. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLFOLDER" Name="Zhuin">
-          <Directory Id="X64DIR" Name="x64">
-            <Component Id="TipX64" Guid="*" Win64="yes">
-              <File Id="TipX64Dll" Source="$(var.DistDir)/x64/zhuin_tip.dll" KeyPath="yes" />
-            </Component>
-            <Component Id="FfiX64" Guid="*" Win64="yes">
-              <File Id="FfiX64Dll" Source="$(var.DistDir)/x64/zhuin_ffi.dll" KeyPath="yes" />
-            </Component>
-            <Component Id="SettingsExe" Guid="*" Win64="yes">
-              <File Id="SettingsExeFile" Source="$(var.DistDir)/x64/zhuin_settings.exe" KeyPath="yes" />
-            </Component>
-          </Directory>
-          <Directory Id="X86DIR" Name="x86">
-            <Component Id="TipX86" Guid="*" Win64="no">
-              <File Id="TipX86Dll" Source="$(var.DistDir)/x86/zhuin_tip.dll" KeyPath="yes" />
-            </Component>
-            <Component Id="FfiX86" Guid="*" Win64="no">
-              <File Id="FfiX86Dll" Source="$(var.DistDir)/x86/zhuin_ffi.dll" KeyPath="yes" />
-            </Component>
-          </Directory>
-          <Directory Id="MODELDIR" Name="model">
-            <Component Id="ModelBin" Guid="*" Win64="yes">
-              <File Id="ModelBinFile" Source="$(var.ModelDir)/model.bin" KeyPath="yes" />
-            </Component>
+          <!-- One folder per version (see Zhuin.wxs): upgrades never overwrite files in use. -->
+          <Directory Id="VERSIONDIR" Name="$(var.Version)">
+            <Directory Id="X64DIR" Name="x64">
+              <Component Id="TipX64" Guid="*" Win64="yes">
+                <File Id="TipX64Dll" Source="$(var.DistDir)/x64/zhuin_tip.dll" KeyPath="yes" />
+              </Component>
+              <Component Id="FfiX64" Guid="*" Win64="yes">
+                <File Id="FfiX64Dll" Source="$(var.DistDir)/x64/zhuin_ffi.dll" KeyPath="yes" />
+              </Component>
+              <Component Id="SettingsExe" Guid="*" Win64="yes">
+                <File Id="SettingsExeFile" Source="$(var.DistDir)/x64/zhuin_settings.exe" KeyPath="yes" />
+              </Component>
+            </Directory>
+            <Directory Id="X86DIR" Name="x86">
+              <Component Id="TipX86" Guid="*" Win64="no">
+                <File Id="TipX86Dll" Source="$(var.DistDir)/x86/zhuin_tip.dll" KeyPath="yes" />
+              </Component>
+              <Component Id="FfiX86" Guid="*" Win64="no">
+                <File Id="FfiX86Dll" Source="$(var.DistDir)/x86/zhuin_ffi.dll" KeyPath="yes" />
+              </Component>
+            </Directory>
+            <Directory Id="MODELDIR" Name="model">
+              <Component Id="ModelBin" Guid="*" Win64="yes">
+                <File Id="ModelBinFile" Source="$(var.ModelDir)/model.bin" KeyPath="yes" />
+              </Component>
+            </Directory>
           </Directory>
         </Directory>
       </Directory>
@@ -51,8 +56,8 @@
           <Component Id="StartMenuShortcut" Guid="*" Win64="yes">
             <Shortcut Id="SettingsShortcut" Name="Zhuin Settings" Target="[X64DIR]zhuin_settings.exe" WorkingDirectory="X64DIR" />
             <!-- Uninstall entry next to the settings shortcut (also available in Settings > Apps). -->
-            <Shortcut Id="UninstallShortcut" Name="Uninstall Zhuin" Target="[System64Folder]msiexec.exe"
-                      Arguments="/x [ProductCode]" Description="Uninstall Zhuin (learned words are kept)" />
+            <Shortcut Id="UninstallShortcut" Name="Uninstall Zhuin" Target="[X64DIR]zhuin_settings.exe"
+                      Arguments="/uninstall" Description="Uninstall Zhuin (learned words are kept)" />
             <RemoveFolder Id="RemoveStartMenuDir" On="uninstall" />
             <RegistryValue Root="HKCU" Key="Software\Zhuin" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
           </Component>

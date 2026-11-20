@@ -110,7 +110,7 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 msiexec /i Zhuin.msi /qn /l*v install.log
 ```
 
-MSI 會安裝到 `C:\Program Files\Zhuin\`（x64、x86、model 三個子資料夾），自動執行 `regsvr32` 註冊 64 與 32 位元版本，並在開始功能表建立「Zhuin 設定」與「Uninstall Zhuin」。
+MSI 會安裝到 `C:\Program Files\Zhuin\<版本>\`（x64、x86、model 三個子資料夾；每個版本各自一個資料夾），自動執行 `regsvr32` 註冊 64 與 32 位元版本，並在開始功能表建立「Zhuin 設定」與「Uninstall Zhuin」。
 
 升級：版本號必須變大（`-Version`）；同一個 UpgradeCode 會自動取代舊版。
 
@@ -122,7 +122,7 @@ MSI 會安裝到 `C:\Program Files\Zhuin\`（x64、x86、model 三個子資料�
 - 設定 > 應用程式 > 已安裝的應用程式 > Zhuin Bopomofo IME
 - 命令列：`msiexec /x Zhuin.msi`
 
-**重要**：輸入法 DLL 會被許多正在執行的程式載入。為了不強制關閉你的程式，升級／移除時被佔用的檔案會在**下次重新啟動**才替換，所以升級後請登出再登入（或重開機）。
+**升級不用關程式**：輸入法 DLL 與模型會被所有開著的程式載入，所以每個版本裝在自己的資料夾（`Program Files\Zhuin\<版本>`）：升級時不覆蓋使用中的檔案，不會出現「檔案使用中，請關閉程式」的提示，也不會要求重新開機。裝完後**新開的程式立即使用新版**，已經開著的程式關掉重開即可；舊版被佔用的檔案在下次重新開機時自動刪除。解除安裝（開始功能表或設定程式）也一樣不需要關閉程式。
 
 ### 在 Linux 上建 MSI（wixl）
 CI 會把 Windows 編譯好的 DLL 推到 `windows-build` 分支；在 Linux 上可直接用它與模型建出 MSI：

@@ -9,7 +9,7 @@ Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class Zhuin {
-  const string Dll = @"C:\Program Files\Zhuin\x64\zhuin_ffi.dll";
+  const string Dll = @"$Dest\x64\zhuin_ffi.dll";
   [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern uint zhuin_abi_version();
   [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_open([MarshalAs(UnmanagedType.LPUTF8Str)] string dir, [MarshalAs(UnmanagedType.LPUTF8Str)] string user);
   [DllImport(Dll, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_new(IntPtr engine);
