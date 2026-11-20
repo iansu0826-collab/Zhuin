@@ -114,6 +114,7 @@ class TextService : public ITfTextInputProcessorEx,
   CandidateWindow window_;
   ZhuinSettings settings_;
   unsigned long long settingsStamp_ = ~0ULL, wordsStamp_ = ~0ULL;
+  int resetPicks_ = 0, resetSentences_ = 0;  // learning-reset counters already applied
   bool chinese_ = true;
   bool fullWidthZh_ = true;   // Chinese mode: punctuation / symbols
   bool fullWidthEn_ = false;  // English mode: every printable key

@@ -168,10 +168,16 @@ pub unsafe extern "C" fn zhuin_keys_pending(keys: *const c_char) -> i32 {
 
 fn load_words(e: &mut ZhuinEngine) -> i32 {
     let Some(p) = &e.user_words else { return -1 };
-    match std::fs::File::open(p) {
-        Ok(f) => e.engine.load_user_words(BufReader::new(f)).map_or(-1, |(added, _)| added as i32),
-        Err(_) => 0,
-    }
+    let text = std::fs::read_to_string(p).unwrap_or_default();
+    // Words deleted from the file (e.g. in the settings program) stop being boosted.
+    let keep: std::collections::HashSet<String> = text
+        .lines()
+        .map(|l| l.trim().trim_start_matches('\u{feff}'))
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split('\t').next().map(|w| w.trim().to_string()))
+        .collect();
+    e.engine.retain_user_words(&keep);
+    e.engine.load_user_words(BufReader::new(text.as_bytes())).map_or(-1, |(added, _)| added as i32)
 }
 
 /// (Re)load `user_words.tsv` (next to the user file). Lines that were already
@@ -187,7 +193,21 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    9
+    10
+}
+
+/// Forget what was learned (`picks`: pick counts and single-character defaults; `sentences`:
+/// word sequences from committed text) in this process. The settings program deletes the files.
+///
+/// # Safety
+/// `e` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_reset_learning(e: *mut ZhuinEngine, picks: i32, sentences: i32) {
+    guard((), || {
+        if let Some(e) = e.as_mut() {
+            e.engine.reset_learning(picks != 0, sentences != 0);
+        }
+    })
 }
 
 // ---------------------------------------------------------------- sessions

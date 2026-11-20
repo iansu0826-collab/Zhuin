@@ -105,6 +105,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
 
   settings_ = LoadSettings();
   settingsStamp_ = FileStamp(SettingsPath());
+  resetPicks_ = settings_.resetPicks;
+  resetSentences_ = settings_.resetSentences;
   chinese_ = settings_.startChinese;
   fullWidthZh_ = settings_.startFullWidth;
   fullWidthEn_ = settings_.startFullWidthEnglish;
@@ -392,6 +394,11 @@ void TextService::CheckReload() {
     window_.SetFontSize(settings_.fontSize);
     window_.SetStyle(WindowStyle(settings_));
     engine_.ApplySettings(settings_);
+    // The settings program cleared learning data: forget it in this process too.
+    const bool picks = settings_.resetPicks != resetPicks_, sentences = settings_.resetSentences != resetSentences_;
+    if (picks || sentences) engine_.ResetLearning(picks, sentences);
+    resetPicks_ = settings_.resetPicks;
+    resetSentences_ = settings_.resetSentences;
   }
   unsigned long long wt = FileStamp(UserWordsPath());
   if (wt != wordsStamp_) {

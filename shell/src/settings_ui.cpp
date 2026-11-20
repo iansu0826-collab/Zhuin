@@ -11,18 +11,14 @@
 namespace {
 const wchar_t kFont[] = L"Microsoft JhengHei UI";
 
-// Geometry, in DIPs.
-constexpr float kNavW = 248;       // navigation pane
-constexpr float kNavItemH = 40;
-constexpr float kNavTop = 72;
-constexpr float kMarginL = 28;     // navigation -> cards
+// Text sizes at 100% (DIPs); multiplied by Windows' text size.
+constexpr float kTitleSize = 30, kAppSize = 15, kBodySize = 15, kSmallSize = 13, kHeaderSize = 16, kIconSize = 17;
+
+// Geometry, in DIPs (the rest follows the text size, see Layout).
+constexpr float kMarginL = 28;  // navigation -> cards
 constexpr float kMarginR = 36;
-constexpr float kItemsTop = 84;    // first card, below the page title
 constexpr float kCardGap = 4;
-constexpr float kHeaderH = 44;     // section header (incl. space above it)
 constexpr float kToggleW = 40, kToggleH = 20;
-constexpr float kControlH = 32;
-constexpr float kChoiceW = 220;
 
 template <class T>
 void Release(T*& p) {
@@ -54,6 +50,12 @@ bool HighContrast() {
   return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
 }
 
+// Settings > Accessibility > Text size (100% - 225%).
+float WindowsTextScale() {
+  const DWORD v = UserDword(L"Software\\Microsoft\\Accessibility", L"TextScaleFactor", 100);
+  return std::clamp(static_cast<float>(v), 100.0f, 225.0f) / 100.0f;
+}
+
 D2D1_RECT_F R(const SettingsUI::Rect& r) { return D2D1::RectF(r.left, r.top, r.right, r.bottom); }
 
 // The sample shown in the candidate window preview.
@@ -69,8 +71,11 @@ CandidateList SampleList() {
 }
 }  // namespace
 
+// Colours with their alpha: on Mica the background is transparent and cards are translucent
+// (the Windows 11 card / control fill tokens); otherwise everything is opaque.
 struct SettingsUI::Palette {
   COLORREF bg, card, cardBorder, text, sub, accent, onAccent, control, controlBorder, danger, hover;
+  float bgA, cardA, cardBorderA, controlA, controlBorderA;
   float hoverAlpha, selectAlpha;
   bool highContrast;
 };
@@ -78,6 +83,11 @@ struct SettingsUI::Palette {
 SettingsUI::SettingsUI() : sample_(std::make_unique<CandidateWindow>()) { s_ = LoadSettings(); }
 
 SettingsUI::~SettingsUI() {
+  ReleaseFormats();
+  Release(dwrite_);
+}
+
+void SettingsUI::ReleaseFormats() {
   Release(titleFmt_);
   Release(appFmt_);
   Release(bodyFmt_);
@@ -85,7 +95,6 @@ SettingsUI::~SettingsUI() {
   Release(headerFmt_);
   Release(iconFmt_);
   Release(iconSmallFmt_);
-  Release(dwrite_);
 }
 
 bool SettingsUI::Init() {
@@ -94,18 +103,27 @@ bool SettingsUI::Init() {
   if (!create || FAILED(create(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwrite_))))
     return false;
   // Icons: Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets (Windows 10); same code points.
-  const wchar_t* iconFont = L"Segoe MDL2 Assets";
+  iconFont_ = L"Segoe MDL2 Assets";
   IDWriteFontCollection* fonts = nullptr;
   if (SUCCEEDED(dwrite_->GetSystemFontCollection(&fonts, FALSE))) {
     UINT32 index = 0;
     BOOL exists = FALSE;
-    if (SUCCEEDED(fonts->FindFamilyName(L"Segoe Fluent Icons", &index, &exists)) && exists) iconFont = L"Segoe Fluent Icons";
+    if (SUCCEEDED(fonts->FindFamilyName(L"Segoe Fluent Icons", &index, &exists)) && exists) iconFont_ = L"Segoe Fluent Icons";
     fonts->Release();
   }
+  ts_ = WindowsTextScale();
+  if (!CreateFormats()) return false;
+  BuildPages();
+  Layout();
+  return true;
+}
+
+bool SettingsUI::CreateFormats() {
+  ReleaseFormats();
   auto make = [this](const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align,
                      IDWriteTextFormat** out) {
     if (FAILED(dwrite_->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL,
-                                         size, L"zh-TW", out)))
+                                         size * ts_, L"zh-TW", out)))
       return false;
     (*out)->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     (*out)->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -113,23 +131,50 @@ bool SettingsUI::Init() {
     return true;
   };
   const auto L = DWRITE_TEXT_ALIGNMENT_LEADING, C = DWRITE_TEXT_ALIGNMENT_CENTER;
-  if (!make(kFont, 28, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, &titleFmt_) ||
-      !make(kFont, 14, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, &appFmt_) ||
-      !make(kFont, 14, DWRITE_FONT_WEIGHT_NORMAL, L, &bodyFmt_) ||
-      !make(kFont, 12, DWRITE_FONT_WEIGHT_NORMAL, L, &smallFmt_) ||
-      !make(kFont, 14, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, &headerFmt_) ||
-      !make(iconFont, 16, DWRITE_FONT_WEIGHT_NORMAL, C, &iconFmt_) ||
-      !make(iconFont, 11, DWRITE_FONT_WEIGHT_NORMAL, C, &iconSmallFmt_))
-    return false;
-  BuildPages();
+  return make(kFont, kTitleSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, &titleFmt_) &&
+         make(kFont, kAppSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, &appFmt_) &&
+         make(kFont, kBodySize, DWRITE_FONT_WEIGHT_NORMAL, L, &bodyFmt_) &&
+         make(kFont, kSmallSize, DWRITE_FONT_WEIGHT_NORMAL, L, &smallFmt_) &&
+         make(kFont, kHeaderSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, &headerFmt_) &&
+         make(iconFont_.c_str(), kIconSize, DWRITE_FONT_WEIGHT_NORMAL, C, &iconFmt_) &&
+         make(iconFont_.c_str(), 12, DWRITE_FONT_WEIGHT_NORMAL, C, &iconSmallFmt_);
+}
+
+bool SettingsUI::RefreshTextScale() {
+  const float t = WindowsTextScale();
+  if (t == ts_ || !dwrite_) return false;
+  ts_ = t;
+  CreateFormats();
   Layout();
+  ClampScroll();
   return true;
+}
+
+void SettingsUI::SetTextScale(float t) {
+  ts_ = t;
+  CreateFormats();
+  Layout();
+  ClampScroll();
 }
 
 void SettingsUI::SetAboutInfo(std::wstring version, std::wstring model, std::wstring userDir) {
   version_ = std::move(version);
   model_ = std::move(model);
   userDir_ = std::move(userDir);
+  BuildPages();
+  Layout();
+}
+
+void SettingsUI::SetWords(std::vector<UserWord> words) {
+  words_ = std::move(words);
+  BuildPages();
+  Layout();
+  ClampScroll();
+}
+
+void SettingsUI::SetLearningStats(size_t picks, size_t sentences) {
+  learnedPicks_ = picks;
+  learnedSentences_ = sentences;
   BuildPages();
   Layout();
 }
@@ -162,22 +207,56 @@ bool SettingsUI::Dark() const {
 SettingsUI::Palette SettingsUI::Colors() const {
   if (s_.theme == 0 && HighContrast()) {
     const COLORREF win = GetSysColor(COLOR_WINDOW), text = GetSysColor(COLOR_WINDOWTEXT), hl = GetSysColor(COLOR_HIGHLIGHT);
-    return {win, win, text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT), win, text, text, hl, 0.3f, 0.5f, true};
+    return {win, win, text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT), win, text, text, hl,
+            1, 1, 1, 1, 1, 0.3f, 0.5f, true};
   }
   const COLORREF accent = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  const COLORREF white = RGB(255, 255, 255), black = RGB(0, 0, 0);
   if (Dark()) {
-    return {RGB(32, 32, 32),   RGB(43, 43, 43),   RGB(29, 29, 29),    RGB(255, 255, 255),
-            RGB(200, 200, 200), Mix(accent, RGB(255, 255, 255), 0.35f), RGB(0, 0, 0),
-            RGB(55, 55, 55),   RGB(70, 70, 70),   RGB(255, 153, 164), RGB(255, 255, 255), 0.05f, 0.08f, false};
+    Palette p = {RGB(32, 32, 32),   RGB(43, 43, 43),   RGB(29, 29, 29), white,
+                 RGB(200, 200, 200), Mix(accent, white, 0.35f), black,
+                 RGB(55, 55, 55),   RGB(70, 70, 70),   RGB(255, 153, 164), white,
+                 1, 1, 1, 1, 1, 0.05f, 0.08f, false};
+    if (mica_) {  // Windows 11 dark tokens over the backdrop
+      p.bgA = 0;
+      p.card = white, p.cardA = 0.05f;
+      p.cardBorder = black, p.cardBorderA = 0.10f;
+      p.control = white, p.controlA = 0.06f;
+      p.controlBorder = white, p.controlBorderA = 0.09f;
+    }
+    return p;
   }
-  return {RGB(243, 243, 243), RGB(251, 251, 251), RGB(229, 229, 229), RGB(27, 27, 27),
-          RGB(96, 96, 96),    accent,             RGB(255, 255, 255),
-          RGB(254, 254, 254), RGB(208, 208, 208), RGB(196, 43, 28),   RGB(0, 0, 0), 0.04f, 0.06f, false};
+  Palette p = {RGB(243, 243, 243), RGB(251, 251, 251), RGB(229, 229, 229), RGB(27, 27, 27),
+               RGB(96, 96, 96),    accent,             white,
+               RGB(254, 254, 254), RGB(208, 208, 208), RGB(196, 43, 28),   black,
+               1, 1, 1, 1, 1, 0.04f, 0.06f, false};
+  if (mica_) {  // Windows 11 light tokens over the backdrop
+    p.bgA = 0;
+    p.card = white, p.cardA = 0.70f;
+    p.cardBorder = black, p.cardBorderA = 0.06f;
+    p.control = white, p.controlA = 0.70f;
+    p.controlBorder = black, p.controlBorderA = 0.12f;
+  }
+  return p;
+}
+
+void SettingsUI::EditColors(COLORREF* bg, COLORREF* text) const {
+  // Edit boxes are opaque child windows: the colour of a control over the window background.
+  if (s_.theme == 0 && HighContrast()) {
+    *bg = GetSysColor(COLOR_WINDOW);
+    *text = GetSysColor(COLOR_WINDOWTEXT);
+  } else if (Dark()) {
+    *bg = RGB(45, 45, 45);
+    *text = RGB(255, 255, 255);
+  } else {
+    *bg = RGB(253, 253, 253);
+    *text = RGB(27, 27, 27);
+  }
 }
 
 void SettingsUI::BuildPages() {
   pages_.clear();
-  auto header = [](const wchar_t* t) {
+  auto header = [](const std::wstring& t) {
     Item it{Kind::Header};
     it.title = t;
     return it;
@@ -199,9 +278,9 @@ void SettingsUI::BuildPages() {
     it.set = std::move(set);
     return it;
   };
-  auto button = [](const wchar_t* t, std::wstring d, const wchar_t* label, Action a, bool danger = false) {
+  auto button = [](std::wstring t, std::wstring d, const wchar_t* label, Action a, bool danger = false) {
     Item it{Kind::Button};
-    it.title = t;
+    it.title = std::move(t);
     it.desc = std::move(d);
     it.button = label;
     it.action = a;
@@ -244,6 +323,8 @@ void SettingsUI::BuildPages() {
                      header(L"鍵盤"),
                      button(L"加入鍵盤清單", L"把「注音 (Zhuin)」加入中文（臺灣）的鍵盤清單", L"加入", Action::AddKeyboard),
                      button(L"設為預設輸入法", L"等同 Windows 設定中的「覆寫預設輸入法」", L"設為預設", Action::MakeDefault),
+                     header(L"設定視窗"),
+                     toggle(L"Mica 背景", L"Windows 11 的半透明背景（22H2 以上）", &ZhuinSettings::mica),
                      button(L"還原預設值", L"所有設定回到初始值（自訂詞彙與學習紀錄不受影響）", L"還原", Action::ResetDefaults)}});
 
   pages_.push_back(
@@ -274,10 +355,33 @@ void SettingsUI::BuildPages() {
                      toggle(L"輸入標點時一併送出", L"打標點時，把組字區的字一起送出", &ZhuinSettings::commitOnPunct),
                      info(L"快速鍵", L"Ctrl＋[ ／ Ctrl＋]：括號與標點清單　` ：符號選單\nShift＋空白：切換全形／半形　單按 Shift：切換中英")}});
 
-  pages_.push_back({L"\xE8F1", L"詞彙與學習",
-                    {toggle(L"根據選字調整候選順序", L"記住你選過的字詞，下次優先顯示", &ZhuinSettings::learn),
-                     button(L"自訂詞彙", L"以記事本編輯 user_words.tsv（一行一個詞，可加注音）", L"編輯", Action::EditWords),
-                     button(L"使用者資料夾", userDir_.empty() ? L"%APPDATA%\\Zhuin" : userDir_, L"開啟", Action::OpenFolder)}});
+  // Words and learning
+  std::vector<Item> words;
+  Item form{Kind::Form};
+  form.title = L"新增詞彙";
+  form.desc = L"注音可留空（自動判斷），或輸入注音符號、大千按鍵（例如 su3cl3）";
+  form.button = L"加入";
+  form.action = Action::AddWord;
+  words.push_back(form);
+  words.push_back(header(L"我的詞彙（" + std::to_wstring(words_.size()) + L" 個）"));
+  if (words_.empty()) {
+    words.push_back(info(L"還沒有自訂詞彙", L"也可以在候選字上按右鍵 →「加入自訂詞彙」"));
+  }
+  for (const UserWord& w : words_) {
+    Item it = button(w.word, w.reading.empty() ? L"（自動判斷讀音）" : w.reading, L"刪除", Action::RemoveWord);
+    it.data = w.word;
+    words.push_back(it);
+  }
+  words.push_back(header(L"學習紀錄"));
+  words.push_back(toggle(L"根據選字調整候選順序", L"記住你選過的字詞，下次優先顯示", &ZhuinSettings::learn));
+  words.push_back(button(L"選字紀錄", L"記住 " + std::to_wstring(learnedPicks_) + L" 個選過的字詞，以及單字的預設選擇",
+                         L"清除", Action::ClearPicks));
+  words.push_back(button(L"整句學習", L"" + std::to_wstring(learnedSentences_) + L" 筆詞語接續的紀錄（例如「這個」常接「問題」）",
+                         L"清除", Action::ClearSentences));
+  words.push_back(header(L"檔案"));
+  words.push_back(button(L"以記事本編輯", L"直接編輯 user_words.tsv（一行一個詞：詞<Tab>注音<Tab>權重）", L"編輯", Action::EditWords));
+  words.push_back(button(L"使用者資料夾", userDir_.empty() ? L"%APPDATA%\\Zhuin" : userDir_, L"開啟", Action::OpenFolder));
+  pages_.push_back({L"\xE8F1", L"詞彙與學習", std::move(words)});
 
   pages_.push_back({L"\xE946", L"關於",
                     {info(L"Zhuin 注音輸入法", version_.empty() ? L"版本資訊無法取得" : version_),
@@ -299,23 +403,33 @@ float SettingsUI::Measure(const std::wstring& s, IDWriteTextFormat* fmt) const {
 }
 
 void SettingsUI::Layout() {
-  if (pages_.empty()) return;
-  const float x0 = kNavW + kMarginL, x1 = std::max(x0 + 320, w_ - kMarginR);
-  float y = kItemsTop;
+  if (pages_.empty() || !bodyFmt_) return;
+  const float body = kBodySize * ts_, small = kSmallSize * ts_;
+  navW_ = std::round(200 + 50 * ts_);
+  navItemH_ = std::round(std::max(40.0f, body * 2.6f));
+  navTop_ = std::round(kAppSize * ts_ * 1.6f + 44);
+  itemsTop_ = std::round(20 + kTitleSize * ts_ * 1.6f + 16);
+  const float lineBody = std::round(body * 1.55f), lineSmall = std::round(small * 1.5f);
+  const float cardPlain = std::max(52.0f, lineBody + 28), cardDesc = std::max(68.0f, lineBody + lineSmall + 26);
+  const float controlH = std::max(32.0f, std::round(body * 2.1f));
+
+  const float x0 = navW_ + kMarginL, x1 = std::max(x0 + 360, w_ - kMarginR);
+  float y = itemsTop_;
   auto& items = pages_[page_].items;
   for (size_t i = 0; i < items.size(); ++i) {
     Item& it = items[i];
     if (it.kind == Kind::Header) {
       const float top = i == 0 ? y : y + 16;
-      it.card = {x0, top, x1, top + 28};
+      it.card = {x0, top, x1, top + std::round(kHeaderSize * ts_ * 1.8f)};
       y = it.card.bottom + 4;
       continue;
     }
-    float h = it.desc.empty() ? 52 : 68;
+    float h = it.desc.empty() ? cardPlain : cardDesc;
     if (it.kind == Kind::Info) {
       const int lines = 1 + static_cast<int>(std::count(it.desc.begin(), it.desc.end(), L'\n'));
-      h = 44 + 20.0f * lines;
+      h = 26 + lineBody + lineSmall * lines;
     }
+    if (it.kind == Kind::Form) h = cardDesc + controlH + 12;
     if (it.kind == Kind::Preview) {
       CandidateWindow::Style st;
       st.horizontal = s_.layout == 1;
@@ -331,7 +445,7 @@ void SettingsUI::Layout() {
       sample_->DrawSample(nullptr, SampleList(), 0, 0, &sw, &sh);
       const float avail = (x1 - x0) - 48;
       const float scale = sw > avail && sw > 0 ? avail / sw : 1.0f;
-      h = sh * scale + 72;  // a caption above the sample
+      h = sh * scale + lineBody + 40;  // a caption above the sample
     }
     it.card = {x0, y, x1, y + h};
     const float cy = y + h / 2;
@@ -339,12 +453,25 @@ void SettingsUI::Layout() {
       case Kind::Toggle:
         it.control = {x1 - 20 - kToggleW, cy - kToggleH / 2, x1 - 20, cy + kToggleH / 2};
         break;
-      case Kind::Choice:
-        it.control = {x1 - 20 - kChoiceW, cy - kControlH / 2, x1 - 20, cy + kControlH / 2};
+      case Kind::Choice: {
+        float cw = 200 * ts_;
+        for (const auto& o : it.options) cw = std::max(cw, Measure(o, bodyFmt_) + 56);
+        it.control = {x1 - 20 - cw, cy - controlH / 2, x1 - 20, cy + controlH / 2};
         break;
+      }
       case Kind::Button: {
         const float bw = std::max(96.0f, Measure(it.button, bodyFmt_) + 40);
-        it.control = {x1 - 20 - bw, cy - kControlH / 2, x1 - 20, cy + kControlH / 2};
+        it.control = {x1 - 20 - bw, cy - controlH / 2, x1 - 20, cy + controlH / 2};
+        break;
+      }
+      case Kind::Form: {
+        // second row: [word] [reading] [add]
+        const float top = y + cardDesc - 6, bw = std::max(96.0f, Measure(it.button, bodyFmt_) + 40);
+        const float left = x0 + 20, right = x1 - 20 - bw - 12;
+        const float wordW = std::min(220.0f * ts_, (right - left) * 0.4f);
+        it.edit1 = {left, top, left + wordW, top + controlH};
+        it.edit2 = {left + wordW + 12, top, right, top + controlH};
+        it.control = {x1 - 20 - bw, top, x1 - 20, top + controlH};
         break;
       }
       default:
@@ -356,14 +483,26 @@ void SettingsUI::Layout() {
 
 float SettingsUI::ContentHeight() const {
   const auto& items = pages_[page_].items;
-  return items.empty() ? kItemsTop : items.back().card.bottom + 32;
+  return items.empty() ? itemsTop_ : items.back().card.bottom + 32;
 }
 
 void SettingsUI::ClampScroll() { scroll_ = std::clamp(scroll_, 0.0f, std::max(0.0f, ContentHeight() - h_)); }
 
+bool SettingsUI::FormRects(Rect* word, Rect* reading) const {
+  for (const Item& it : pages_[page_].items) {
+    if (it.kind != Kind::Form) continue;
+    *word = it.edit1;
+    *reading = it.edit2;
+    word->top -= scroll_, word->bottom -= scroll_;
+    reading->top -= scroll_, reading->bottom -= scroll_;
+    return true;
+  }
+  return false;
+}
+
 void SettingsUI::Draw(ID2D1RenderTarget* rt) {
   const Palette p = Colors();
-  rt->Clear(Color(p.bg));
+  rt->Clear(Color(p.bg, p.bgA));
   ID2D1SolidColorBrush* brush = nullptr;
   if (FAILED(rt->CreateSolidColorBrush(Color(p.text), &brush))) return;
   auto text = [&](const std::wstring& s, IDWriteTextFormat* fmt, Rect r, COLORREF c, float a = 1.0f) {
@@ -375,72 +514,83 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
     brush->SetColor(Color(c, a));
     rt->FillRoundedRectangle(D2D1::RoundedRect(R(r), rad, rad), brush);
   };
-  auto outline = [&](Rect r, float rad, COLORREF c, float width = 1.0f) {
-    brush->SetColor(Color(c));
+  auto outline = [&](Rect r, float rad, COLORREF c, float a = 1.0f, float width = 1.0f) {
+    brush->SetColor(Color(c, a));
     rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(r.left + 0.5f, r.top + 0.5f, r.right - 0.5f, r.bottom - 0.5f), rad, rad),
                              brush, width);
   };
+  auto centered = [&](const std::wstring& s, IDWriteTextFormat* fmt, Rect r, COLORREF c) {
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+    text(s, fmt, r, c);
+    fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+  };
   const std::vector<int> focus = Focusables();
   const int focused = keyboardFocus_ && focus_ >= 0 && focus_ < static_cast<int>(focus.size()) ? focus[focus_] : -1000;
+  const float body = kBodySize * ts_;
+  const float lineBody = std::round(body * 1.55f), lineSmall = std::round(kSmallSize * ts_ * 1.5f);
 
   // ---- navigation pane
-  round({20, 22, 44, 46}, 5, p.accent);
-  appFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-  text(L"注", appFmt_, {20, 22, 44, 46}, p.onAccent);
-  appFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-  text(L"Zhuin 注音輸入法", appFmt_, {56, 18, kNavW, 50}, p.text);
+  const float logo = std::round(24 * std::min(ts_, 1.5f));
+  const float appH = std::round(kAppSize * ts_ * 1.6f);
+  const float ly = 18 + (appH - logo) / 2;
+  round({20, ly, 20 + logo, ly + logo}, 5, p.accent);
+  centered(L"注", appFmt_, {20, ly, 20 + logo, ly + logo}, p.onAccent);
+  text(L"Zhuin 注音輸入法", appFmt_, {28 + logo, 18, navW_, 18 + appH}, p.text);
   for (int i = 0; i < PageCount(); ++i) {
-    const Rect r = {8, kNavTop + kNavItemH * i, kNavW - 8, kNavTop + kNavItemH * i + kNavItemH - 4};
+    const Rect r = {8, navTop_ + navItemH_ * i, navW_ - 8, navTop_ + navItemH_ * i + navItemH_ - 4};
     if (i == page_) round(r, 5, p.hover, p.selectAlpha);
     else if (i == hoverNav_) round(r, 5, p.hover, p.hoverAlpha);
     if (i == page_) round({r.left, (r.top + r.bottom) / 2 - 8, r.left + 3, (r.top + r.bottom) / 2 + 8}, 1.5f, p.accent);
-    text(pages_[i].icon, iconFmt_, {r.left + 10, r.top, r.left + 34, r.bottom}, p.text);
-    text(pages_[i].name, bodyFmt_, {r.left + 44, r.top, r.right - 8, r.bottom}, p.text);
-    if (focused == -1 - i) outline(r, 6, p.text, 2);
+    const float iw = kIconSize * ts_ + 8;
+    text(pages_[i].icon, iconFmt_, {r.left + 10, r.top, r.left + 10 + iw, r.bottom}, p.text);
+    text(pages_[i].name, bodyFmt_, {r.left + 20 + iw, r.top, r.right - 8, r.bottom}, p.text);
+    if (focused == -1 - i) outline(r, 6, p.text, 1, 2);
   }
 
   // ---- page
-  rt->PushAxisAlignedClip(D2D1::RectF(kNavW, 0, w_, h_), D2D1_ANTIALIAS_MODE_ALIASED);
+  rt->PushAxisAlignedClip(D2D1::RectF(navW_, 0, w_, h_), D2D1_ANTIALIAS_MODE_ALIASED);
   D2D1_MATRIX_3X2_F base;
   rt->GetTransform(&base);
   rt->SetTransform(D2D1::Matrix3x2F::Translation(0, -scroll_) * base);
-  const float x0 = kNavW + kMarginL;
-  text(pages_[page_].name, titleFmt_, {x0, 20, w_ - kMarginR, 68}, p.text);
+  const float x0 = navW_ + kMarginL;
+  text(pages_[page_].name, titleFmt_, {x0, 20, w_ - kMarginR, 20 + std::round(kTitleSize * ts_ * 1.6f)}, p.text);
   const auto& items = pages_[page_].items;
   for (size_t i = 0; i < items.size(); ++i) {
     const Item& it = items[i];
     const Rect& c = it.card;
+    if (c.bottom < scroll_ - 10 || c.top > scroll_ + h_ + 10) continue;  // off screen
     if (it.kind == Kind::Header) {
       text(it.title, headerFmt_, c, p.text);
       continue;
     }
-    round(c, 6, p.card);
-    outline(c, 6, p.cardBorder);
+    round(c, 6, p.card, p.cardA);
+    outline(c, 6, p.cardBorder, p.cardBorderA);
     const bool clickableCard = it.kind == Kind::Toggle || it.kind == Kind::Choice;
     if (clickableCard && static_cast<int>(i) == hoverItem_) round(c, 6, p.hover, p.hoverAlpha * 0.7f);
-    const float tx = c.left + 20, tr = (it.control.right > 0 ? it.control.left : c.right) - 16;
+    const float tx = c.left + 20, tr = (it.control.right > 0 && it.kind != Kind::Form ? it.control.left : c.right) - 16;
     if (it.kind == Kind::Preview) {
-      text(L"預覽", headerFmt_, {tx, c.top + 10, c.right - 20, c.top + 38}, p.text);
+      text(L"預覽", headerFmt_, {tx, c.top + 10, c.right - 20, c.top + 10 + lineBody}, p.text);
       float sw = 0, sh = 0;
       sample_->DrawSample(nullptr, SampleList(), 0, 0, &sw, &sh);
       const float avail = (c.right - c.left) - 48;
       const float scale = sw > avail && sw > 0 ? avail / sw : 1.0f;
       D2D1_MATRIX_3X2_F cur;
       rt->GetTransform(&cur);
-      rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(c.left + 24, c.top + 44) * cur);
+      rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                       D2D1::Matrix3x2F::Translation(c.left + 24, c.top + 20 + lineBody) * cur);
       sample_->DrawSample(rt, SampleList(), 0, 0, nullptr, nullptr);
       rt->SetTransform(cur);
       continue;
     }
     if (it.kind == Kind::Info) {
-      text(it.title, bodyFmt_, {tx, c.top + 10, c.right - 20, c.top + 34}, p.text);
+      text(it.title, bodyFmt_, {tx, c.top + 12, c.right - 20, c.top + 12 + lineBody}, p.text);
       size_t start = 0;
-      float ly = c.top + 34;
+      float ly2 = c.top + 12 + lineBody;
       while (start <= it.desc.size()) {
         size_t end = it.desc.find(L'\n', start);
         if (end == std::wstring::npos) end = it.desc.size();
-        text(it.desc.substr(start, end - start), smallFmt_, {tx, ly, c.right - 20, ly + 20}, p.sub);
-        ly += 20;
+        text(it.desc.substr(start, end - start), smallFmt_, {tx, ly2, c.right - 20, ly2 + lineSmall}, p.sub);
+        ly2 += lineSmall;
         start = end + 1;
       }
       continue;
@@ -448,15 +598,17 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
     if (it.desc.empty()) {
       text(it.title, bodyFmt_, {tx, c.top, tr, c.bottom}, p.text);
     } else {
-      text(it.title, bodyFmt_, {tx, c.top + 12, tr, c.top + 36}, p.text);
-      text(it.desc, smallFmt_, {tx, c.top + 36, tr, c.top + 56}, p.sub);
+      const float top = it.kind == Kind::Form ? c.top + 12 : (c.top + c.bottom - lineBody - lineSmall) / 2;
+      text(it.title, bodyFmt_, {tx, top, tr, top + lineBody}, p.text);
+      text(it.desc, smallFmt_, {tx, top + lineBody, tr, top + lineBody + lineSmall}, p.sub);
     }
     const Rect& k = it.control;
     const bool hot = static_cast<int>(i) == hoverItem_;
     switch (it.kind) {
       case Kind::Toggle: {
         const bool on = s_.*(it.flag);
-        text(on ? L"開啟" : L"關閉", bodyFmt_, {k.left - 64, k.top - 4, k.left - 12, k.bottom + 4}, p.text);
+        const float lw = Measure(on ? L"開啟" : L"關閉", bodyFmt_);
+        text(on ? L"開啟" : L"關閉", bodyFmt_, {k.left - 12 - lw - 4, k.top - 8, k.left - 12, k.bottom + 8}, p.text);
         const float cy = (k.top + k.bottom) / 2;
         if (on) {
           round(k, kToggleH / 2, p.accent);
@@ -471,24 +623,29 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
         break;
       }
       case Kind::Choice: {
-        round(k, 4, p.control);
+        round(k, 4, p.control, p.controlA);
         if (hot) round(k, 4, p.hover, p.hoverAlpha);
-        outline(k, 4, p.controlBorder);
+        outline(k, 4, p.controlBorder, p.controlBorderA);
         const int sel = it.get ? it.get(s_) : 0;
         const std::wstring value = sel >= 0 && sel < static_cast<int>(it.options.size()) ? it.options[sel] : L"";
         text(value, bodyFmt_, {k.left + 12, k.top, k.right - 32, k.bottom}, p.text);
         text(L"\xE70D", iconSmallFmt_, {k.right - 30, k.top, k.right - 8, k.bottom}, p.sub);  // chevron down
         break;
       }
+      case Kind::Form: {
+        // frames for the two edit boxes (the boxes themselves are child windows)
+        for (const Rect* e : {&it.edit1, &it.edit2}) {
+          round(*e, 4, p.control, p.controlA);
+          outline(*e, 4, p.controlBorder, p.controlBorderA);
+        }
+        [[fallthrough]];
+      }
       case Kind::Button: {
-        round(k, 4, p.control);
-        if (hot) round(k, 4, p.hover, p.hoverAlpha * 1.5f);
-        outline(k, 4, p.controlBorder);
-        brush->SetColor(Color(it.danger ? p.danger : p.text));
-        IDWriteTextFormat* fmt = bodyFmt_;
-        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        rt->DrawText(it.button.c_str(), static_cast<UINT32>(it.button.size()), fmt, R(k), brush);
-        fmt->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        const bool primary = it.kind == Kind::Form;
+        round(k, 4, primary ? p.accent : p.control, primary ? 1.0f : p.controlA);
+        if (hot) round(k, 4, primary ? p.onAccent : p.hover, primary ? 0.12f : p.hoverAlpha * 1.5f);
+        if (!primary) outline(k, 4, p.controlBorder, p.controlBorderA);
+        centered(it.button, bodyFmt_, k, primary ? p.onAccent : it.danger ? p.danger : p.text);
         break;
       }
       default:
@@ -496,7 +653,7 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
     }
     if (focused == static_cast<int>(i)) {
       const Rect f = {k.left - 3, k.top - 3, k.right + 3, k.bottom + 3};
-      outline(f, it.kind == Kind::Toggle ? kToggleH / 2 + 3 : 7, p.text, 2);
+      outline(f, it.kind == Kind::Toggle ? kToggleH / 2 + 3 : 7, p.text, 1, 2);
     }
   }
   rt->SetTransform(base);
@@ -514,17 +671,17 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
 
 bool SettingsUI::MouseMove(float x, float y) {
   int nav = -1, item = -1;
-  if (x < kNavW) {
-    const int i = static_cast<int>((y - kNavTop) / kNavItemH);
-    if (y >= kNavTop && i >= 0 && i < PageCount()) nav = i;
+  if (x < navW_) {
+    const int i = static_cast<int>((y - navTop_) / navItemH_);
+    if (y >= navTop_ && i >= 0 && i < PageCount()) nav = i;
   } else {
     const float cy = y + scroll_;
     const auto& items = pages_[page_].items;
     for (size_t i = 0; i < items.size(); ++i) {
       const Item& it = items[i];
       if (it.kind == Kind::Header || it.kind == Kind::Info || it.kind == Kind::Preview) continue;
-      const bool inside = it.kind == Kind::Button ? it.control.Contains(x, cy) : it.card.Contains(x, cy);
-      if (inside) item = static_cast<int>(i);
+      const bool onControl = it.kind == Kind::Button || it.kind == Kind::Form;
+      if (onControl ? it.control.Contains(x, cy) : it.card.Contains(x, cy)) item = static_cast<int>(i);
     }
   }
   if (nav == hoverNav_ && item == hoverItem_) return false;
@@ -541,7 +698,7 @@ bool SettingsUI::MouseLeave() {
 
 bool SettingsUI::Wheel(int delta) {
   const float old = scroll_;
-  scroll_ -= delta / 120.0f * 56;
+  scroll_ -= delta / 120.0f * 56 * ts_;
   ClampScroll();
   return scroll_ != old;
 }
@@ -563,6 +720,7 @@ SettingsUI::Action SettingsUI::Activate(int index) {
   auto& items = pages_[page_].items;
   if (index < 0 || index >= static_cast<int>(items.size())) return Action::None;
   Item& it = items[index];
+  actionData_ = it.data;
   switch (it.kind) {
     case Kind::Toggle:
       s_.*(it.flag) = !(s_.*(it.flag));
@@ -572,6 +730,7 @@ SettingsUI::Action SettingsUI::Activate(int index) {
       choiceItem_ = index;
       return Action::Choose;
     case Kind::Button:
+    case Kind::Form:
       return it.action;
     default:
       return Action::None;
@@ -605,7 +764,7 @@ void SettingsUI::SetChoice(int index) {
 }
 
 bool SettingsUI::ItemFocusable(const Item& it) const {
-  return it.kind == Kind::Toggle || it.kind == Kind::Choice || it.kind == Kind::Button;
+  return it.kind == Kind::Toggle || it.kind == Kind::Choice || it.kind == Kind::Button || it.kind == Kind::Form;
 }
 
 std::vector<int> SettingsUI::Focusables() const {

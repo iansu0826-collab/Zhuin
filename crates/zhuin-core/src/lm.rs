@@ -419,6 +419,16 @@ impl Lm {
     }
 
     /// Add a unigram boost (pseudo-frequency) for a word, e.g. a user word.
+    /// Drop the boost of a user word that was deleted.
+    pub fn remove_boost(&mut self, w: u32) {
+        self.user_boost.remove(&w);
+    }
+
+    /// Forget everything learned from the user's sentences (user words are kept).
+    pub fn clear_overlay(&mut self) {
+        self.ov = Overlay::default();
+    }
+
     pub fn add_boost(&mut self, w: u32, weight: f64) {
         *self.user_boost.entry(w).or_default() += weight;
     }

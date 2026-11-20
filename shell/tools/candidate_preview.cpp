@@ -132,21 +132,37 @@ int wmain(int argc, wchar_t** argv) {
     wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
     failed += ok ? 0 : 1;
   }
-  // The settings window: every page, light and dark.
-  for (int theme : {1, 2}) {
+  // The settings window: every page, light and dark; then Mica and 150% text size variants.
+  struct SettingsShot {
+    const wchar_t* suffix;
+    int theme;
+    bool mica;
+    float textScale;
+    int onlyPage;  // -1 = every page
+  };
+  const SettingsShot settingsShots[] = {
+      {L"light", 1, false, 1.0f, -1}, {L"dark", 2, false, 1.0f, -1},  {L"mica-light", 1, true, 1.0f, 0},
+      {L"mica-dark", 2, true, 1.0f, 0}, {L"text150-light", 1, false, 1.5f, 4},
+  };
+  for (const SettingsShot& shot : settingsShots) {
     SettingsUI ui;
     if (!ui.Init()) {
       wprintf(L"FAILED settings UI init\n");
       ++failed;
       break;
     }
-    ui.Settings().theme = theme;
-    ui.SetAboutInfo(L"版本 0.7.0", L"三連語言模型 model.bin，685 MB，2026-11-20", L"C:\\Users\\you\\AppData\\Roaming\\Zhuin");
+    ui.Settings().theme = shot.theme;
+    ui.SetMica(shot.mica);
+    ui.SetTextScale(shot.textScale);
+    ui.SetAboutInfo(L"版本 0.8.0", L"三連語言模型 model.bin，685 MB，2026-11-20", L"C:\\Users\\you\\AppData\\Roaming\\Zhuin");
+    ui.SetWords({{L"班詞", L"ㄅㄢ ㄘˊ"}, {L"愛台", L""}, {L"注音輸入法", L"ㄓㄨˋ ㄧㄣ ㄕㄨ ㄖㄨˋ ㄈㄚˇ"}});
+    ui.SetLearningStats(128, 2048);
     ui.SetSize(960, 680);
     for (int page = 0; page < ui.PageCount(); ++page) {
+      if (shot.onlyPage >= 0 && page != shot.onlyPage) continue;
       ui.SetPage(page);
       if (page == 0) ui.MouseMove(600, 200);  // hover a card
-      std::wstring path = dir + L"\\settings-" + std::to_wstring(page) + (theme == 1 ? L"-light.png" : L"-dark.png");
+      std::wstring path = dir + L"\\settings-" + std::to_wstring(page) + L"-" + shot.suffix + L".png";
       bool ok = SettingsPng(path, ui, 960, 680);
       wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
       failed += ok ? 0 : 1;

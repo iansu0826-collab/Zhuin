@@ -3,6 +3,7 @@
 // the IME picks it up with the next key. Command-line switches for the installer: /enable,
 // /disable, /default (keyboard list and default input method), without a window.
 #include <windows.h>
+#include <commctrl.h>
 #include <shellapi.h>
 #include <msi.h>
 #include <d2d1.h>
@@ -108,6 +109,12 @@ ID2D1Factory* g_d2d = nullptr;
 ID2D1HwndRenderTarget* g_rt = nullptr;
 UINT g_dpi = 96;
 bool g_tracking = false;
+bool g_mica = false;               // the Mica backdrop is on (transparent client area)
+HWND g_editWord = nullptr, g_editReading = nullptr;
+HFONT g_editFont = nullptr;
+HBRUSH g_editBrush = nullptr;
+COLORREF g_editBg = 0, g_editText = 0;
+RECT g_editRect[2] = {};
 
 float Dip(int px) { return px * 96.0f / static_cast<float>(g_dpi); }
 int Px(float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(g_dpi) / 96.0f)); }
@@ -144,12 +151,132 @@ void ApplyTheme(HWND hwnd) {
   }
 }
 
+DWORD WindowsBuild() {
+  OSVERSIONINFOW os = {sizeof(os), 0, 0, 0, 0, {}};
+  using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+  auto getVersion = reinterpret_cast<RtlGetVersion>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
+  return getVersion && getVersion(&os) == 0 ? os.dwBuildNumber : 0;
+}
+
+// Mica (Windows 11 22H2+): the system backdrop shows through a transparent client area.
+void ApplyBackdrop(HWND hwnd) {
+  HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  struct Margins {
+    int left, right, top, bottom;
+  };
+  using Extend = HRESULT(WINAPI*)(HWND, const Margins*);
+  using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+  auto extend = reinterpret_cast<Extend>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmExtendFrameIntoClientArea")));
+  auto setAttr = reinterpret_cast<SetAttr>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
+  bool want = g_ui->Settings().mica && WindowsBuild() >= 22621 && extend && setAttr;
+  if (want) {
+    const Margins all = {-1, -1, -1, -1};
+    const int mainWindow = 2;  // DWMSBT_MAINWINDOW
+    want = SUCCEEDED(extend(hwnd, &all)) && SUCCEEDED(setAttr(hwnd, 38 /*DWMWA_SYSTEMBACKDROP_TYPE*/, &mainWindow, sizeof(int)));
+  }
+  if (!want && extend && setAttr) {
+    const Margins none = {0, 0, 0, 0};
+    const int noBackdrop = 1;  // DWMSBT_NONE
+    extend(hwnd, &none);
+    setAttr(hwnd, 38, &noBackdrop, sizeof(int));
+  }
+  if (want != g_mica && g_rt) {  // the render target's alpha mode depends on it
+    g_rt->Release();
+    g_rt = nullptr;
+  }
+  g_mica = want;
+  g_ui->SetMica(want);
+}
+
+void UpdateEditFont() {
+  if (g_editFont) DeleteObject(g_editFont);
+  g_editFont = CreateFontW(-Px(g_ui->BodySize()), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft JhengHei UI");
+  for (HWND e : {g_editWord, g_editReading})
+    if (e) SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(g_editFont), TRUE);
+}
+
+// The edit boxes of the "add a word" card: child windows inside the frames drawn by SettingsUI.
+void PlaceEdits() {
+  SettingsUI::Rect a, b;
+  const bool show = g_ui->FormRects(&a, &b);
+  HWND edits[2] = {g_editWord, g_editReading};
+  const SettingsUI::Rect* rects[2] = {&a, &b};
+  for (int i = 0; i < 2; ++i) {
+    if (!edits[i]) continue;
+    if (!show) {
+      ShowWindow(edits[i], SW_HIDE);
+      continue;
+    }
+    const int lineH = Px(g_ui->BodySize() * 1.45f);
+    const RECT r = {Px(rects[i]->left) + 10, (Px(rects[i]->top) + Px(rects[i]->bottom) - lineH) / 2,
+                    Px(rects[i]->right) - 10, (Px(rects[i]->top) + Px(rects[i]->bottom) + lineH) / 2};
+    if (!EqualRect(&r, &g_editRect[i]) || !IsWindowVisible(edits[i])) {
+      g_editRect[i] = r;
+      SetWindowPos(edits[i], nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+  }
+}
+
 void Save(HWND hwnd) {
   if (!SaveSettings(g_ui->Settings())) MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);
   ApplyTheme(hwnd);
+  ApplyBackdrop(hwnd);
+  for (HWND e : {g_editWord, g_editReading})
+    if (e) InvalidateRect(e, nullptr, TRUE);  // colours may have changed
 }
 
-void Redraw(HWND hwnd) { InvalidateRect(hwnd, nullptr, FALSE); }
+void Redraw(HWND hwnd) {
+  PlaceEdits();
+  InvalidateRect(hwnd, nullptr, FALSE);
+}
+
+std::wstring EditText(HWND e) {
+  wchar_t buf[256] = {};
+  GetWindowTextW(e, buf, 256);
+  return buf;
+}
+
+void ReloadWordsAndStats() {
+  g_ui->SetWords(LoadUserWords());
+  size_t picks = 0, sentences = 0;
+  LearningStats(&picks, &sentences);
+  g_ui->SetLearningStats(picks, sentences);
+}
+
+void AddWordFromEdits(HWND hwnd) {
+  std::wstring word = EditText(g_editWord), typed = EditText(g_editReading), reading, error;
+  word.erase(0, word.find_first_not_of(L" \t\x3000"));
+  word.erase(word.find_last_not_of(L" \t\x3000") + 1);
+  if (word.empty()) {
+    MessageBoxW(hwnd, L"請先輸入要加入的詞。", L"新增詞彙", MB_ICONINFORMATION);
+    SetFocus(g_editWord);
+    return;
+  }
+  if (word.find_first_of(L"\t#") != std::wstring::npos || word.size() > 16) {
+    MessageBoxW(hwnd, L"詞不能包含 Tab 或 #，最多 16 個字。", L"新增詞彙", MB_ICONINFORMATION);
+    return;
+  }
+  if (!NormalizeReading(word, typed, &reading, &error)) {
+    MessageBoxW(hwnd, error.c_str(), L"新增詞彙", MB_ICONINFORMATION);
+    SetFocus(g_editReading);
+    return;
+  }
+  for (const UserWord& w : LoadUserWords()) {
+    if (w.word == word) {
+      MessageBoxW(hwnd, (L"「" + word + L"」已經在詞彙清單裡。").c_str(), L"新增詞彙", MB_ICONINFORMATION);
+      return;
+    }
+  }
+  if (!AddUserWord(word, reading)) {
+    MessageBoxW(hwnd, L"無法寫入 user_words.tsv。", L"新增詞彙", MB_ICONERROR);
+    return;
+  }
+  SetWindowTextW(g_editWord, L"");
+  SetWindowTextW(g_editReading, L"");
+  SetFocus(g_editWord);
+  ReloadWordsAndStats();
+}
 
 void ShowChoice(HWND hwnd) {
   const auto options = g_ui->ChoiceOptions();
@@ -199,7 +326,10 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
     case A::ResetDefaults:
       if (MessageBoxW(hwnd, L"要把所有設定還原成預設值嗎？\n\n自訂詞彙與學習紀錄不受影響。", L"Zhuin",
                       MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+        const ZhuinSettings old = g_ui->Settings();
         g_ui->Settings() = ZhuinSettings{};
+        g_ui->Settings().resetPicks = old.resetPicks;  // counters, not preferences
+        g_ui->Settings().resetSentences = old.resetSentences;
         g_ui->SetPage(g_ui->Page());
         Save(hwnd);
       }
@@ -216,6 +346,32 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
     case A::Uninstall:
       Uninstall(hwnd);
       return;  // the window may be gone
+    case A::AddWord:
+      AddWordFromEdits(hwnd);
+      break;
+    case A::RemoveWord: {
+      const std::wstring w = g_ui->ActionData();
+      if (MessageBoxW(hwnd, (L"要刪除自訂詞彙「" + w + L"」嗎？").c_str(), L"Zhuin", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+        if (!RemoveUserWord(w)) MessageBoxW(hwnd, L"無法寫入 user_words.tsv。", L"Zhuin", MB_ICONERROR);
+        ReloadWordsAndStats();
+      }
+      break;
+    }
+    case A::ClearPicks:
+    case A::ClearSentences: {
+      const bool picks = a == A::ClearPicks;
+      const wchar_t* what = picks ? L"選字紀錄（選過的字詞與單字的預設選擇）" : L"整句學習（詞語接續的紀錄）";
+      if (MessageBoxW(hwnd, (std::wstring(L"要清除") + what + L"嗎？\n\n這個動作無法復原；自訂詞彙不受影響。").c_str(), L"Zhuin",
+                      MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) == IDYES) {
+        DeleteLearning(picks, !picks);
+        // The IME (in every program) sees the counter change and forgets it in memory too.
+        if (picks) ++g_ui->Settings().resetPicks;
+        else ++g_ui->Settings().resetSentences;
+        Save(hwnd);
+        ReloadWordsAndStats();
+      }
+      break;
+    }
   }
   Redraw(hwnd);
 }
@@ -226,15 +382,18 @@ void Paint(HWND hwnd) {
   RECT rc;
   GetClientRect(hwnd, &rc);
   if (!g_rt) {
-    const auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                                                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-                                                    static_cast<float>(g_dpi), static_cast<float>(g_dpi));
+    const auto props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, g_mica ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        static_cast<float>(g_dpi), static_cast<float>(g_dpi));
     g_d2d->CreateHwndRenderTarget(props,
                                   D2D1::HwndRenderTargetProperties(
                                       hwnd, D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom))),
                                   &g_rt);
   }
   if (g_rt) {
+    // ClearType needs an opaque background; over Mica text is antialiased in greyscale.
+    g_rt->SetTextAntialiasMode(g_mica ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
     g_rt->BeginDraw();
     g_ui->Draw(g_rt);
     if (g_rt->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
@@ -259,15 +418,49 @@ void Resize(HWND hwnd) {
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
-    case WM_CREATE:
+    case WM_CREATE: {
       g_dpi = WindowDpi(hwnd);
       ApplyTheme(hwnd);
+      ApplyBackdrop(hwnd);
+      for (HWND* e : {&g_editWord, &g_editReading}) {
+        *e = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, nullptr,
+                             g_hInst, nullptr);
+      }
+      SendMessageW(g_editWord, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"詞，例如：班詞"));
+      SendMessageW(g_editReading, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"注音（可省略），例如：ㄅㄢ ㄘˊ 或 1j0 h6"));
+      SendMessageW(g_editWord, EM_LIMITTEXT, 16, 0);
+      SendMessageW(g_editReading, EM_LIMITTEXT, 120, 0);
+      UpdateEditFont();
+      ReloadWordsAndStats();
       return 0;
+    }
+    case WM_CTLCOLOREDIT: {
+      COLORREF bg, text;
+      g_ui->EditColors(&bg, &text);
+      if (!g_editBrush || bg != g_editBg) {
+        if (g_editBrush) DeleteObject(g_editBrush);
+        g_editBrush = CreateSolidBrush(bg);
+        g_editBg = bg;
+      }
+      g_editText = text;
+      HDC dc = reinterpret_cast<HDC>(wp);
+      SetTextColor(dc, text);
+      SetBkColor(dc, bg);
+      return reinterpret_cast<LRESULT>(g_editBrush);
+    }
+    case WM_ACTIVATE:
+      if (LOWORD(wp) != WA_INACTIVE && g_ui->RefreshTextScale()) {  // Windows text size changed meanwhile
+        UpdateEditFont();
+        ReloadWordsAndStats();
+        Redraw(hwnd);
+      }
+      break;
     case WM_SIZE:
       Resize(hwnd);
       return 0;
     case WM_DPICHANGED: {
       g_dpi = HIWORD(wp);
+      UpdateEditFont();
       const RECT* r = reinterpret_cast<const RECT*>(lp);
       SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
       Resize(hwnd);
@@ -283,8 +476,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_ERASEBKGND:
       return 1;
-    case WM_SETTINGCHANGE:  // light / dark switched in Windows
+    case WM_SETTINGCHANGE:  // light / dark or text size changed in Windows
       ApplyTheme(hwnd);
+      ApplyBackdrop(hwnd);
+      if (g_ui->RefreshTextScale()) UpdateEditFont();
       Redraw(hwnd);
       return 0;
     case WM_MOUSEMOVE:
@@ -297,6 +492,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSELEAVE:
       g_tracking = false;
       if (g_ui->MouseLeave()) Redraw(hwnd);
+      return 0;
+    case WM_LBUTTONDOWN:
+      SetFocus(hwnd);  // leave the edit boxes
       return 0;
     case WM_LBUTTONUP: {
       const auto a = g_ui->Click(Dip(static_cast<short>(LOWORD(lp))), Dip(static_cast<short>(HIWORD(lp))));
@@ -374,7 +572,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   const int sys = GetDeviceCaps(dc, LOGPIXELSX);
   ReleaseDC(nullptr, dc);
   RECT r = {0, 0, MulDiv(960, sys, 96), MulDiv(680, sys, 96)};
-  const DWORD style = WS_OVERLAPPEDWINDOW;
+  const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
   AdjustWindowRect(&r, style, FALSE);
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Zhuin 注音輸入法 設定", style, CW_USEDEFAULT, CW_USEDEFAULT,
                               r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
@@ -384,10 +582,27 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    // In the edit boxes: Enter adds the word, Tab moves on, Esc goes back to the window.
+    if (msg.message == WM_KEYDOWN && (msg.hwnd == g_editWord || msg.hwnd == g_editReading)) {
+      if (msg.wParam == VK_RETURN) {
+        Perform(hwnd, SettingsUI::Action::AddWord);
+        continue;
+      }
+      if (msg.wParam == VK_TAB) {
+        SetFocus(msg.hwnd == g_editWord && GetKeyState(VK_SHIFT) >= 0 ? g_editReading : msg.hwnd == g_editReading && GetKeyState(VK_SHIFT) < 0 ? g_editWord : hwnd);
+        continue;
+      }
+      if (msg.wParam == VK_ESCAPE) {
+        SetFocus(hwnd);
+        continue;
+      }
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
   if (g_rt) g_rt->Release();
   g_d2d->Release();
+  if (g_editFont) DeleteObject(g_editFont);
+  if (g_editBrush) DeleteObject(g_editBrush);
   return static_cast<int>(msg.wParam);
 }

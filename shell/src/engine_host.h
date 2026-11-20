@@ -31,6 +31,7 @@ class EngineHost {
   bool CandidateMenu(unsigned row);  // right click on a candidate
   std::wstring Clipboard();      // text the user just chose to copy, or empty
   bool ToggleGrid();             // expand the candidate list into a grid or back
+  void ResetLearning(bool picks, bool sentences);
   void Flush();
   void Reset();
 
@@ -98,5 +99,6 @@ class EngineHost {
   ZHUIN_FN(zhuin_session_set_numbers)
   ZHUIN_FN(zhuin_session_set_assoc)
   ZHUIN_FN(zhuin_set_light_tone_lenient)
+  ZHUIN_FN(zhuin_reset_learning)
 #undef ZHUIN_FN
 };
