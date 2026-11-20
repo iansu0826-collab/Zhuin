@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <string>
+#include <vector>
 
 // User settings, shared by the IME (reads) and the settings program (writes).
 // Stored in %APPDATA%\Zhuin\settings.ini.
@@ -26,7 +27,27 @@ struct ZhuinSettings {
   bool groups = true;                      // separators between words / characters / emoji / English
   bool markers = true;                     // marks on the user's own and learned words
   bool zoom = true;                        // enlarged glyph while the mouse is over a candidate
+  // Settings window
+  bool mica = true;                        // Mica backdrop (Windows 11 22H2+)
+  // Bumped by the settings program when it clears learning data; the IME then forgets it too.
+  int resetPicks = 0, resetSentences = 0;
 };
+
+// One line of user_words.tsv.
+struct UserWord {
+  std::wstring word, reading;  // reading may be empty (derived from the characters)
+};
+std::vector<UserWord> LoadUserWords();
+bool AddUserWord(const std::wstring& word, const std::wstring& reading);
+bool RemoveUserWord(const std::wstring& word);  // every line for that word
+// Bopomofo from what the user typed: Bopomofo (ㄋㄧˇ ㄏㄠˇ) or Dachen keys (su3cl3), spaced per
+// syllable. Returns false with a message when it does not fit `word` (one syllable per character).
+bool NormalizeReading(const std::wstring& word, const std::wstring& typed, std::wstring* reading, std::wstring* error);
+
+// Learning data: number of picked words and of learned word sequences.
+void LearningStats(size_t* picks, size_t* sentences);
+// Delete the learning files; the caller bumps resetPicks / resetSentences and saves settings.
+void DeleteLearning(bool picks, bool sentences);
 
 std::wstring UserDataDir();    // %APPDATA%\Zhuin (created if missing)
 std::wstring SettingsPath();

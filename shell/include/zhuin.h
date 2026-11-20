@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 9
+#define ZHUIN_ABI_VERSION 10
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -110,6 +110,9 @@ int32_t zhuin_session_toggle_grid(ZhuinSession*);
 void zhuin_session_set_numbers(ZhuinSession*, int32_t on);
 void zhuin_session_set_assoc(ZhuinSession*, int32_t on);
 void zhuin_set_light_tone_lenient(ZhuinEngine*, int32_t on);
+/* Forget what was learned in this process (picks: pick counts / single-character defaults;
+   sentences: word sequences). The settings program deletes the files themselves. */
+void zhuin_reset_learning(ZhuinEngine*, int32_t picks, int32_t sentences);
 
 #ifdef __cplusplus
 }

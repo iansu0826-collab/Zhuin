@@ -13,8 +13,9 @@ class CandidateWindow;
 
 // The settings program's interface, drawn with Direct2D in the style of Windows 11 Settings:
 // a navigation pane on the left and pages of cards (toggle switches, drop-downs, buttons) on
-// the right, with a live preview of the candidate window. Every change is saved at once.
-// The window (settings_app.cpp) forwards input here and performs the actions it returns.
+// the right, with a live preview of the candidate window and the user's word list. Every change
+// is saved at once. Text follows the Windows "Text size" accessibility setting. The window
+// (settings_app.cpp) forwards input here and performs the actions it returns.
 class SettingsUI {
  public:
   enum class Action {
@@ -28,6 +29,10 @@ class SettingsUI {
     OpenFolder,
     OpenReleases,
     Uninstall,
+    AddWord,        // read the two edit boxes (FormRects)
+    RemoveWord,     // ActionData() = the word
+    ClearPicks,
+    ClearSentences,
   };
   struct Rect {
     float left = 0, top = 0, right = 0, bottom = 0;
@@ -41,7 +46,15 @@ class SettingsUI {
   ZhuinSettings& Settings() { return s_; }
   void SetSize(float wDip, float hDip);
   void SetAboutInfo(std::wstring version, std::wstring model, std::wstring userDir);
-  bool Dark() const;  // the theme in use (for the title bar)
+  void SetWords(std::vector<UserWord> words);
+  void SetLearningStats(size_t picks, size_t sentences);
+  void SetMica(bool on) { mica_ = on; }  // the window has a Mica backdrop: draw a transparent background
+  bool Dark() const;                     // the theme in use (title bar, Mica tint)
+  bool RefreshTextScale();               // re-read Windows' text size; true if it changed
+  void SetTextScale(float t);            // for previews
+  float TextScale() const { return ts_; }
+  float BodySize() const { return 15 * ts_; }  // DIPs, for the edit boxes
+  void EditColors(COLORREF* bg, COLORREF* text) const;
 
   void Draw(ID2D1RenderTarget* rt);
 
@@ -57,13 +70,16 @@ class SettingsUI {
   int ChoiceSelected() const;
   Rect ChoiceRect() const;  // in DIPs, window coordinates
   void SetChoice(int index);  // the user picked an option (then save)
+  const std::wstring& ActionData() const { return actionData_; }
+  // The "add a word" edit boxes on the current page (window coordinates); false if none.
+  bool FormRects(Rect* word, Rect* reading) const;
 
   int Page() const { return page_; }
   void SetPage(int page);
   int PageCount() const;
 
  private:
-  enum class Kind { Header, Toggle, Choice, Button, Info, Preview };
+  enum class Kind { Header, Toggle, Choice, Button, Info, Preview, Form };
   struct Item {
     Kind kind;
     std::wstring title, desc;
@@ -71,11 +87,12 @@ class SettingsUI {
     std::vector<std::wstring> options;                 // Choice
     std::function<int(const ZhuinSettings&)> get;      // Choice
     std::function<void(ZhuinSettings&, int)> set;      // Choice
-    Action action = Action::None;                      // Button
-    std::wstring button;                               // Button label
+    Action action = Action::None;                      // Button, Form
+    std::wstring button;                               // Button / Form label
+    std::wstring data;                                 // e.g. the word a "delete" button removes
     bool danger = false;
     // geometry (DIPs, content coordinates: before scrolling)
-    Rect card, control;
+    Rect card, control, edit1, edit2;
   };
   struct PageDef {
     const wchar_t* icon;  // Segoe Fluent Icons / Segoe MDL2 Assets code point
@@ -84,6 +101,8 @@ class SettingsUI {
   };
   struct Palette;
 
+  bool CreateFormats();
+  void ReleaseFormats();
   void BuildPages();
   void Layout();
   Palette Colors() const;
@@ -98,14 +117,22 @@ class SettingsUI {
   ZhuinSettings s_;
   std::vector<PageDef> pages_;
   int page_ = 0;
-  float w_ = 940, h_ = 660, scroll_ = 0;
+  float w_ = 960, h_ = 680, scroll_ = 0;
+  float ts_ = 1.0f;  // Windows text size (1.0 = 100%)
+  // geometry that follows the text size
+  float navW_ = 250, navItemH_ = 40, navTop_ = 72, itemsTop_ = 84;
   int hoverNav_ = -1, hoverItem_ = -1;
-  int focus_ = 0;           // index into Focusables(); -1 none (mouse use)
+  int focus_ = 0;           // index into Focusables()
   bool keyboardFocus_ = false;
   int choiceItem_ = -1;     // item whose drop-down is open
+  bool mica_ = false;
+  std::wstring actionData_;
   std::wstring version_, model_, userDir_;
+  std::vector<UserWord> words_;
+  size_t learnedPicks_ = 0, learnedSentences_ = 0;
 
   IDWriteFactory* dwrite_ = nullptr;
+  std::wstring iconFont_;
   IDWriteTextFormat* titleFmt_ = nullptr;   // page title
   IDWriteTextFormat* appFmt_ = nullptr;     // app name
   IDWriteTextFormat* bodyFmt_ = nullptr;    // card titles, navigation, controls

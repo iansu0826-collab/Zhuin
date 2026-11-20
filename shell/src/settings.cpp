@@ -45,6 +45,9 @@ ZhuinSettings LoadSettings() {
   s.groups = GetInt(L"Groups", 1, path) != 0;
   s.markers = GetInt(L"Markers", 1, path) != 0;
   s.zoom = GetInt(L"Zoom", 1, path) != 0;
+  s.mica = GetInt(L"Mica", 1, path) != 0;
+  s.resetPicks = GetInt(L"ResetPicks", 0, path);
+  s.resetSentences = GetInt(L"ResetSentences", 0, path);
   if (s.perPage < 3) s.perPage = 3;
   if (s.perPage > static_cast<int>(s.selectKeys.size())) s.perPage = static_cast<int>(s.selectKeys.size());
   if (s.fontSize < 10) s.fontSize = 10;
@@ -78,6 +81,9 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"Groups", s.groups);
   putInt(L"Markers", s.markers);
   putInt(L"Zoom", s.zoom);
+  putInt(L"Mica", s.mica);
+  putInt(L"ResetPicks", s.resetPicks);
+  putInt(L"ResetSentences", s.resetSentences);
   return ok;
 }
 
@@ -88,9 +94,12 @@ unsigned long long FileStamp(const std::wstring& path) {
 }
 
 #include <shellapi.h>
+#include <algorithm>
 #include <cstring>
+#include <cwctype>
+#include <set>
 
-void OpenUserWordsFile() {
+static void EnsureUserWordsFile() {
   std::wstring path = UserWordsPath();
   if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
     // UTF-8 (no BOM) help text. Written as bytes so the source encoding does not matter.
@@ -108,6 +117,11 @@ void OpenUserWordsFile() {
       CloseHandle(h);
     }
   }
+}
+
+void OpenUserWordsFile() {
+  EnsureUserWordsFile();
+  std::wstring path = UserWordsPath();
   std::wstring args = L"\"" + path + L"\"";
   ShellExecuteW(nullptr, L"open", L"notepad.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
 }
@@ -115,4 +129,181 @@ void OpenUserWordsFile() {
 void OpenUserDataFolder() {
   std::wstring dir = UserDataDir();
   ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// ---- user words and learning data (UTF-8 files next to settings.ini)
+
+static std::wstring ReadUtf8(const std::wstring& path) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return L"";
+  std::string bytes;
+  char buf[65536];
+  DWORD n = 0;
+  while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) bytes.append(buf, n);
+  CloseHandle(h);
+  if (bytes.size() >= 3 && bytes.compare(0, 3, "\xEF\xBB\xBF") == 0) bytes.erase(0, 3);
+  if (bytes.empty()) return L"";
+  int len = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+  std::wstring out(static_cast<size_t>(len), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), &out[0], len);
+  return out;
+}
+
+static bool WriteUtf8(const std::wstring& path, const std::wstring& text, bool append) {
+  int len = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  std::string bytes(static_cast<size_t>(len), '\0');
+  if (len > 0) WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &bytes[0], len, nullptr, nullptr);
+  HANDLE h = CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                         append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  DWORD written = 0;
+  BOOL ok = WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+  CloseHandle(h);
+  return ok && written == bytes.size();
+}
+
+static std::vector<std::wstring> Lines(const std::wstring& text) {
+  std::vector<std::wstring> out;
+  size_t start = 0;
+  while (start < text.size()) {
+    size_t end = text.find(L'\n', start);
+    if (end == std::wstring::npos) end = text.size();
+    std::wstring line = text.substr(start, end - start);
+    if (!line.empty() && line.back() == L'\r') line.pop_back();
+    out.push_back(line);
+    start = end + 1;
+  }
+  return out;
+}
+
+static std::wstring Trim(const std::wstring& s) {
+  size_t a = s.find_first_not_of(L" \t\r\n\x3000"), b = s.find_last_not_of(L" \t\r\n\x3000");
+  return a == std::wstring::npos ? L"" : s.substr(a, b - a + 1);
+}
+
+static std::wstring FirstField(const std::wstring& line) { return Trim(line.substr(0, line.find(L'\t'))); }
+
+std::vector<UserWord> LoadUserWords() {
+  std::vector<UserWord> out;
+  for (const std::wstring& line : Lines(ReadUtf8(UserWordsPath()))) {
+    const std::wstring t = Trim(line);
+    if (t.empty() || t[0] == L'#') continue;
+    UserWord w;
+    w.word = FirstField(line);
+    size_t tab = line.find(L'\t');
+    if (tab != std::wstring::npos) {
+      std::wstring rest = line.substr(tab + 1);
+      w.reading = Trim(rest.substr(0, rest.find(L'\t')));
+    }
+    if (!w.word.empty()) out.push_back(w);
+  }
+  return out;
+}
+
+bool AddUserWord(const std::wstring& word, const std::wstring& reading) {
+  EnsureUserWordsFile();
+  const std::wstring path = UserWordsPath();
+  const std::wstring old = ReadUtf8(path);
+  std::wstring line = (old.empty() || old.back() == L'\n') ? L"" : L"\n";
+  line += word;
+  if (!reading.empty()) line += L"\t" + reading;
+  line += L"\n";
+  return WriteUtf8(path, line, true);
+}
+
+bool RemoveUserWord(const std::wstring& word) {
+  const std::wstring path = UserWordsPath();
+  std::wstring out;
+  for (const std::wstring& line : Lines(ReadUtf8(path))) {
+    const std::wstring t = Trim(line);
+    if (!t.empty() && t[0] != L'#' && FirstField(line) == word) continue;
+    out += line + L"\n";
+  }
+  return WriteUtf8(path, out, false);
+}
+
+bool NormalizeReading(const std::wstring& word, const std::wstring& typed, std::wstring* reading, std::wstring* error) {
+  // Dachen layout: keys in the order of the Bopomofo letters ㄅㄆㄇㄈ ...
+  static const wchar_t kKeys[] = L"1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-";
+  static const wchar_t kSyms[] = L"ㄅㄆㄇㄈㄉㄊㄋㄌㄍㄎㄏㄐㄑㄒㄓㄔㄕㄖㄗㄘㄙㄧㄨㄩㄚㄛㄜㄝㄞㄟㄠㄡㄢㄣㄤㄥㄦ";
+  const std::wstring in = Trim(typed);
+  reading->clear();
+  if (in.empty()) return true;  // derived from the characters
+  std::vector<std::wstring> syl;
+  bool keys = false;
+  for (wchar_t c : in)
+    if (c < 0x80 && c != L' ') keys = true;
+  if (keys) {
+    std::wstring cur;
+    for (wchar_t c : in) {
+      c = static_cast<wchar_t>(towlower(c));
+      if (c == L'3' || c == L'4' || c == L'6') {
+        cur += c == L'3' ? L"ˇ" : c == L'4' ? L"ˋ" : L"ˊ";
+        if (cur.size() > 1) syl.push_back(cur);
+        cur.clear();
+      } else if (c == L'7') {
+        if (!cur.empty()) syl.push_back(L"˙" + cur);
+        cur.clear();
+      } else if (c == L' ') {
+        if (!cur.empty()) syl.push_back(cur);
+        cur.clear();
+      } else {
+        const wchar_t* p = wcschr(kKeys, c);
+        if (!p || !c) {
+          *error = std::wstring(L"無法辨識的按鍵「") + c + L"」。注音可輸入注音符號，或大千鍵盤的按鍵（例如 su3cl3）。";
+          return false;
+        }
+        cur += kSyms[p - kKeys];
+      }
+    }
+    if (!cur.empty()) syl.push_back(cur);
+  } else {
+    std::wstring cur;
+    for (wchar_t c : in + L" ") {
+      if (c == L' ' || c == L'\x3000') {
+        if (!cur.empty()) syl.push_back(cur);
+        cur.clear();
+      } else {
+        cur += c;
+      }
+    }
+  }
+  size_t chars = 0;
+  for (size_t i = 0; i < word.size(); ++i)
+    if (!(word[i] >= 0xDC00 && word[i] <= 0xDFFF)) ++chars;  // count code points
+  if (syl.size() != chars) {
+    *error = L"讀音有 " + std::to_wstring(syl.size()) + L" 個音，但「" + word + L"」有 " + std::to_wstring(chars) +
+             L" 個字。\n每個字一個音；一聲用空白隔開，例如：ㄅㄢ ㄘˊ，或按鍵 1j0 h6。";
+    return false;
+  }
+  for (size_t i = 0; i < syl.size(); ++i) {
+    if (i) *reading += L" ";
+    *reading += syl[i];
+  }
+  return true;
+}
+
+void LearningStats(size_t* picks, size_t* sentences) {
+  const std::wstring dir = UserDataDir();
+  std::set<std::wstring> words;  // a line starting with TAB forgets the word again
+  for (const std::wstring& line : Lines(ReadUtf8(dir + L"\\picks.tsv"))) {
+    if (line.empty()) continue;
+    if (line[0] == L'\t') words.erase(line.substr(1));
+    else words.insert(line);
+  }
+  *picks = words.size();
+  size_t n = 0;
+  for (const std::wstring& line : Lines(ReadUtf8(dir + L"\\user.tsv")))
+    if (!line.empty()) ++n;
+  *sentences = n;
+}
+
+void DeleteLearning(bool picks, bool sentences) {
+  const std::wstring dir = UserDataDir();
+  if (picks) {
+    DeleteFileW((dir + L"\\picks.tsv").c_str());
+    DeleteFileW((dir + L"\\last_choice.tsv").c_str());
+  }
+  if (sentences) DeleteFileW((dir + L"\\user.tsv").c_str());
 }

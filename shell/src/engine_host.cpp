@@ -86,6 +86,7 @@ bool EngineHost::Ensure() {
   ZHUIN_LOAD(zhuin_session_set_numbers)
   ZHUIN_LOAD(zhuin_session_set_assoc)
   ZHUIN_LOAD(zhuin_set_light_tone_lenient)
+  ZHUIN_LOAD(zhuin_reset_learning)
 #undef ZHUIN_LOAD
   if (!ok || zhuin_abi_version_() != ZHUIN_ABI_VERSION) return false;
 
@@ -143,6 +144,9 @@ bool EngineHost::TurnPage(int delta) {
 }
 bool EngineHost::CandidateMenu(unsigned row) {
   return session_ && zhuin_session_candidate_menu_(session_, row) != 0;
+}
+void EngineHost::ResetLearning(bool picks, bool sentences) {
+  if (engine_) zhuin_reset_learning_(engine_, picks ? 1 : 0, sentences ? 1 : 0);
 }
 bool EngineHost::ToggleGrid() {
   return session_ && zhuin_session_toggle_grid_(session_) != 0;

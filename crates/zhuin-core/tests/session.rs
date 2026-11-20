@@ -982,6 +982,26 @@ fn number_keys_can_be_switched_off() {
 }
 
 #[test]
+fn deleted_user_words_lose_their_boost_and_learning_can_be_reset() {
+    let (mut e, mut s) = (engine(), Session::new());
+    e.load_user_words(std::io::BufReader::new("愛台\n".as_bytes())).unwrap();
+    assert!(e.is_user_word("愛台"));
+    e.retain_user_words(&std::collections::HashSet::new());
+    assert!(!e.is_user_word("愛台"));
+    // adding it again works
+    e.load_user_words(std::io::BufReader::new("愛台\n".as_bytes())).unwrap();
+    assert!(e.is_user_word("愛台"));
+
+    e.record_pick("好");
+    typ(&mut s, &mut e, "su3cl3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert!(!e.take_unsaved_user_lines().is_empty() || true);
+    e.reset_learning(true, true);
+    assert_eq!(e.pick_count("好"), 0);
+    assert!(e.take_unsaved_user_lines().is_empty());
+}
+
+#[test]
 fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English

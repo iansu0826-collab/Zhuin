@@ -352,6 +352,36 @@ impl Engine {
         true
     }
 
+    /// Keep only the user words in `keep` (the words still in user_words.tsv): the others lose
+    /// their boost, so they rank like ordinary dictionary words again.
+    pub fn retain_user_words(&mut self, keep: &HashSet<String>) {
+        let gone: Vec<String> = self.user_word_texts.iter().filter(|w| !keep.contains(*w)).cloned().collect();
+        for w in gone {
+            if let Some(id) = self.lex.word_id(&w) {
+                self.lm.remove_boost(id);
+            }
+            self.user_word_texts.remove(&w);
+            // so that adding the word again loads it again
+            self.user_words_seen.retain(|line| line.split('\t').next().map(str::trim) != Some(w.as_str()));
+        }
+    }
+
+    /// Forget what was learned: `picks` = candidate pick counts and single-character defaults,
+    /// `sentences` = the word sequences learned from committed text. User words are kept.
+    pub fn reset_learning(&mut self, picks: bool, sentences: bool) {
+        if picks {
+            self.picks.clear();
+            self.unsaved_picks.clear();
+            self.last_choice.clear();
+            self.unsaved_last_choice.clear();
+        }
+        if sentences {
+            self.lm.clear_overlay();
+            self.user_log.clear();
+            self.user_saved = 0;
+        }
+    }
+
     /// Is `text` one of the user's own words (user_words.tsv)?
     pub fn is_user_word(&self, text: &str) -> bool {
         self.user_word_texts.contains(text)
