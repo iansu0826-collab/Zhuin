@@ -2,10 +2,15 @@
 #include <olectl.h>  // CONNECT_E_*
 #include <cwchar>
 #include <new>
+#include <shellapi.h>
+#include <string>
+#include <vector>
 
 namespace {
 
-enum MenuId : UINT { kMenuChinese = 1, kMenuEnglish, kMenuPunct, kMenuWidth, kMenuSettings, kMenuUserWords };
+enum MenuId : UINT {
+  kMenuChinese = 1, kMenuEnglish, kMenuPunct, kMenuWidth, kMenuSettings, kMenuUserWords, kMenuSimplified, kMenuUpdate
+};
 
 // GUID_LBI_INPUTMODE: a TIP's button with this item GUID is shown by Windows 8+ in the taskbar
 // input indicator. Defined here because not every SDK header set declares it.
@@ -22,10 +27,37 @@ const MenuEntry kMenu[] = {
     {0, nullptr},
     {kMenuPunct, L"中文標點"},
     {kMenuWidth, L"全形 (Shift+空白)"},
+    {kMenuSimplified, L"輸出簡體字"},
     {0, nullptr},
     {kMenuUserWords, L"編輯自訂詞彙…"},
     {kMenuSettings, L"設定…"},  // opens zhuin_settings.exe
 };
+
+// The menu as shown now: check marks, and a line about a newer release when there is one.
+struct Entry {
+  UINT id;
+  std::wstring text;  // empty = separator
+  bool checked;
+};
+std::vector<Entry> Entries(ModeController* o) {
+  std::vector<Entry> out;
+  const std::wstring update = o->UpdateAvailable();
+  if (!update.empty()) {
+    out.push_back({kMenuUpdate, L"有新版本 " + update + L"，前往下載…", false});
+    out.push_back({0, L"", false});
+  }
+  for (const MenuEntry& m : kMenu) {
+    if (!m.text) {
+      out.push_back({0, L"", false});
+      continue;
+    }
+    const bool checked = (m.id == kMenuChinese && o->IsChinese()) || (m.id == kMenuEnglish && !o->IsChinese()) ||
+                         (m.id == kMenuPunct && o->IsChinesePunct()) || (m.id == kMenuWidth && o->IsFullWidth()) ||
+                         (m.id == kMenuSimplified && o->IsSimplified());
+    out.push_back({m.id, m.text, checked});
+  }
+  return out;
+}
 
 // Hidden window that owns the popup menu (TrackPopupMenu needs a window on this thread).
 HWND MenuOwner() {
@@ -167,16 +199,12 @@ void LangBarButton::ShowContextMenu(POINT pt) {
   if (!owner_) return;
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
-  for (const MenuEntry& m : kMenu) {
-    if (!m.text) {
+  for (const Entry& m : Entries(owner_)) {
+    if (m.text.empty()) {
       AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
       continue;
     }
-    UINT flags = MF_STRING;
-    if ((m.id == kMenuChinese && owner_->IsChinese()) || (m.id == kMenuEnglish && !owner_->IsChinese()) ||
-        (m.id == kMenuPunct && owner_->IsChinesePunct()) || (m.id == kMenuWidth && owner_->IsFullWidth()))
-      flags |= MF_CHECKED;
-    AppendMenuW(menu, flags, m.id, m.text);
+    AppendMenuW(menu, MF_STRING | (m.checked ? MF_CHECKED : 0), m.id, m.text.c_str());
   }
   HWND owner = MenuOwner();
   SetForegroundWindow(owner);  // so the menu closes when the user clicks elsewhere
@@ -189,16 +217,13 @@ void LangBarButton::ShowContextMenu(POINT pt) {
 
 STDMETHODIMP LangBarButton::InitMenu(ITfMenu* menu) {
   if (!menu || !owner_) return E_INVALIDARG;
-  for (const MenuEntry& m : kMenu) {
-    if (!m.text) {
+  for (const Entry& m : Entries(owner_)) {
+    if (m.text.empty()) {
       menu->AddMenuItem(0, TF_LBMENUF_SEPARATOR, nullptr, nullptr, L"", 0, nullptr);
       continue;
     }
-    DWORD flags = 0;
-    if ((m.id == kMenuChinese && owner_->IsChinese()) || (m.id == kMenuEnglish && !owner_->IsChinese()) ||
-        (m.id == kMenuPunct && owner_->IsChinesePunct()) || (m.id == kMenuWidth && owner_->IsFullWidth()))
-      flags |= TF_LBMENUF_CHECKED;
-    menu->AddMenuItem(m.id, flags, nullptr, nullptr, m.text, static_cast<ULONG>(wcslen(m.text)), nullptr);
+    menu->AddMenuItem(m.id, m.checked ? TF_LBMENUF_CHECKED : 0, nullptr, nullptr, m.text.c_str(),
+                      static_cast<ULONG>(m.text.size()), nullptr);
   }
   return S_OK;
 }
@@ -216,6 +241,11 @@ STDMETHODIMP LangBarButton::OnMenuSelect(UINT id) {
     case kMenuWidth: owner_->ToggleFullWidth(); break;
     case kMenuSettings: owner_->OpenSettings(); break;
     case kMenuUserWords: owner_->OpenUserWords(); break;
+    case kMenuSimplified: owner_->ToggleSimplified(); break;
+    case kMenuUpdate:
+      ShellExecuteW(nullptr, L"open", L"https://github.com/iansu0826-collab/Zhuin/releases/latest", nullptr, nullptr,
+                    SW_SHOWNORMAL);
+      break;
   }
   return S_OK;
 }

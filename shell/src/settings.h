@@ -20,6 +20,10 @@ struct ZhuinSettings {
   bool numbers = true;                     // number keys type digits where they cannot be Bopomofo
   bool lightTone = true;                   // light-tone syllables may be typed with the character's own tone
   bool assoc = true;                       // associated phrases after a commit (Shift + select key)
+  bool autoPair = true;                    // an opening bracket adds the closing one, cursor between
+  bool simplified = false;                 // output Simplified Chinese characters
+  bool appModes = true;                    // remember Chinese / English per program (terminals start in English)
+  bool checkUpdates = true;                // the settings program looks for a new release (once a day)
   // Candidate window
   int layout = 0;                          // 0 vertical list, 1 horizontal row
   int theme = 0;                           // 0 follow Windows, 1 light, 2 dark
@@ -31,6 +35,12 @@ struct ZhuinSettings {
   bool mica = true;                        // Mica backdrop (Windows 11 22H2+)
   // Bumped by the settings program when it clears learning data; the IME then forgets it too.
   int resetPicks = 0, resetSentences = 0;
+  // Bumped after importing user data: the IME re-reads its learning files.
+  int reloadLearning = 0;
+  // Update check (written by the settings program): last check (days since 1601) and the newer
+  // release found then ("v0.11.0"), empty if none.
+  int lastUpdateCheck = 0;
+  std::wstring updateAvailable;
 };
 
 // One line of user_words.tsv.
@@ -49,7 +59,25 @@ void LearningStats(size_t* picks, size_t* sentences);
 // Delete the learning files; the caller bumps resetPicks / resetSentences and saves settings.
 void DeleteLearning(bool picks, bool sentences);
 
+// Per-program Chinese / English (app_modes.tsv, lines "program.exe<TAB>zh|en").
+// Returns 1 Chinese, 0 English, -1 not remembered.
+int LoadAppMode(const std::wstring& exe);
+void SaveAppMode(const std::wstring& exe, bool chinese);
+bool EnglishByDefault(const std::wstring& exe);  // terminals and code editors
+std::wstring CurrentExeName();                    // lower case, e.g. "code.exe"
+
+// Backup: the user data files copied to / from a folder. Import keeps a copy of the current
+// files in <user dir>\before-import first. Return the number of files copied (-1: failed), with
+// the problem in *error; after an export *error holds the new backup folder instead.
+int ExportUserData(const std::wstring& folder, std::wstring* error);
+int ImportUserData(const std::wstring& folder, std::wstring* error);
+bool HasUserData(const std::wstring& folder);
+// A word list (UTF-8, UTF-16 or Big5 text; one word per line, optionally followed by Tab, comma
+// or space and its Bopomofo / Dachen keys). Words already in the list are skipped.
+bool ImportWordList(const std::wstring& file, int* added, int* skipped, std::wstring* error);
+
 std::wstring UserDataDir();    // %APPDATA%\Zhuin (created if missing)
+std::wstring QuickTextPath();  // %APPDATA%\Zhuin\quick_text.tsv
 std::wstring SettingsPath();
 std::wstring UserWordsPath();  // %APPDATA%\Zhuin\user_words.tsv
 
@@ -61,5 +89,7 @@ unsigned long long FileStamp(const std::wstring& path);
 
 // Creates user_words.tsv with a help header if missing, then opens it in Notepad.
 void OpenUserWordsFile();
+// Creates quick_text.tsv with a help header if missing, then opens it in Notepad.
+void OpenQuickTextFile();
 // Opens %APPDATA%\Zhuin in Explorer.
 void OpenUserDataFolder();

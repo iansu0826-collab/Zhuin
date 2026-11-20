@@ -5,6 +5,7 @@
 #include "engine_host.h"
 #include "lang_bar.h"
 #include "settings.h"
+#include "ui_element.h"
 #include <functional>
 #include <string>
 
@@ -73,6 +74,9 @@ class TextService : public ITfTextInputProcessorEx,
   void ToggleFullWidth() override;
   void OpenSettings() override;
   void OpenUserWords() override;
+  bool IsSimplified() const override { return settings_.simplified; }
+  void ToggleSimplified() override;
+  std::wstring UpdateAvailable() const override { return settings_.updateAvailable; }
 
  private:
   ~TextService();
@@ -96,6 +100,12 @@ class TextService : public ITfTextInputProcessorEx,
   void OnCandidateMenu(int row);       // right click on a candidate
   static CandidateWindow::Style WindowStyle(const ZhuinSettings& s);
   ITfContext* FocusContext();          // AddRef'd context to edit outside a key event, or nullptr
+  void HideCandidates();               // close the candidate window and its UI element
+  void OnListAbort();                  // the program closed the list (UI-less mode)
+  // Password and PIN fields get every key as typed; private fields (IS_PRIVATE) are not learned from.
+  enum class Field { Normal, Secure, Private };
+  Field CheckField(ITfContext* ctx);
+  void SetChinese(bool on, bool remember);
 
   HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);
   HRESULT SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret);
@@ -113,8 +123,13 @@ class TextService : public ITfTextInputProcessorEx,
   EngineHost engine_;
   CandidateWindow window_;
   ZhuinSettings settings_;
-  unsigned long long settingsStamp_ = ~0ULL, wordsStamp_ = ~0ULL;
+  unsigned long long settingsStamp_ = ~0ULL, wordsStamp_ = ~0ULL, quickStamp_ = ~0ULL;
   int resetPicks_ = 0, resetSentences_ = 0;  // learning-reset counters already applied
+  int reloadLearning_ = 0;
+  CandidateUIElement* uiElement_ = nullptr;
+  CandidateList shownList_;                  // what the candidate window shows (for UI element Show)
+  Field field_ = Field::Normal;
+  std::wstring exe_;                         // this program, for the per-program Chinese / English
   bool chinese_ = true;
   bool fullWidthZh_ = true;   // Chinese mode: punctuation / symbols
   bool fullWidthEn_ = false;  // English mode: every printable key

@@ -9,6 +9,8 @@ namespace {
 // Defined here because not every SDK/MinGW header set declares them.
 const GUID kCatImmersiveSupport = {0x13A016DF, 0x560B, 0x46CD, {0x94, 0x7A, 0x4C, 0x3A, 0xF1, 0xE0, 0xE3, 0x5D}};
 const GUID kCatSystraySupport = {0x25504FB4, 0x7BAB, 0x4BC1, {0x9C, 0x69, 0xCF, 0x81, 0x89, 0x0F, 0x8E, 0xF5}};
+// The TIP implements ITfCandidateListUIElement (programs may draw the candidates themselves).
+const GUID kCatUIElementEnabled = {0x49D2F9CF, 0x1F5E, 0x11D7, {0xA6, 0xD3, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C}};
 
 std::wstring GuidString(REFGUID g) {
   wchar_t buf[64];
@@ -31,6 +33,7 @@ const GUID* const kCategories[] = {
     &GUID_TFCAT_DISPLAYATTRIBUTEPROVIDER,
     &kCatImmersiveSupport,
     &kCatSystraySupport,
+    &kCatUIElementEnabled,
 };
 
 }  // namespace

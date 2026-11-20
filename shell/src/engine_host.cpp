@@ -87,6 +87,9 @@ bool EngineHost::Ensure() {
   ZHUIN_LOAD(zhuin_session_set_assoc)
   ZHUIN_LOAD(zhuin_set_light_tone_lenient)
   ZHUIN_LOAD(zhuin_reset_learning)
+  ZHUIN_LOAD(zhuin_reload_learning)
+  ZHUIN_LOAD(zhuin_session_set_option)
+  ZHUIN_LOAD(zhuin_session_reload_quick_text)
 #undef ZHUIN_LOAD
   if (!ok || zhuin_abi_version_() != ZHUIN_ABI_VERSION) return false;
 
@@ -107,12 +110,29 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   if (!session_) return;
   zhuin_session_set_options_(session_, ToUtf8(s.selectKeys).c_str(), static_cast<uint32_t>(s.perPage),
                              s.commitOnPunct ? 1 : 0, s.chinesePunct ? 1 : 0);
-  zhuin_set_learning_(engine_, s.learn ? 1 : 0);
+  learn_ = s.learn;
+  zhuin_set_learning_(engine_, learn_ && !private_ ? 1 : 0);
   zhuin_session_set_emoji_(session_, s.emoji ? 1 : 0);
   zhuin_session_set_mixed_english_(session_, s.mixedEnglish ? 1 : 0);
   zhuin_session_set_numbers_(session_, s.numbers ? 1 : 0);
   zhuin_session_set_assoc_(session_, s.assoc ? 1 : 0);
   zhuin_set_light_tone_lenient_(engine_, s.lightTone ? 1 : 0);
+  zhuin_session_set_option_(session_, "auto_pair", s.autoPair ? 1 : 0);
+  zhuin_session_set_option_(session_, "simplified", s.simplified ? 1 : 0);
+}
+
+void EngineHost::ReloadQuickText() {
+  if (session_) zhuin_session_reload_quick_text_(session_);
+}
+
+void EngineHost::ReloadLearning() {
+  if (engine_) zhuin_reload_learning_(engine_);
+}
+
+void EngineHost::SetPrivate(bool on) {
+  if (on == private_) return;
+  private_ = on;
+  if (engine_) zhuin_set_learning_(engine_, learn_ && !private_ ? 1 : 0);
 }
 
 void EngineHost::SetFullWidth(bool on) {

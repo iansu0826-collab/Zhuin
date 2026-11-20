@@ -21,6 +21,9 @@ class EngineHost {
   void ApplySettings(const ZhuinSettings& s);
   void SetFullWidth(bool on);  // remembered and applied when the engine loads
   void ReloadUserWords();
+  void ReloadQuickText();
+  void ReloadLearning();      // the learning files were replaced (import)
+  void SetPrivate(bool on);   // private field (IS_PRIVATE): learn nothing while it has the focus
 
   bool WouldHandle(unsigned key, bool shift);
   bool Key(unsigned key, bool shift);
@@ -54,6 +57,8 @@ class EngineHost {
  private:
   bool tried_ = false;
   bool fullWidth_ = true;
+  bool private_ = false;
+  bool learn_ = true;
   HMODULE lib_ = nullptr;
   ZhuinEngine* engine_ = nullptr;
   ZhuinSession* session_ = nullptr;
@@ -100,5 +105,8 @@ class EngineHost {
   ZHUIN_FN(zhuin_session_set_assoc)
   ZHUIN_FN(zhuin_set_light_tone_lenient)
   ZHUIN_FN(zhuin_reset_learning)
+  ZHUIN_FN(zhuin_reload_learning)
+  ZHUIN_FN(zhuin_session_set_option)
+  ZHUIN_FN(zhuin_session_reload_quick_text)
 #undef ZHUIN_FN
 };

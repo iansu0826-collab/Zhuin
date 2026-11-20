@@ -1,4 +1,5 @@
 #include "text_service.h"
+#include <inputscope.h>
 #include <shellapi.h>
 #include <new>
 
@@ -49,6 +50,32 @@ wchar_t ToFull(wchar_t c) {
 }
 
 bool FileExists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
+
+// Defined here because not every SDK header set (MinGW) has them.
+const GUID kGuidPropInputScope = {0x1713DD5A, 0x68E7, 0x4A5B, {0x9A, 0xF6, 0x59, 0x2A, 0x59, 0x5C, 0x77, 0x8D}};
+const IID kIidInputScope = {0xFDE1EAEE, 0x6924, 0x4CDF, {0x91, 0xE7, 0xDA, 0x38, 0xCF, 0xF5, 0x55, 0x9D}};
+const GUID kCompartmentKeyboardDisabled = {0x71A5B253, 0x1951, 0x466B, {0x9F, 0xBC, 0x9C, 0x88, 0x08, 0xFA, 0x84, 0xF2}};
+const GUID kCompartmentEmptyContext = {0xD7487DBF, 0x804E, 0x41C5, {0x89, 0x4D, 0xAD, 0x96, 0xFD, 0x4E, 0xEA, 0x13}};
+
+// InputScope values (inputscope.h): passwords and PINs, and fields that must not be learned from.
+constexpr int kScopePassword = 31, kScopePrivate = 61, kScopeNumericPassword = 63, kScopeNumericPin = 64,
+              kScopeAlphanumericPin = 65, kScopeAlphanumericPinSet = 66;
+
+bool CompartmentOn(IUnknown* owner, REFGUID guid) {
+  ITfCompartmentMgr* mgr = nullptr;
+  if (FAILED(owner->QueryInterface(IID_ITfCompartmentMgr, reinterpret_cast<void**>(&mgr))) || !mgr) return false;
+  bool on = false;
+  ITfCompartment* c = nullptr;
+  if (SUCCEEDED(mgr->GetCompartment(guid, &c)) && c) {
+    VARIANT v;
+    VariantInit(&v);
+    if (SUCCEEDED(c->GetValue(&v)) && v.vt == VT_I4 && v.lVal != 0) on = true;
+    VariantClear(&v);
+    c->Release();
+  }
+  mgr->Release();
+  return on;
+}
 
 }  // namespace
 
@@ -107,7 +134,14 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   settingsStamp_ = FileStamp(SettingsPath());
   resetPicks_ = settings_.resetPicks;
   resetSentences_ = settings_.resetSentences;
+  reloadLearning_ = settings_.reloadLearning;
+  exe_ = CurrentExeName();
   chinese_ = settings_.startChinese;
+  if (settings_.appModes) {  // this program's own mode, remembered or English for terminals / editors
+    const int mode = LoadAppMode(exe_);
+    if (mode >= 0) chinese_ = mode == 1;
+    else if (EnglishByDefault(exe_)) chinese_ = false;
+  }
   fullWidthZh_ = settings_.startFullWidth;
   fullWidthEn_ = settings_.startFullWidthEnglish;
   engine_.SetFullWidth(fullWidthZh_);
@@ -119,6 +153,17 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
     if (engine_.ToggleGrid()) UpdateCandidates();
   });
   window_.SetStyle(WindowStyle(settings_));
+  uiElement_ = new (std::nothrow) CandidateUIElement();
+  if (uiElement_) {
+    CandidateUIElement::Callbacks cb;
+    cb.show = [this](bool on) {
+      if (on && engine_.Choosing()) window_.Show(anchor_, shownList_);
+      else window_.Hide();
+    };
+    cb.pick = [this](int row) { OnPick(row); };
+    cb.abort = [this] { OnListAbort(); };
+    uiElement_->SetCallbacks(std::move(cb));
+  }
 
   ITfKeystrokeMgr* keyMgr = nullptr;
   if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&keyMgr)))) {
@@ -151,7 +196,11 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
 
 STDMETHODIMP TextService::Deactivate() {
   AbortAndReset();
-  window_.Hide();
+  HideCandidates();
+  if (uiElement_) {
+    uiElement_->SetCallbacks({});
+    SafeRelease(uiElement_);
+  }
 
   if (threadMgr_) {
     if (langBar_) {
@@ -186,6 +235,8 @@ STDMETHODIMP TextService::Deactivate() {
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev) {
   if (focus != prev) {
     if (engine_.Composing()) AbortAndReset();
+    field_ = Field::Normal;  // checked again with the next key
+    engine_.SetPrivate(false);
     CheckReload();
   }
   return S_OK;
@@ -246,6 +297,7 @@ wchar_t TextService::ToChar(WPARAM vk, LPARAM lp) {
 TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t* wide) {
   bool ctrl = KeyDown(VK_CONTROL), alt = KeyDown(VK_MENU);
   bool win = KeyDown(VK_LWIN) || KeyDown(VK_RWIN), shift = KeyDown(VK_SHIFT);
+  if (field_ == Field::Secure) return Act::None;  // password: every key as typed
 
   if (shift && !ctrl && !alt && !win && vk == VK_SPACE) return Act::ToggleWidth;
   // Ctrl(+Shift)+punctuation key: Chinese punctuation (ASUS Smart Input style).
@@ -279,8 +331,11 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
   return Act::None;
 }
 
-STDMETHODIMP TextService::OnTestKeyDown(ITfContext*, WPARAM wp, LPARAM lp, BOOL* eaten) {
+STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
+  // Keys pass straight through a password field, so OnKeyDown would never see that the focus
+  // moved on to an ordinary field of the same document: look again here.
+  if (field_ == Field::Secure) field_ = CheckField(ctx);
   KeyInfo k;
   wchar_t w = 0;
   *eaten = (wp != VK_SHIFT && Decide(wp, lp, &k, &w) != Act::None) ? TRUE : FALSE;
@@ -294,6 +349,10 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU) return S_OK;
 
   CheckReload();
+  if (!engine_.Composing() && !engine_.Choosing()) {  // a new word: what kind of field is this?
+    field_ = CheckField(ctx);
+    engine_.SetPrivate(field_ == Field::Private);
+  }
   KeyInfo k;
   wchar_t wide = 0;
   switch (Decide(wp, lp, &k, &wide)) {
@@ -301,7 +360,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
       // A key the IME does not take while associated phrases are shown: close the list.
       if (engine_.Choosing() && !engine_.Composing()) {
         engine_.Reset();
-        window_.Hide();
+        HideCandidates();
       }
       return S_OK;
     case Act::CtrlPunct: {
@@ -344,14 +403,75 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
 
 // ----------------------------------------------------------------- modes
 
-void TextService::ToggleChinese() {
+void TextService::ToggleChinese() { SetChinese(!chinese_, true); }
+
+void TextService::SetChinese(bool on, bool remember) {
   if (engine_.Composing()) AbortAndReset();
   if (engine_.Choosing()) {  // associated phrases
     engine_.Reset();
-    window_.Hide();
+    HideCandidates();
   }
-  chinese_ = !chinese_;
+  chinese_ = on;
+  if (remember && settings_.appModes) SaveAppMode(exe_, on);
   if (langBar_) langBar_->Update();
+}
+
+void TextService::ToggleSimplified() {
+  // Saved, so every program switches (they read settings.ini again with their next key).
+  settings_.simplified = !settings_.simplified;
+  WritePrivateProfileStringW(L"Zhuin", L"Simplified", settings_.simplified ? L"1" : L"0", SettingsPath().c_str());
+  settingsStamp_ = FileStamp(SettingsPath());
+  engine_.ApplySettings(settings_);
+  if (langBar_) langBar_->Update();
+}
+
+TextService::Field TextService::CheckField(ITfContext* ctx) {
+  if (!ctx) return field_;
+  if (CompartmentOn(ctx, kCompartmentKeyboardDisabled) || CompartmentOn(ctx, kCompartmentEmptyContext)) return Field::Secure;
+  ITfReadOnlyProperty* prop = nullptr;
+  if (FAILED(ctx->GetAppProperty(kGuidPropInputScope, &prop)) || !prop) return Field::Normal;
+  Field found = Field::Normal;
+  bool ran = false;
+  auto* session = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
+    ran = true;
+    ITfRange* range = nullptr;
+    TF_SELECTION sel = {};
+    ULONG got = 0;
+    if (SUCCEEDED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) && got == 1) range = sel.range;
+    if (!range && FAILED(ctx->GetStart(ec, &range))) range = nullptr;
+    if (!range) return S_OK;
+    VARIANT v;
+    VariantInit(&v);
+    if (SUCCEEDED(prop->GetValue(ec, range, &v)) && v.vt == VT_UNKNOWN && v.punkVal) {
+      ITfInputScope* scope = nullptr;
+      if (SUCCEEDED(v.punkVal->QueryInterface(kIidInputScope, reinterpret_cast<void**>(&scope))) && scope) {
+        InputScope* list = nullptr;
+        UINT n = 0;
+        if (SUCCEEDED(scope->GetInputScopes(&list, &n)) && list) {
+          for (UINT i = 0; i < n; ++i) {
+            const int x = static_cast<int>(list[i]);
+            if (x == kScopePassword || x == kScopeNumericPassword || x == kScopeNumericPin || x == kScopeAlphanumericPin ||
+                x == kScopeAlphanumericPinSet)
+              found = Field::Secure;
+            else if (x == kScopePrivate && found == Field::Normal)
+              found = Field::Private;
+          }
+          CoTaskMemFree(list);
+        }
+        scope->Release();
+      }
+    }
+    VariantClear(&v);
+    range->Release();
+    return S_OK;
+  });
+  if (session) {
+    HRESULT sessionHr = E_FAIL;
+    ctx->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READ, &sessionHr);
+    session->Release();
+  }
+  prop->Release();
+  return ran ? found : field_;
 }
 
 void TextService::TogglePunct() {
@@ -404,6 +524,16 @@ void TextService::CheckReload() {
   if (wt != wordsStamp_) {
     wordsStamp_ = wt;
     engine_.ReloadUserWords();
+  }
+  unsigned long long qt = FileStamp(QuickTextPath());
+  if (qt != quickStamp_) {
+    // The session read the file when it was created: only a change after that needs a reload.
+    if (quickStamp_ != ~0ULL) engine_.ReloadQuickText();
+    quickStamp_ = qt;
+  }
+  if (settings_.reloadLearning != reloadLearning_) {  // user data were imported
+    reloadLearning_ = settings_.reloadLearning;
+    engine_.ReloadLearning();
   }
 }
 
@@ -459,10 +589,31 @@ void TextService::UpdateCandidates() {
     list.gridCols = static_cast<int>(pg.gridCols);
     list.title = std::move(pg.title);
     list.reading = std::move(pg.reading);
-    window_.Show(anchor_, list);
+    std::vector<std::wstring> texts;
+    for (const auto& row : list.rows) texts.push_back(row.second);
+    // Programs that draw candidates themselves (UI-less mode) ask us not to show the window.
+    const bool draw = uiElement_ ? uiElement_->Update(threadMgr_, std::move(texts), static_cast<unsigned>(list.selected)) : true;
+    shownList_ = list;
+    if (draw) window_.Show(anchor_, list);
+    else window_.Hide();
   } else {
-    window_.Hide();
+    HideCandidates();
   }
+}
+
+void TextService::HideCandidates() {
+  window_.Hide();
+  if (uiElement_) uiElement_->End(threadMgr_);
+}
+
+void TextService::OnListAbort() {
+  ITfContext* ctx = FocusContext();
+  if (!ctx) return;
+  engine_.Key(ZHUIN_KEY_ESC, false);
+  asyncEdit_ = true;
+  ApplyResult(ctx);
+  asyncEdit_ = false;
+  ctx->Release();
 }
 
 void TextService::InsertText(ITfContext* ctx, const std::wstring& text) {
@@ -520,7 +671,7 @@ void TextService::AbortAndReset() {
   // Focus moved or the IME is going away: keep what the user typed.
   engine_.Flush();
   std::wstring text = engine_.TakeCommit();
-  window_.Hide();
+  HideCandidates();
   if (composition_ && composingCtx_) {
     ITfContext* ctx = composingCtx_;
     ctx->AddRef();
@@ -534,7 +685,7 @@ void TextService::AbortAndReset() {
 STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie, ITfComposition*) {
   // The application ended our composition (e.g. the user clicked elsewhere).
   engine_.Reset();
-  window_.Hide();
+  HideCandidates();
   SafeRelease(composition_);
   SafeRelease(composingCtx_);
   return S_OK;

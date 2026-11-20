@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 10
+#define ZHUIN_ABI_VERSION 11
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -113,6 +113,14 @@ void zhuin_set_light_tone_lenient(ZhuinEngine*, int32_t on);
 /* Forget what was learned in this process (picks: pick counts / single-character defaults;
    sentences: word sequences). The settings program deletes the files themselves. */
 void zhuin_reset_learning(ZhuinEngine*, int32_t picks, int32_t sentences);
+/* Re-read user.tsv, picks.tsv and last_choice.tsv (after a settings import). */
+void zhuin_reload_learning(ZhuinEngine*);
+/* Switch a session option by name: "auto_pair" (brackets closed automatically, default 1),
+   "simplified" (Simplified Chinese output, default 0), "numbers", "assoc", "emoji",
+   "mixed_english". Returns 1 if the name is known. */
+int32_t zhuin_session_set_option(ZhuinSession*, const char* name, int32_t on);
+/* Re-read quick_text.tsv (lines `code<TAB>text`; typing the code as English offers the text). */
+void zhuin_session_reload_quick_text(ZhuinSession*);
 
 #ifdef __cplusplus
 }

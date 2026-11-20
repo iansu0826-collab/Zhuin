@@ -33,6 +33,11 @@ class SettingsUI {
     RemoveWord,     // ActionData() = the word
     ClearPicks,
     ClearSentences,
+    EditQuickText,
+    ExportData,
+    ImportData,
+    ImportWords,
+    CheckUpdate,
   };
   struct Rect {
     float left = 0, top = 0, right = 0, bottom = 0;
@@ -48,6 +53,7 @@ class SettingsUI {
   void SetAboutInfo(std::wstring version, std::wstring model, std::wstring userDir);
   void SetWords(std::vector<UserWord> words);
   void SetLearningStats(size_t picks, size_t sentences);
+  void SetUpdateStatus(std::wstring status);  // result of the last update check (About page)
   void SetMica(bool on) { mica_ = on; }  // the window has a Mica backdrop: draw a transparent background
   bool Dark() const;                     // the theme in use (title bar, Mica tint)
   bool RefreshTextScale();               // re-read Windows' text size; true if it changed
@@ -137,6 +143,7 @@ class SettingsUI {
   std::vector<UserWord> words_;
   size_t learnedPicks_ = 0, learnedSentences_ = 0;
   std::wstring search_;
+  std::wstring updateStatus_;
 
   IDWriteFactory* dwrite_ = nullptr;
   std::wstring iconFont_;

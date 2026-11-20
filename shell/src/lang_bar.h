@@ -1,5 +1,6 @@
 #pragma once
 #include "globals.h"
+#include <string>
 
 // What the language-bar button needs from the text service.
 struct ModeController {
@@ -11,6 +12,9 @@ struct ModeController {
   virtual void ToggleFullWidth() = 0;
   virtual void OpenSettings() = 0;
   virtual void OpenUserWords() = 0;
+  virtual bool IsSimplified() const = 0;
+  virtual void ToggleSimplified() = 0;
+  virtual std::wstring UpdateAvailable() const = 0;  // "v0.11.0" when a newer release exists
 
  protected:
   ~ModeController() = default;

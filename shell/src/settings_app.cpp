@@ -6,11 +6,15 @@
 #include <commctrl.h>
 #include <shellapi.h>
 #include <msi.h>
+#include <shobjidl.h>
+#include <winhttp.h>
 #include <d2d1.h>
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <string>
+#include <vector>
 
 #include "settings.h"
 #include "settings_ui.h"
@@ -100,6 +104,153 @@ std::wstring ModelInfo() {
     return buf;
   }
   return L"";
+}
+
+// ---- Update check (GitHub's latest release)
+
+constexpr UINT kMsgUpdate = WM_APP + 1;  // lParam: new std::wstring tag ("" = failed)
+
+std::wstring InstalledVersionNumber() {  // "0.10.0", or "" when not installed by MSI
+  wchar_t code[39] = {};
+  if (MsiEnumRelatedProductsW(L"{6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10}", 0, 0, code) != ERROR_SUCCESS) return L"";
+  wchar_t ver[64] = {};
+  DWORD n = 64;
+  if (MsiGetProductInfoW(code, INSTALLPROPERTY_VERSIONSTRING, ver, &n) != ERROR_SUCCESS) return L"";
+  return ver;
+}
+
+std::vector<int> VersionParts(const std::wstring& v) {
+  std::vector<int> out;
+  int cur = -1;
+  for (wchar_t c : v + L".") {
+    if (c >= L'0' && c <= L'9') {
+      cur = (cur < 0 ? 0 : cur) * 10 + (c - L'0');
+    } else if (cur >= 0) {
+      out.push_back(cur);
+      cur = -1;
+    }
+  }
+  return out;
+}
+
+bool IsNewer(const std::wstring& tag, const std::wstring& installed) {
+  std::vector<int> a = VersionParts(tag), b = VersionParts(installed);
+  while (a.size() < b.size()) a.push_back(0);
+  while (b.size() < a.size()) b.push_back(0);
+  return a > b;
+}
+
+// The tag of the latest release ("v0.11.0"), or "" if GitHub cannot be reached.
+std::wstring LatestReleaseTag() {
+  HINTERNET session = WinHttpOpen(L"Zhuin-Settings", 4 /*WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, 8.1+*/, WINHTTP_NO_PROXY_NAME,
+                                  WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session)
+    session = WinHttpOpen(L"Zhuin-Settings", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session) return L"";
+  WinHttpSetTimeouts(session, 8000, 8000, 8000, 10000);
+  std::string body;
+  DWORD status = 0;
+  if (HINTERNET conn = WinHttpConnect(session, L"api.github.com", INTERNET_DEFAULT_HTTPS_PORT, 0)) {
+    if (HINTERNET req = WinHttpOpenRequest(conn, L"GET", L"/repos/iansu0826-collab/Zhuin/releases/latest", nullptr,
+                                           WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE)) {
+      const wchar_t headers[] = L"Accept: application/vnd.github+json\r\n";
+      if (WinHttpSendRequest(req, headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+          WinHttpReceiveResponse(req, nullptr)) {
+        DWORD size = sizeof(status);
+        WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status,
+                            &size, WINHTTP_NO_HEADER_INDEX);
+        char buf[8192];
+        DWORD got = 0;
+        while (WinHttpReadData(req, buf, sizeof(buf), &got) && got > 0 && body.size() < (1u << 20)) body.append(buf, got);
+      }
+      WinHttpCloseHandle(req);
+    }
+    WinHttpCloseHandle(conn);
+  }
+  WinHttpCloseHandle(session);
+  if (status != 200) return L"";
+  // "tag_name": "v0.11.0"
+  size_t k = body.find("\"tag_name\"");
+  if (k == std::string::npos) return L"";
+  size_t a = body.find('"', body.find(':', k) + 1);
+  size_t b = a == std::string::npos ? a : body.find('"', a + 1);
+  if (b == std::string::npos || b - a > 40) return L"";
+  std::wstring tag;
+  for (size_t i = a + 1; i < b; ++i) tag += static_cast<wchar_t>(static_cast<unsigned char>(body[i]));
+  return tag;
+}
+
+DWORD WINAPI UpdateThread(LPVOID param) {
+  HWND hwnd = static_cast<HWND>(param);
+  auto* tag = new std::wstring(LatestReleaseTag());
+  if (!PostMessageW(hwnd, kMsgUpdate, 0, reinterpret_cast<LPARAM>(tag))) delete tag;
+  return 0;
+}
+
+int Today() {  // days since 1601
+  FILETIME ft;
+  GetSystemTimeAsFileTime(&ft);
+  const unsigned long long t = (static_cast<unsigned long long>(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+  return static_cast<int>(t / 864000000000ULL);
+}
+
+bool g_checking = false;
+
+void StartUpdateCheck(HWND hwnd) {
+  if (g_checking) return;
+  if (HANDLE h = CreateThread(nullptr, 0, UpdateThread, hwnd, 0, nullptr)) {
+    g_checking = true;
+    CloseHandle(h);
+  }
+}
+
+// ---- Backup: folder and file pickers
+
+bool PickFolder(HWND hwnd, const wchar_t* title, std::wstring* out) {
+  IFileOpenDialog* dlg = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
+  DWORD opts = 0;
+  dlg->GetOptions(&opts);
+  dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+  dlg->SetTitle(title);
+  bool ok = false;
+  if (SUCCEEDED(dlg->Show(hwnd))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dlg->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        *out = path;
+        CoTaskMemFree(path);
+        ok = true;
+      }
+      item->Release();
+    }
+  }
+  dlg->Release();
+  return ok;
+}
+
+bool PickTextFile(HWND hwnd, std::wstring* out) {
+  IFileOpenDialog* dlg = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) return false;
+  const COMDLG_FILTERSPEC types[] = {{L"文字檔 (*.txt; *.tsv; *.csv)", L"*.txt;*.tsv;*.csv"}, {L"所有檔案", L"*.*"}};
+  dlg->SetFileTypes(2, types);
+  dlg->SetTitle(L"選擇詞彙清單");
+  bool ok = false;
+  if (SUCCEEDED(dlg->Show(hwnd))) {
+    IShellItem* item = nullptr;
+    if (SUCCEEDED(dlg->GetResult(&item))) {
+      PWSTR path = nullptr;
+      if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+        *out = path;
+        CoTaskMemFree(path);
+        ok = true;
+      }
+      item->Release();
+    }
+  }
+  dlg->Release();
+  return ok;
 }
 
 // ---- Window
@@ -358,6 +509,60 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
       }
       break;
     }
+    case A::EditQuickText:
+      OpenQuickTextFile();
+      break;
+    case A::ExportData: {
+      std::wstring folder, result;
+      if (!PickFolder(hwnd, L"匯出到哪個資料夾？", &folder)) break;
+      const int n = ExportUserData(folder, &result);
+      if (n < 0) MessageBoxW(hwnd, result.c_str(), L"匯出", MB_ICONERROR);
+      else
+        MessageBoxW(hwnd, (L"已匯出 " + std::to_wstring(n) + L" 個檔案到：\n" + result + L"\n\n在另一台電腦用「匯入」選這個資料夾即可還原。").c_str(),
+                    L"匯出", MB_ICONINFORMATION);
+      break;
+    }
+    case A::ImportData: {
+      std::wstring folder, error;
+      if (!PickFolder(hwnd, L"選擇備份資料夾（「Zhuin 備份 …」）", &folder)) break;
+      if (!HasUserData(folder)) {
+        MessageBoxW(hwnd, L"這個資料夾裡沒有 Zhuin 的資料（settings.ini、user_words.tsv…）。\n請選擇用「匯出」建立的「Zhuin 備份」資料夾。",
+                    L"匯入", MB_ICONINFORMATION);
+        break;
+      }
+      if (MessageBoxW(hwnd, L"要用這個備份取代目前的設定、自訂詞彙與學習紀錄嗎？\n\n目前的資料會先另存在使用者資料夾的 before-import。",
+                      L"匯入", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
+        break;
+      const int n = ImportUserData(folder, &error);
+      g_ui->Settings() = LoadSettings();  // the imported settings, so later saves keep them
+      g_ui->SetPage(g_ui->Page());
+      ApplyTheme(hwnd);
+      ApplyBackdrop(hwnd);
+      ReloadWordsAndStats();
+      if (!error.empty()) MessageBoxW(hwnd, error.c_str(), L"匯入", MB_ICONWARNING);
+      else
+        MessageBoxW(hwnd, (L"已匯入 " + std::to_wstring(n) + L" 個檔案。各程式在下一次按鍵時就會套用。").c_str(), L"匯入",
+                    MB_ICONINFORMATION);
+      break;
+    }
+    case A::ImportWords: {
+      std::wstring file, error;
+      if (!PickTextFile(hwnd, &file)) break;
+      int added = 0, skipped = 0;
+      if (!ImportWordList(file, &added, &skipped, &error)) {
+        MessageBoxW(hwnd, error.c_str(), L"匯入詞彙清單", MB_ICONERROR);
+        break;
+      }
+      ReloadWordsAndStats();
+      MessageBoxW(hwnd, (L"加入 " + std::to_wstring(added) + L" 個詞" +
+                         (skipped ? L"，略過 " + std::to_wstring(skipped) + L" 個（已經有、太長或格式不符）" : L"") + L"。").c_str(),
+                  L"匯入詞彙清單", MB_ICONINFORMATION);
+      break;
+    }
+    case A::CheckUpdate:
+      g_ui->SetUpdateStatus(L"檢查中…");
+      StartUpdateCheck(hwnd);
+      break;
     case A::ClearPicks:
     case A::ClearSentences: {
       const bool picks = a == A::ClearPicks;
@@ -435,6 +640,28 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       SendMessageW(g_editReading, EM_LIMITTEXT, 120, 0);
       UpdateEditFont();
       ReloadWordsAndStats();
+      if (g_ui->Settings().checkUpdates && g_ui->Settings().lastUpdateCheck != Today()) StartUpdateCheck(hwnd);
+      return 0;
+    }
+    case kMsgUpdate: {
+      g_checking = false;
+      std::unique_ptr<std::wstring> tag(reinterpret_cast<std::wstring*>(lp));
+      ZhuinSettings& st = g_ui->Settings();
+      const std::wstring installed = InstalledVersionNumber();
+      if (tag->empty()) {
+        g_ui->SetUpdateStatus(L"無法連線到 GitHub，請稍後再試");
+      } else {
+        st.lastUpdateCheck = Today();
+        if (!installed.empty() && IsNewer(*tag, installed)) {
+          st.updateAvailable = *tag;
+          g_ui->SetUpdateStatus(L"有新版本 " + *tag + L"（目前 " + installed + L"）");
+        } else {
+          st.updateAvailable.clear();
+          g_ui->SetUpdateStatus(installed.empty() ? L"最新版本是 " + *tag : L"已是最新版本（" + installed + L"）");
+        }
+        Save(hwnd);
+      }
+      Redraw(hwnd);
       return 0;
     }
     case WM_CTLCOLOREDIT: {
@@ -542,10 +769,15 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   // Used by the installer (no window): /enable adds Zhuin to the keyboard list, /disable removes
   // it, /default also makes it the default input method.
-  if (cmd && wcsstr(cmd, L"/enable")) return AddToKeyboards() ? 0 : 1;
+  if (cmd && wcsstr(cmd, L"/enable")) {  // also run by the installer after an install or upgrade
+    if (!LoadSettings().updateAvailable.empty())  // the new version is the one just installed
+      WritePrivateProfileStringW(L"Zhuin", L"UpdateAvailable", L"", SettingsPath().c_str());
+    return AddToKeyboards() ? 0 : 1;
+  }
   if (cmd && wcsstr(cmd, L"/disable")) return RemoveFromKeyboards() ? 0 : 1;
   if (cmd && wcsstr(cmd, L"/default")) return MakeDefault() ? 0 : 1;
   g_hInst = inst;
+  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // file dialogs
 
   // Per-monitor DPI (sharp text on every monitor); older systems: system DPI.
   using SetCtx = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);

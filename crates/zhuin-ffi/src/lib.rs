@@ -236,6 +236,29 @@ pub unsafe extern "C" fn zhuin_reset_learning(e: *mut ZhuinEngine, picks: i32, s
     })
 }
 
+/// Re-read the learning files (`user.tsv`, `picks.tsv`, `last_choice.tsv`) after they were
+/// replaced (settings import): what this process learned is forgotten first.
+///
+/// # Safety
+/// `e` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_reload_learning(e: *mut ZhuinEngine) {
+    guard((), || {
+        let Some(e) = e.as_mut() else { return };
+        e.engine.reset_learning(true, true);
+        let Some(p) = e.user_file.clone() else { return };
+        if let Ok(f) = std::fs::File::open(&p) {
+            let _ = e.engine.load_user(BufReader::new(f));
+        }
+        if let Ok(f) = std::fs::File::open(p.with_file_name("picks.tsv")) {
+            let _ = e.engine.load_picks(BufReader::new(f));
+        }
+        if let Ok(f) = std::fs::File::open(p.with_file_name("last_choice.tsv")) {
+            let _ = e.engine.load_last_choices(BufReader::new(f));
+        }
+    })
+}
+
 // ---------------------------------------------------------------- sessions
 
 pub const ZHUIN_KEY_ENTER: u32 = 0x100;

@@ -223,6 +223,12 @@ void SettingsUI::SetLearningStats(size_t picks, size_t sentences) {
   Layout();
 }
 
+void SettingsUI::SetUpdateStatus(std::wstring status) {
+  updateStatus_ = std::move(status);
+  BuildPages();
+  Layout();
+}
+
 void SettingsUI::SetSize(float wDip, float hDip) {
   w_ = wDip;
   h_ = hDip;
@@ -364,6 +370,8 @@ void SettingsUI::BuildPages() {
                      toggle(L"預設為中文模式", L"開啟新視窗時使用中文輸入；單按 Shift 切換中英", &ZhuinSettings::startChinese),
                      toggle(L"中文模式預設全形", L"標點與符號使用全形；Shift＋空白 切換", &ZhuinSettings::startFullWidth),
                      toggle(L"英數模式預設全形", L"英數模式下每個字元都輸入全形", &ZhuinSettings::startFullWidthEnglish),
+                     toggle(L"記住每個程式的中英模式", L"切換過的程式下次沿用；終端機與程式編輯器（cmd、PowerShell、VS Code…）預設英文",
+                            &ZhuinSettings::appModes),
                      header(L"鍵盤"),
                      button(L"加入鍵盤清單", L"把「注音 (Zhuin)」加入中文（臺灣）的鍵盤清單", L"加入", Action::AddKeyboard),
                      button(L"設為預設輸入法", L"等同 Windows 設定中的「覆寫預設輸入法」", L"設為預設", Action::MakeDefault),
@@ -392,11 +400,14 @@ void SettingsUI::BuildPages() {
                      toggle(L"數字鍵自動判斷", L"2025、單按 3、5＋Enter 等輸出數字", &ZhuinSettings::numbers),
                      toggle(L"輕聲字可用本調輸入", L"「這個」打成 ㄓㄜˋ ㄍㄜˋ 也能選對", &ZhuinSettings::lightTone),
                      toggle(L"聯想詞", L"送出後列出常接在後面的詞，用 Shift＋選字鍵選取", &ZhuinSettings::assoc),
-                     toggle(L"Emoji 候選", L"候選清單中出現相關的 Emoji", &ZhuinSettings::emoji)}});
+                     toggle(L"Emoji 候選", L"候選清單中出現相關的 Emoji", &ZhuinSettings::emoji),
+                     toggle(L"輸出簡體字", L"照常打注音、看繁體候選，送出時轉成簡體；工作列的中／英選單也能切換", &ZhuinSettings::simplified)}});
 
   pages_.push_back({L"\xE8C1", L"標點與全形",
                     {toggle(L"使用中文標點", L"Ctrl＋符號鍵輸入中文標點（華碩智慧輸入法風格）", &ZhuinSettings::chinesePunct),
                      toggle(L"輸入標點時一併送出", L"打標點時，把組字區的字一起送出", &ZhuinSettings::commitOnPunct),
+                     toggle(L"括號自動配對", L"打「（【『 等左括號時自動補上右括號，游標放在中間；打右括號會跳過補上的那個",
+                            &ZhuinSettings::autoPair),
                      info(L"快速鍵", L"Ctrl＋[ ／ Ctrl＋]：括號與標點清單　` ：符號選單（希臘字母、工程符號、注音與聲調…）\nShift＋空白：切換全形／半形　單按 Shift：切換中英\n組字中按 ↑：不轉換，直接送出注音符號（含聲調）")}});
 
   // Words and learning
@@ -424,7 +435,15 @@ void SettingsUI::BuildPages() {
                          L"清除", Action::ClearSentences));
   words.push_back(header(L"檔案"));
   words.push_back(button(L"以記事本編輯", L"直接編輯 user_words.tsv（一行一個詞：詞<Tab>注音<Tab>權重）", L"編輯", Action::EditWords));
+  words.push_back(button(L"快捷文字", L"quick_text.tsv：一行「代碼<Tab>文字」，打代碼（例如 addr）就會列出文字", L"編輯",
+                         Action::EditQuickText));
   words.push_back(button(L"使用者資料夾", userDir_.empty() ? L"%APPDATA%\\Zhuin" : userDir_, L"開啟", Action::OpenFolder));
+  words.push_back(header(L"備份與移轉"));
+  words.push_back(button(L"匯出", L"把設定、自訂詞彙、快捷文字與學習紀錄複製到選擇的資料夾", L"匯出…", Action::ExportData));
+  words.push_back(button(L"匯入", L"從備份資料夾還原；目前的資料會先另存在使用者資料夾的 before-import", L"匯入…",
+                         Action::ImportData));
+  words.push_back(button(L"匯入詞彙清單", L"文字檔一行一個詞，可在詞後加 Tab 或空白再寫注音；已有的詞會略過", L"選擇檔案…",
+                         Action::ImportWords));
   pages_.push_back({L"\xE8F1", L"詞彙與學習", std::move(words)});
 
   // Help: every topic by category, or the search results.
@@ -456,7 +475,10 @@ void SettingsUI::BuildPages() {
   pages_.push_back({L"\xE946", L"關於",
                     {info(L"Zhuin 注音輸入法", version_.empty() ? L"版本資訊無法取得" : version_),
                      info(L"語言模型", model_.empty() ? L"找不到 model.bin" : model_),
-                     button(L"下載頁面", L"到 GitHub Releases 取得最新版本", L"開啟", Action::OpenReleases),
+                     toggle(L"自動檢查更新", L"開啟設定時查詢 GitHub 有沒有新版本（每天最多一次）", &ZhuinSettings::checkUpdates),
+                     button(L"檢查更新", updateStatus_.empty() ? L"還沒有檢查" : updateStatus_, L"立即檢查", Action::CheckUpdate),
+                     button(s_.updateAvailable.empty() ? L"下載頁面" : L"下載新版本 " + s_.updateAvailable,
+                            L"到 GitHub Releases 取得最新版本", L"開啟", Action::OpenReleases),
                      button(L"解除安裝 Zhuin", L"自訂詞彙與學習紀錄會保留在使用者資料夾", L"解除安裝…", Action::Uninstall, true)}});
   if (page_ >= PageCount()) page_ = 0;
 }

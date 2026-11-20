@@ -18,6 +18,7 @@ add_library(zhuin_tip SHARED
   src/settings.cpp
   src/candidate_window.cpp
   src/engine_host.cpp
+  src/ui_element.cpp
   src/zhuin.rc
   src/zhuin_tip.def)
 
@@ -47,7 +48,7 @@ endif()
 add_executable(zhuin_settings WIN32 src/settings_app.cpp src/settings_ui.cpp src/help.cpp src/candidate_window.cpp src/settings.cpp src/zhuin.rc)
 target_include_directories(zhuin_settings PRIVATE include src)
 target_compile_definitions(zhuin_settings PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(zhuin_settings PRIVATE comctl32 user32 gdi32 shell32 ole32 advapi32 msi)
+target_link_libraries(zhuin_settings PRIVATE comctl32 user32 gdi32 shell32 ole32 advapi32 msi winhttp)
 if(MSVC)
   target_compile_options(zhuin_settings PRIVATE /utf-8 /W4 /EHsc)
   target_link_options(zhuin_settings PRIVATE /ENTRY:wWinMainCRTStartup)
