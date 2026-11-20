@@ -108,7 +108,7 @@ if ($e -eq [IntPtr]::Zero) {
 }
 $m1 = Mem
 $s = [Z]::zhuin_session_new($e)
-# A 24-syllable sentence typed key by key (Dachen keys): 我們今天下午要去台北市政府開會討論交通政策的問題
+# A sentence of about 24 syllables typed key by key (Dachen keys).
 $keys = 'ji3a87rup wu0 vu84j3u.4fm4w96 1u3g4 gj/4z83d9 bp4wl3x;4ejm ruls ej/5jp4hk4 2k7jp6wu6'
 $lat = New-Object System.Collections.Generic.List[double]
 foreach ($c in $keys.ToCharArray()) {
@@ -129,7 +129,8 @@ Write-Host ("RESULT  bits={0} open_ms={1:N0} heap_after_open_MB={2} heap_after_t
 
 if ($bits -eq 64) {
   Write-Host '== learning files: 400,000 lines in the old format (one line per learned word sequence)'
-  $words = '我','你','他','我們','今天','明天','台北','問題','這個','時間','工作','學校','老師','朋友','電腦','手機','喜歡','覺得','可以','需要','知道','應該','開始','已經','還是','因為','所以','但是','如果','一起'
+  # Written as \u escapes: Windows PowerShell 5.1 reads this file as ANSI.
+  $words = [regex]::Unescape('\u6211,\u4f60,\u4ed6,\u6211\u5011,\u4eca\u5929,\u660e\u5929,\u53f0\u5317,\u554f\u984c,\u9019\u500b,\u6642\u9593,\u5de5\u4f5c,\u5b78\u6821,\u8001\u5e2b,\u670b\u53cb,\u96fb\u8166,\u624b\u6a5f,\u559c\u6b61,\u89ba\u5f97,\u53ef\u4ee5,\u9700\u8981,\u77e5\u9053,\u61c9\u8a72,\u958b\u59cb,\u5df2\u7d93,\u9084\u662f,\u56e0\u70ba,\u6240\u4ee5,\u4f46\u662f,\u5982\u679c,\u4e00\u8d77').Split(',')
   $rnd = New-Object System.Random 7
   $sb = New-Object System.Text.StringBuilder
   for ($i = 0; $i -lt 400000; $i++) {
