@@ -47,7 +47,7 @@ if ($UpgradeMsi) {
   @"
 Add-Type -Name K -Namespace W -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string p);'
 [W.K]::LoadLibraryW('$dest\x64\zhuin_ffi.dll') | Out-Null
-`$f = [System.IO.File]::Open('$dest\model\model.bin', 'Open', 'Read', 'Read')
+`$f = [System.IO.File]::Open('$dest\model\model.bin', 'Open', 'Read', 'ReadWrite, Delete')  # as the engine opens it
 Start-Sleep -Seconds 600
 "@ | Set-Content $holder
   $hold = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "`"$holder`"" -PassThru -WindowStyle Hidden
@@ -60,8 +60,10 @@ Start-Sleep -Seconds 600
   Write-Host "INFO  upgraded into $dest"
   Check 'upgrade went into a new version folder' ($dest -ne $old -and (Test-Path "$dest\x64\zhuin_tip.dll") -and (Test-Path "$dest\model\model.bin"))
   $inUse = Select-String -Path "$env:RUNNER_TEMP\zhuin-upgrade.log" -Pattern 'FilesInUse|being held in use' -ErrorAction SilentlyContinue
-  Write-Host "INFO  'files in use' lines in the upgrade log: $(@($inUse).Count)"
   $inUse | Select-Object -First 5 | ForEach-Object { Write-Host "      $($_.Line)" }
+  $held = @($inUse | Where-Object { $_.Line -match 'being held in use' })
+  Check "no 'files in use' prompt during the upgrade ($($held.Count) files held)" ($held.Count -eq 0)
+  Check 'old version folder cleared (or scheduled for deletion)' (-not (Test-Path "$old\x64\zhuin_tip.dll"))
   Check 'old version no longer registered' ((Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\InprocServer32").'(default)' -like "$dest\*")
   $engineOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'engine-check.ps1') -Dest $dest -UserFile (Join-Path $env:RUNNER_TEMP 'zhuin-user2.tsv') 2>&1
   $engineOut | ForEach-Object { Write-Host $_ }

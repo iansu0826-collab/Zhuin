@@ -84,6 +84,11 @@
     <CustomAction Id="SetZhuinSettings" Property="ZHUINSETTINGS" Value="[X64DIR]zhuin_settings.exe" />
     <CustomAction Id="EnableForUser" Property="ZHUINSETTINGS" ExeCommand="/enable" Return="ignore" />
     <CustomAction Id="DisableForUser" Property="ZHUINSETTINGS" ExeCommand="/disable" Return="ignore" />
+    <!-- After the new version is installed and registered: move older versions out of the way (files
+         in use are renamed and deleted at the next restart), so removing the old product finds
+         nothing in use and does not ask to close programs. -->
+    <CustomAction Id="RetireOld" Property="ZHUINSETTINGS" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="/retire &quot;[INSTALLFOLDER]&quot; &quot;[VERSIONDIR]&quot;" />
     <CustomAction Id="RegTip64" Property="REGSVR64" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="/s &quot;[X64DIR]zhuin_tip.dll&quot;" />
     <CustomAction Id="RegTip86" Property="REGSVR32" Execute="deferred" Impersonate="no" Return="check"
@@ -107,6 +112,9 @@
       <Custom Action="UnregTip86" Sequence="3491">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
       <Custom Action="RegTip64" Sequence="4010">NOT REMOVE</Custom>
       <Custom Action="RegTip86" Sequence="4011">NOT REMOVE</Custom>
+      <Custom Action="RetireOld" Sequence="4020">NOT REMOVE</Custom>
+      <!-- The old version is removed after the new one is installed (default: before). -->
+      <RemoveExistingProducts Sequence="6605" />
       <Custom Action="EnableForUser" Sequence="6610">NOT REMOVE</Custom>
     </InstallExecuteSequence>
   </Product>

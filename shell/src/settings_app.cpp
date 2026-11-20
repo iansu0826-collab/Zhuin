@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwctype>
 #include <memory>
 #include <string>
 #include <vector>
@@ -74,6 +75,66 @@ void Uninstall(HWND hwnd) {
   }
   // Close so this program's files are not in use while they are removed.
   if (hwnd) DestroyWindow(hwnd);
+}
+
+// ---- Installer helper: retire older versions
+
+// Run by the installer (deferred, elevated) after the new version's files are in place and
+// registered: every older version under Program Files\Zhuin (other than `keep`) is moved out of
+// the way. Files that running programs still use cannot be deleted, but they can be renamed;
+// they are then deleted at the next restart. Removing the old product afterwards finds nothing
+// in use, so Windows Installer does not ask to close programs.
+void RetirePath(const std::wstring& path, bool dir) {
+  if (dir) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((path + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+      do {
+        const std::wstring name = fd.cFileName;
+        if (name == L"." || name == L"..") continue;
+        RetirePath(path + L"\\" + name, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+      } while (FindNextFileW(h, &fd));
+      FindClose(h);
+    }
+    if (!RemoveDirectoryW(path.c_str())) MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    return;
+  }
+  SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+  // Rename first: a file that is deleted while open keeps its name until it is closed.
+  const std::wstring old = path + L".old" + std::to_wstring(GetTickCount64());
+  if (MoveFileExW(path.c_str(), old.c_str(), 0)) {
+    if (!DeleteFileW(old.c_str())) MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+  } else if (!DeleteFileW(path.c_str())) {
+    MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+  }
+}
+
+std::wstring NoTrailingSlash(std::wstring p) {
+  while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
+  return p;
+}
+
+int RetireOldVersions(std::wstring installDir, std::wstring keepDir) {
+  installDir = NoTrailingSlash(installDir);
+  keepDir = NoTrailingSlash(keepDir);
+  auto lower = [](std::wstring s) {
+    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+  };
+  // Only ever touch ...\Zhuin, and only when the version to keep is directly inside it.
+  if (installDir.size() < 7 || lower(installDir.substr(installDir.size() - 6)) != L"\\zhuin") return 1;
+  if (lower(keepDir.substr(0, keepDir.find_last_of(L'\\'))) != lower(installDir)) return 1;
+  const std::wstring keepName = lower(keepDir.substr(keepDir.find_last_of(L'\\') + 1));
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileW((installDir + L"\\*").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  do {
+    const std::wstring name = fd.cFileName;
+    if (name == L"." || name == L".." || lower(name) == keepName) continue;
+    RetirePath(installDir + L"\\" + name, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+  return 0;
 }
 
 // ---- About information
@@ -771,6 +832,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   // Used by the installer (no window): /enable adds Zhuin to the keyboard list, /disable removes
   // it, /default also makes it the default input method.
+  if (cmd && wcsstr(cmd, L"/retire")) {  // installer: /retire "<Program Files\Zhuin>" "<new version folder>"
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    int r = argv && argc >= 4 ? RetireOldVersions(argv[2], argv[3]) : 1;
+    if (argv) LocalFree(argv);
+    return r;
+  }
   if (cmd && wcsstr(cmd, L"/enable")) {  // also run by the installer after an install or upgrade
     if (!LoadSettings().updateAvailable.empty())  // the new version is the one just installed
       WritePrivateProfileStringW(L"Zhuin", L"UpdateAvailable", L"", SettingsPath().c_str());
