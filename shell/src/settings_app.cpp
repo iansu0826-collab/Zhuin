@@ -92,7 +92,17 @@ void RetirePath(const std::wstring& path, bool dir) {
       do {
         const std::wstring name = fd.cFileName;
         if (name == L"." || name == L"..") continue;
-        RetirePath(path + L"\\" + name, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+        // A link (junction, symbolic link) is removed itself, never followed: this runs as
+        // SYSTEM, and what a link points to is not ours to delete.
+        const bool link = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        const bool sub = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (link) {
+          const std::wstring p = path + L"\\" + name;
+          if (sub) RemoveDirectoryW(p.c_str());
+          else DeleteFileW(p.c_str());
+          continue;
+        }
+        RetirePath(path + L"\\" + name, sub);
       } while (FindNextFileW(h, &fd));
       FindClose(h);
     }
@@ -127,6 +137,8 @@ int RetireOldVersions(std::wstring installDir, std::wstring keepDir) {
   // Only ever touch ...\Zhuin, and only when the version to keep is directly inside it.
   if (installDir.size() < 7 || lower(installDir.substr(installDir.size() - 6)) != L"\\zhuin") return 1;
   if (lower(keepDir.substr(0, keepDir.find_last_of(L'\\'))) != lower(installDir)) return 1;
+  const DWORD attrs = GetFileAttributesW(installDir.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;  // not a plain folder
   const std::wstring keepName = lower(keepDir.substr(keepDir.find_last_of(L'\\') + 1));
   WIN32_FIND_DATAW fd;
   HANDLE h = FindFirstFileW((installDir + L"\\*").c_str(), &fd);
@@ -134,7 +146,13 @@ int RetireOldVersions(std::wstring installDir, std::wstring keepDir) {
   do {
     const std::wstring name = fd.cFileName;
     if (name == L"." || name == L".." || lower(name) == keepName) continue;
-    RetirePath(installDir + L"\\" + name, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    const std::wstring p = installDir + L"\\" + name;
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {  // a link: remove it, do not follow it
+      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(p.c_str());
+      else DeleteFileW(p.c_str());
+      continue;
+    }
+    RetirePath(p, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
   } while (FindNextFileW(h, &fd));
   FindClose(h);
   return 0;

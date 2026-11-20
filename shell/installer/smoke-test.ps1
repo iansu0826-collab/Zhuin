@@ -36,6 +36,46 @@ $tipId = "0404:$clsid$profile"
 Write-Host "INFO  user keyboard list after install: $(UserTips)"
 Write-Host "INFO  Zhuin in the user's keyboard list: $((UserTips) -match [regex]::Escape($tipId))"
 
+Write-Host '--- security: install folder permissions'
+# Only administrators / SYSTEM / TrustedInstaller may change the program files (every program loads
+# the IME DLLs, elevated ones included). Store apps need read access (immersive support).
+# Only the bits that change something (Modify / FullControl include them; they also include read bits).
+$writeRights = [System.Security.AccessControl.FileSystemRights]'WriteData, AppendData, WriteExtendedAttributes, WriteAttributes, DeleteSubdirectoriesAndFiles, Delete, ChangePermissions, TakeOwnership'
+$untrusted = @{ 'S-1-1-0' = 'Everyone'; 'S-1-5-11' = 'Authenticated Users'; 'S-1-5-32-545' = 'Users';
+                'S-1-5-32-547' = 'Power Users'; 'S-1-5-4' = 'Interactive'; 'S-1-15-2-1' = 'All application packages' }
+foreach ($dir in @($root, $dest, "$dest\x64", "$dest\model")) {
+  $acl = Get-Acl $dir
+  $bad = @()
+  $appRead = $false
+  foreach ($r in $acl.Access) {
+    if ($r.AccessControlType -ne 'Allow') { continue }
+    $sid = try { $r.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value } catch { '' }
+    if ($sid -eq 'S-1-15-2-1' -and ($r.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::ReadAndExecute)) { $appRead = $true }
+    if ($untrusted.ContainsKey($sid) -and ($r.FileSystemRights -band $writeRights)) { $bad += "$($untrusted[$sid]): $($r.FileSystemRights)" }
+  }
+  Check "no write access for ordinary users: $dir" ($bad.Count -eq 0)
+  if ($bad.Count) { $bad | ForEach-Object { Write-Host "      $_" } }
+  Check "store apps can read: $dir" $appRead
+}
+
+Write-Host '--- security: the installer helper that clears old versions'
+$helper = "$dest\x64\zhuin_settings.exe"
+function Retire($a, $b) { (Start-Process $helper -ArgumentList '/retire', "`"$a`"", "`"$b`"" -Wait -PassThru).ExitCode }
+$t = Join-Path $env:RUNNER_TEMP 'retire-test'
+Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$t\victim", "$t\Zhuin\1.0.0", "$t\Zhuin\0.9.0", "$t\NotZhuin\old" | Out-Null
+'keep me' | Set-Content "$t\victim\canary.txt"
+'old' | Set-Content "$t\Zhuin\0.9.0\old.dll"
+'new' | Set-Content "$t\Zhuin\1.0.0\new.dll"
+'x' | Set-Content "$t\NotZhuin\old\x.txt"
+New-Item -ItemType Junction -Path "$t\Zhuin\link" -Target "$t\victim" | Out-Null
+Check '/retire refuses a folder not named Zhuin' ((Retire "$t\NotZhuin\." "$t\NotZhuin\keep\.") -ne 0 -and (Test-Path "$t\NotZhuin\old\x.txt"))
+Check '/retire refuses a version folder outside the Zhuin folder' ((Retire "$t\Zhuin\." "$t\victim\.") -ne 0 -and (Test-Path "$t\Zhuin\0.9.0\old.dll"))
+Check '/retire refuses system folders' ((Retire "$env:WINDIR\." "$env:WINDIR\System32\.") -ne 0)
+$code = Retire "$t\Zhuin\." "$t\Zhuin\1.0.0\."
+Check "/retire clears the old version ($code)" ($code -eq 0 -and -not (Test-Path "$t\Zhuin\0.9.0\old.dll") -and (Test-Path "$t\Zhuin\1.0.0\new.dll"))
+Check '/retire removes a link without following it' ((Test-Path "$t\victim\canary.txt") -and -not (Test-Path "$t\Zhuin\link"))
+
 Write-Host '--- engine DLL via P/Invoke (separate process, so the DLL is released before uninstall)'
 $engineOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'engine-check.ps1') -Dest $dest -UserFile (Join-Path $env:RUNNER_TEMP 'zhuin-user.tsv') 2>&1
 $engineOut | ForEach-Object { Write-Host $_ }
