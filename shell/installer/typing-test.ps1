@@ -180,7 +180,8 @@ Add-Type -AssemblyName PresentationFramework
 "@ | Set-Content $helper -Encoding ASCII
 $wp = Start-Process powershell.exe -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$helper`"" -PassThru
 $wh = [IntPtr]::Zero
-for ($i = 0; $i -lt 300 -and $wh -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $wh = [T]::FindWindow([NullString]::Value, 'ZhuinTypingTest')  # `$null would become an empty class name }
+# [NullString]::Value: `$null would become an empty class name
+for ($i = 0; $i -lt 300 -and $wh -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $wh = [T]::FindWindow([NullString]::Value, 'ZhuinTypingTest') }
 Check 'WPF window' ($wh -ne [IntPtr]::Zero)
 Start-Sleep -Seconds 2   # the text box takes the focus once the window has rendered
 Check 'WPF window in the foreground' ([T]::Focus($wh))
