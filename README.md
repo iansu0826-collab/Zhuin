@@ -6,11 +6,11 @@
 
 ## 下載安裝
 
-到 [Releases](https://github.com/iansu0826-collab/Zhuin/releases/latest) 下載最新的 `Zhuin-<版本>.msi`（單一檔案，含模型），雙擊安裝後登出再登入，
-再到「設定 > 時間與語言 > 語言與地區 > 中文（臺灣）> 鍵盤選項 > 新增鍵盤」加入「注音 (Zhuin)」。
+到 [Releases](https://github.com/iansu0826-collab/Zhuin/releases/latest) 下載最新的 `Zhuin-<版本>.msi`（單一檔案，含模型），雙擊安裝後登出再登入。
+安裝時會自動把「注音 (Zhuin)」加入中文（臺灣）的鍵盤清單，用 Win+Space 切換；要設為預設輸入法，開「Zhuin 設定」>「一般」>「設為預設輸入法」。
 功能與快速鍵見 [shell/README.md](shell/README.md)。
 
-解除安裝：開始功能表 > Zhuin > Uninstall Zhuin、設定程式的「解除安裝 Zhuin…」按鈕，或 Windows 設定 > 應用程式；使用者資料 `%APPDATA%\Zhuin` 會保留。
+解除安裝：開始功能表 > Zhuin > Uninstall Zhuin、Zhuin 設定 >「關於」>「解除安裝 Zhuin…」，或 Windows 設定 > 應用程式；使用者資料 `%APPDATA%\Zhuin` 會保留。
 
 ## 目前進度
 
@@ -24,15 +24,20 @@
 | 使用者學習（選字後提高該詞與前後文權重，可存檔） | ✅ 初版 |
 | 語料訓練 CLI（`zhuin train`），輸出 TSV 與二進位 `model.bin`（載入時優先使用） | ✅ |
 | 評測 CLI（`zhuin eval`）：句準確率、字準確率、每百字選字次數 | ✅ |
-| 真實資料管線（教育部辭典／維基／維基新聞）與基線評測 | ✅ 見 [docs/BASELINE.md](docs/BASELINE.md)：bigram v0 為每百字選字 6.57 次；trigram＋KN 降到 4.67 次，加 jieba 斷詞 4.52 次，擴大到維基全量為 4.21 次（預設剪枝後 4.29 次，top1 句準確率 65.6%） |
+| 真實資料管線（教育部辭典／維基／維基新聞）與基線評測 | ✅ 見 [docs/BASELINE.md](docs/BASELINE.md)：bigram v0 為每百字選字 6.57 次；trigram＋KN 降到 4.67 次，加 jieba 斷詞 4.52 次，擴大到維基全量為 4.21 次 |
+| 口語語料（CC-100）、常用詞先驗、變調別名、輕聲字可用本調輸入 | ✅ 目前交付模型每百字選字：口語 3.67 次、維基 3.68 次（v4 為口語 6.22 次） |
 | jieba 斷詞前處理（`tools/segment_corpus.py`） | ✅ |
 | 維基全量語料（`tools/build_wiki_parts.sh`） | ✅ |
 | 可 mmap 的緊湊模型格式（載入 50 秒 → 0.25 秒；預設 474 MB） | ✅ |
-| Windows TSF 外殼（`shell/`）：組字、游標編輯、逐詞改字、分頁／選字鍵、中文標點、全形／半形 | ✅ CI 已編譯並在 Windows 上測試安裝；UI 行為待實機回報 |
+| Windows TSF 外殼（`shell/`）：組字、游標編輯、逐詞改字、分頁／選字鍵、中文標點、全形／半形 | ✅ CI 在 Windows 上實際安裝測試，並經實機使用 |
 | 語言列按鈕（中／英）、設定程式、自訂詞彙、輸入法圖示 | ✅ |
 | MSI 安裝程式（WiX v4；x64＋x86＋模型，自動註冊） | ✅ CI 於 Windows 實際安裝／解除安裝驗證 |
 | 華碩風格 Ctrl 標點、符號選單、Emoji 候選、依選字調整順序、中英混打自動判斷 | ✅ |
-| 單檔 MSI 發佈到 GitHub Releases、開始功能表與設定程式的解除安裝入口 | ✅ |
+| 數字鍵自動判斷、大小寫混合英文（iPhone）、英文後直接接中文 | ✅ |
+| 候選字視窗：Direct2D 繪製（彩色 Emoji、深色模式、Windows 11 風格、多螢幕 DPI）、直式／橫式、展開表格、分組、讀音、來源標記、放大字形、滾輪翻頁、右鍵選單 | ✅ |
+| 聯想詞（送出後列出常接的詞，Shift＋選字鍵選取） | ✅ |
+| 設定程式：Windows 11 風格、即時套用、候選視窗預覽、自訂詞彙與學習紀錄管理、跟隨 Windows 文字大小、Mica 背景 | ✅ |
+| 單檔 MSI 發佈到 GitHub Releases、自動加入鍵盤清單、設為預設輸入法、解除安裝入口 | ✅ |
 | 其他鍵盤配置、模糊音、UWP 候選視窗、簽章、神經網路重排 | ⏳ |
 
 ## 使用
