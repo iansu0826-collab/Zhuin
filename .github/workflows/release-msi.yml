@@ -1,31 +1,55 @@
-# Merges the split MSI on this branch into one file and publishes it as a GitHub Release
-# (release assets may be up to 2 GB; files in the repository only 100 MB).
+# Builds the release MSI on Windows from SOURCE_COMMIT with the language model on this branch
+# (split into parts: files in a repository are limited to 100 MB), tests it, and publishes it as a
+# GitHub Release (release assets may be up to 2 GB).
 name: release-msi
 on:
   push:
     branches: [msi-download]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Merge, verify and publish
+        with:
+          path: rel
+      - name: Version and source commit
+        id: meta
+        shell: pwsh
+        run: |
+          "version=$((Get-Content rel/VERSION -Raw).Trim())" >> $env:GITHUB_OUTPUT
+          "src=$((Get-Content rel/SOURCE_COMMIT -Raw).Trim())" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.src }}
+          path: src
+      - name: Model
+        shell: pwsh
+        run: ./src/shell/installer/join-model.ps1 -Parts rel -Out "$env:RUNNER_TEMP\model"
+      - name: Build engine, shell and MSI
+        shell: pwsh
+        working-directory: src
+        run: ./shell/installer/build-release.ps1 -Model "$env:RUNNER_TEMP\model" -Version '${{ steps.meta.outputs.version }}' -Out "$env:GITHUB_WORKSPACE\Zhuin-${{ steps.meta.outputs.version }}.msi"
+      - name: Install / smoke test / uninstall the release MSI
+        shell: pwsh
+        run: ./src/shell/installer/smoke-test.ps1 -Msi "Zhuin-${{ steps.meta.outputs.version }}.msi"
+      - name: Publish
+        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          v=$(cat VERSION)
-          src=$(cat SOURCE_COMMIT)
-          cat Zhuin-$v.msi.0* > Zhuin-$v.msi
-          expected=$(grep -oE '[0-9A-F]{64}' README.md | head -1)
-          actual=$(sha256sum Zhuin-$v.msi | cut -d' ' -f1 | tr a-f A-F)
-          echo "expected $expected"; echo "actual   $actual"
-          test "$expected" = "$actual"
-          if gh release view "v$v" >/dev/null 2>&1; then
-            gh release upload "v$v" "Zhuin-$v.msi" --clobber
-            gh release edit "v$v" --notes-file RELEASE_NOTES.md
-          else
-            gh release create "v$v" "Zhuin-$v.msi" --target "$src" --title "Zhuin $v" --notes-file RELEASE_NOTES.md --latest
-          fi
+          $v = '${{ steps.meta.outputs.version }}'
+          $msi = "Zhuin-$v.msi"
+          $sha = (Get-FileHash $msi -Algorithm SHA256).Hash
+          $notes = (Get-Content rel/RELEASE_NOTES.md -Raw) + "`n`nSHA-256 ($msi): ``$sha```n"
+          Set-Content notes.md $notes -Encoding utf8
+          gh release view "v$v" --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload "v$v" $msi --clobber --repo $env:GITHUB_REPOSITORY
+            gh release edit "v$v" --notes-file notes.md --repo $env:GITHUB_REPOSITORY
+          } else {
+            gh release create "v$v" $msi --repo $env:GITHUB_REPOSITORY --target '${{ steps.meta.outputs.src }}' --title "Zhuin $v" --notes-file notes.md --latest
+          }
+          if ($LASTEXITCODE -ne 0) { throw "gh failed ($LASTEXITCODE)" }
