@@ -1,0 +1,150 @@
+<#
+.SYNOPSIS  Resource check of the engine DLL with the real model (CI): load time, memory, address space,
+           key latency, and (64-bit) the learning files. Runs in 64-bit pwsh and in 32-bit Windows
+           PowerShell 5.1 (C# 5 below for that reason).
+.PARAMETER Dll       zhuin_ffi.dll of the matching bitness
+.PARAMETER Model     folder containing model.bin
+.PARAMETER Work      scratch folder (learning-file test)
+.PARAMETER Fragment  32-bit only: first reserve address space the way a long-running program has,
+                     leaving the largest free block at -FreeMB megabytes, then load the model.
+#>
+param(
+  [Parameter(Mandatory)] [string] $Dll,
+  [Parameter(Mandatory)] [string] $Model,
+  [Parameter(Mandatory)] [string] $Work,
+  [switch] $Fragment,
+  [int] $FreeMB = 0
+)
+$ErrorActionPreference = 'Stop'
+$bits = [IntPtr]::Size * 8
+New-Item -ItemType Directory -Force $Work | Out-Null
+
+Add-Type -TypeDefinition @"
+using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class Z {
+  const string D = @"$Dll";
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_open(byte[] dir, byte[] user);
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern void zhuin_close(IntPtr e);
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_new(IntPtr e);
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern void zhuin_session_free(IntPtr s);
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern int zhuin_session_key(IntPtr s, uint key, int shift);
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_preedit(IntPtr s);
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_commit(IntPtr s);
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern void zhuin_session_reset(IntPtr s);
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MBI { public IntPtr BaseAddress; public IntPtr AllocationBase; public uint AllocationProtect;
+                      public IntPtr RegionSize; public uint State; public uint Protect; public uint Type; }
+  [DllImport("kernel32.dll")] static extern UIntPtr VirtualQuery(IntPtr a, out MBI m, UIntPtr len);
+  [DllImport("kernel32.dll")] static extern IntPtr VirtualAlloc(IntPtr a, UIntPtr size, uint type, uint prot);
+  [DllImport("kernel32.dll")] static extern bool VirtualFree(IntPtr a, UIntPtr size, uint type);
+
+  public static byte[] U(string s) { return Encoding.UTF8.GetBytes(s + "\0"); }
+  public static string S(IntPtr p) {
+    if (p == IntPtr.Zero) return "";
+    int n = 0; while (Marshal.ReadByte(p, n) != 0) n++;
+    byte[] b = new byte[n]; Marshal.Copy(p, b, 0, n); return Encoding.UTF8.GetString(b);
+  }
+  // Largest free block of address space (bytes).
+  public static long LargestFree() {
+    long addr = 0, best = 0; MBI m;
+    while (VirtualQuery(new IntPtr(addr), out m, new UIntPtr((uint)Marshal.SizeOf(typeof(MBI)))) != UIntPtr.Zero) {
+      long size = m.RegionSize.ToInt64();
+      if (m.State == 0x10000 && size > best) best = size;  // MEM_FREE
+      long next = m.BaseAddress.ToInt64() + size;
+      if (next <= addr) break;
+      addr = next;
+      if (IntPtr.Size == 4 && addr >= 0xFFFF0000L) break;
+    }
+    return best;
+  }
+  // Reserve address space in 16 MB pieces, then release some so that the largest free block is
+  // about `freeMb` MB, scattered like the heaps and DLLs of a program that has run for a while.
+  public static long Fragment(long freeMb) {
+    var held = new System.Collections.Generic.List<IntPtr>();
+    UIntPtr piece = new UIntPtr(16u << 20);
+    while (true) { IntPtr p = VirtualAlloc(IntPtr.Zero, piece, 0x2000, 0x01); if (p == IntPtr.Zero) break; held.Add(p); }
+    held.Sort(delegate(IntPtr a, IntPtr b) { return a.ToInt64().CompareTo(b.ToInt64()); });
+    // Free runs of (freeMb / 16) neighbouring pieces, every third run: free space exists, but
+    // no block is larger than freeMb.
+    int run = (int)Math.Max(1, freeMb / 16), i = 0, k = 0;
+    while (i + run <= held.Count) {
+      if (k % 3 == 0) { for (int j = i; j < i + run; j++) VirtualFree(held[j], UIntPtr.Zero, 0x8000); }
+      i += run + 1; k++;
+    }
+    return LargestFree();
+  }
+  public static long Ticks() { return Stopwatch.GetTimestamp(); }
+  public static double Ms(long t0) { return (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency; }
+}
+"@
+
+function Mem() {
+  $p = Get-Process -Id $PID
+  $p.Refresh()
+  [pscustomobject]@{ Private = $p.PrivateMemorySize64; WS = $p.WorkingSet64; Virtual = $p.VirtualMemorySize64 }
+}
+function MB($b) { [math]::Round($b / 1MB, 1) }
+$modelBytes = (Get-Item (Join-Path $Model 'model.bin')).Length
+Write-Host "== $bits-bit process, model.bin $(MB $modelBytes) MB"
+
+if ($Fragment) {
+  $free = [Z]::Fragment($FreeMB)
+  Write-Host "INFO  address space fragmented: largest free block $(MB $free) MB"
+}
+$freeBefore = [Z]::LargestFree()
+$m0 = Mem
+$user = Join-Path $Work "user$bits.tsv"
+Remove-Item $user, (Join-Path $Work 'picks.tsv'), (Join-Path $Work 'last_choice.tsv') -ErrorAction SilentlyContinue
+$t = [Z]::Ticks()
+$e = [Z]::zhuin_open([Z]::U($Model), [Z]::U($user))
+$openMs = [Z]::Ms($t)
+if ($e -eq [IntPtr]::Zero) {
+  Write-Host "RESULT  bits=$bits open=FAILED largest_free_before_MB=$(MB $freeBefore) model_MB=$(MB $modelBytes)"
+  exit 2
+}
+$m1 = Mem
+$s = [Z]::zhuin_session_new($e)
+# A 24-syllable sentence typed key by key (Dachen keys): 我們今天下午要去台北市政府開會討論交通政策的問題
+$keys = 'ji3a87rup wu0 vu84j3u.4fm4w96 1u3g4 gj/4z83d9 bp4wl3x;4ejm ruls ej/5jp4hk4 2k7jp6wu6'
+$lat = New-Object System.Collections.Generic.List[double]
+foreach ($c in $keys.ToCharArray()) {
+  $t = [Z]::Ticks()
+  [void][Z]::zhuin_session_key($s, [uint32][char]$c, 0)
+  [void][Z]::zhuin_session_preedit($s)
+  $lat.Add([Z]::Ms($t))
+}
+$pre = [Z]::S([Z]::zhuin_session_preedit($s))
+$m2 = Mem
+$sorted = $lat.ToArray(); [array]::Sort($sorted)
+$p50 = $sorted[[int]($sorted.Length * 0.5)]; $p95 = $sorted[[int]($sorted.Length * 0.95)]; $max = $sorted[-1]
+Write-Host "preedit: $pre"
+Write-Host ("RESULT  bits={0} open_ms={1:N0} heap_after_open_MB={2} heap_after_typing_MB={3} working_set_MB={4} virtual_added_MB={5} largest_free_before_MB={6} key_ms_p50={7:N2} p95={8:N2} max={9:N2}" -f `
+  $bits, $openMs, (MB ($m1.Private - $m0.Private)), (MB ($m2.Private - $m0.Private)), (MB $m2.WS), (MB ($m1.Virtual - $m0.Virtual)), (MB $freeBefore), $p50, $p95, $max)
+[Z]::zhuin_session_free($s)
+[Z]::zhuin_close($e)
+
+if ($bits -eq 64) {
+  Write-Host '== learning files: 400,000 lines in the old format (one line per learned word sequence)'
+  $words = '我','你','他','我們','今天','明天','台北','問題','這個','時間','工作','學校','老師','朋友','電腦','手機','喜歡','覺得','可以','需要','知道','應該','開始','已經','還是','因為','所以','但是','如果','一起'
+  $rnd = New-Object System.Random 7
+  $sb = New-Object System.Text.StringBuilder
+  for ($i = 0; $i -lt 400000; $i++) {
+    [void]$sb.Append($words[$rnd.Next($words.Count)]).Append("`t").Append($words[$rnd.Next($words.Count)]).Append("`t").Append($words[$rnd.Next($words.Count)]).Append("`n")
+  }
+  [System.IO.File]::WriteAllText($user, $sb.ToString(), (New-Object System.Text.UTF8Encoding $false))
+  $before = (Get-Item $user).Length
+  $m0 = Mem
+  $t = [Z]::Ticks(); $e = [Z]::zhuin_open([Z]::U($Model), [Z]::U($user)); $first = [Z]::Ms($t)
+  $heap = MB ((Mem).Private - $m0.Private)
+  [Z]::zhuin_close($e)
+  $after = (Get-Item $user).Length
+  $t = [Z]::Ticks(); $e = [Z]::zhuin_open([Z]::U($Model), [Z]::U($user)); $second = [Z]::Ms($t)
+  [Z]::zhuin_close($e)
+  Write-Host ("RESULT  learning: file {0} MB -> {1} MB after the first open (compacted); open {2:N0} ms (compacting) then {3:N0} ms; heap with it {4} MB" -f `
+    (MB $before), (MB $after), $first, $second, $heap)
+  Get-Content $user -TotalCount 3 | ForEach-Object { Write-Host "      $_" }
+}

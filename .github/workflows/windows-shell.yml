@@ -98,6 +98,45 @@ jobs:
           git commit -q -m "Windows binaries for $env:GITHUB_SHA"
           git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" windows-build
 
+  # Memory, address space and key latency of the engine with the real model (from the latest
+  # release), in a 64-bit and a 32-bit process; plus the learning files at a large size.
+  resources:
+    needs: build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zhuin-windows
+          path: dist
+      - name: Real model from the latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern '*.msi' --dir rel
+          $msi = (Get-ChildItem rel/*.msi)[0].FullName
+          Start-Process msiexec.exe -ArgumentList '/a', "`"$msi`"", '/qn', "TARGETDIR=$env:RUNNER_TEMP\zx" -Wait
+          $m = Get-ChildItem "$env:RUNNER_TEMP\zx" -Recurse -Filter model.bin | Select-Object -First 1
+          Write-Host "model: $($m.FullName) $([math]::Round($m.Length / 1MB)) MB"
+          "MODEL=$($m.DirectoryName)" >> $env:GITHUB_ENV
+      - name: 64-bit process
+        shell: pwsh
+        run: ./shell/installer/resource-check.ps1 -Dll "$pwd\dist\x64\zhuin_ffi.dll" -Model $env:MODEL -Work "$env:RUNNER_TEMP\w64"
+      - name: 32-bit process (fresh, then with fragmented address space)
+        shell: pwsh
+        run: |
+          $ps32 = "$env:WINDIR\SysWOW64\WindowsPowerShell\v1.0\powershell.exe"
+          $args32 = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'shell/installer/resource-check.ps1',
+                    '-Dll', "$pwd\dist\x86\zhuin_ffi.dll", '-Model', $env:MODEL, '-Work', "$env:RUNNER_TEMP\w32"
+          & $ps32 @args32
+          Write-Host "exit code $LASTEXITCODE"
+          foreach ($mb in 1200, 900, 760, 600, 400) {
+            & $ps32 @args32 -Fragment -FreeMB $mb
+            Write-Host "exit code $LASTEXITCODE (largest free block about $mb MB)"
+          }
+          exit 0
+
   # MSI built on Linux with wixl (same layout as Zhuin.wxs), then installed and tested on Windows.
   wixl-msi:
     needs: build
