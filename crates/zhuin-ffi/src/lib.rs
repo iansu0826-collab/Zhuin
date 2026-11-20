@@ -1125,4 +1125,86 @@ mod tests {
             zhuin_close(e);
         }
     }
+
+    /// Every entry point with null pointers, out-of-range indexes, invalid key codes and invalid
+    /// UTF-8: the IME passes whatever Windows gives it, and a panic or a crash here would take the
+    /// host program down.
+    #[test]
+    fn hostile_arguments_do_not_crash() {
+        let null_s: *mut ZhuinSession = std::ptr::null_mut();
+        let null_e: *mut ZhuinEngine = std::ptr::null_mut();
+        let bad = [0xFFu8, 0xFE, 0x00];
+        let bad = bad.as_ptr() as *const c_char;
+        unsafe {
+            assert!(zhuin_open(std::ptr::null(), std::ptr::null()).is_null());
+            assert!(zhuin_open(bad, bad).is_null());
+            zhuin_close(null_e);
+            assert!(zhuin_convert(null_e, bad, 5).is_null());
+            assert_eq!(zhuin_result_count(std::ptr::null()), 0);
+            let _ = zhuin_result_text(std::ptr::null(), 3);
+            zhuin_result_free(std::ptr::null_mut());
+            let _ = zhuin_commit(null_e, std::ptr::null(), 0);
+            let _ = zhuin_keys_pending(std::ptr::null());
+            let _ = zhuin_keys_pending(bad);
+            let _ = zhuin_reload_user_words(null_e);
+            let _ = zhuin_session_set_option(null_s, bad, 1);
+            zhuin_reset_learning(null_e, 1, 1);
+            zhuin_reload_learning(null_e);
+            zhuin_session_reload_quick_text(null_s);
+            assert!(zhuin_session_new(null_e).is_null());
+            zhuin_session_free(null_s);
+            for f in [zhuin_session_key, zhuin_session_would_handle, zhuin_session_ctrl_key, zhuin_session_would_handle_ctrl] {
+                assert_eq!(f(null_s, 'a' as u32, 0), 0);
+            }
+            zhuin_set_learning(null_e, 1);
+            zhuin_set_light_tone_lenient(null_e, 1);
+            for f in [zhuin_session_set_numbers, zhuin_session_set_assoc, zhuin_session_set_emoji, zhuin_session_set_mixed_english, zhuin_session_set_full_width] {
+                f(null_s, 1);
+            }
+            zhuin_session_set_options(null_s, bad, 99, 1, 1);
+            let _ = (zhuin_session_select_row(null_s, 0), zhuin_session_turn_page(null_s, 1), zhuin_session_candidate_menu(null_s, 0));
+            let _ = (zhuin_session_candidate_info(null_s, 0), zhuin_session_reading(null_s), zhuin_session_grid_cols(null_s));
+            let _ = (zhuin_session_toggle_grid(null_s), zhuin_session_clipboard(null_s), zhuin_session_title(null_s));
+            zhuin_session_flush(null_s);
+            zhuin_session_reset(null_s);
+            let _ = (zhuin_session_commit(null_s), zhuin_session_composing(null_s), zhuin_session_preedit(null_s));
+            let _ = (zhuin_session_cursor(null_s), zhuin_session_choosing(null_s), zhuin_session_candidate_count(null_s));
+            let _ = (zhuin_session_candidate_text(null_s, 0), zhuin_session_candidate_label(null_s, 0));
+            let _ = (zhuin_session_candidate_selected(null_s), zhuin_session_page(null_s), zhuin_session_page_count(null_s));
+
+            // A live session: invalid key codes, rows and indexes far out of range, bad strings.
+            let dir = model_dir();
+            let e = zhuin_open(dir.as_ptr(), std::ptr::null());
+            assert!(!e.is_null());
+            let s = zhuin_session_new(e);
+            zhuin_session_set_options(s, bad, 0, 1, 1);
+            zhuin_session_set_options(s, std::ptr::null(), u32::MAX, 1, 1);
+            let _ = zhuin_session_set_option(s, std::ptr::null(), 1);
+            for key in [0u32, 0x7F, 0xD800, 0xDFFF, 0x10FFFF, 0x110000, 0x1FF, 0x10D, u32::MAX, 's' as u32, 'u' as u32, '3' as u32, '`' as u32, ZHUIN_KEY_DOWN] {
+                let _ = zhuin_session_would_handle(s, key, 1);
+                let _ = zhuin_session_key(s, key, 0);
+                let _ = zhuin_session_would_handle_ctrl(s, key, 1);
+                let _ = zhuin_session_ctrl_key(s, key, 1);
+                for row in [0u32, 9, 255, u32::MAX] {
+                    let _ = zhuin_session_candidate_text(s, row);
+                    let _ = zhuin_session_candidate_label(s, row);
+                    let _ = zhuin_session_candidate_info(s, row);
+                }
+                let _ = zhuin_session_turn_page(s, i32::MAX);
+                let _ = zhuin_session_turn_page(s, i32::MIN);
+            }
+            let _ = zhuin_session_candidate_menu(s, u32::MAX);
+            let _ = zhuin_session_select_row(s, u32::MAX);
+            let _ = zhuin_session_preedit(s);
+            let r = zhuin_convert(e, bad, u32::MAX);
+            zhuin_result_free(r);
+            let r = zhuin_convert(e, c"su3cl3".as_ptr(), 3);
+            let _ = zhuin_result_text(r, u32::MAX);
+            let _ = zhuin_commit(e, r, u32::MAX);
+            zhuin_result_free(r);
+            zhuin_session_free(s);
+            zhuin_close(e);
+        }
+    }
+
 }

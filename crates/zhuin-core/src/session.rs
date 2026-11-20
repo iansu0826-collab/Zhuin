@@ -518,6 +518,42 @@ impl Session {
     }
     pub fn set_options(&mut self, opts: Options) {
         self.opts = opts;
+        // Fewer or more candidates per page: keep an open list on a page that exists, with its
+        // highlight on that page.
+        let last = self.page_count().max(1) - 1;
+        let fix = |page: &mut usize, sel: Option<&mut usize>| {
+            if *page > last {
+                *page = last;
+                if let Some(sel) = sel {
+                    *sel = 0;
+                }
+            }
+        };
+        if let Some(c) = self.choosing.as_mut() {
+            fix(&mut c.page, Some(&mut c.sel));
+        }
+        if let Some(m) = self.symbols.as_mut() {
+            fix(&mut m.page, Some(&mut m.sel));
+        }
+        if let Some(m) = self.punct_menu.as_mut() {
+            fix(&mut m.page, Some(&mut m.sel));
+        }
+        if let Some(a) = self.assoc.as_mut() {
+            fix(&mut a.page, None);
+        }
+        let n = self.page_candidates().len();
+        let sel = self.selected();
+        if n > 0 && sel != usize::MAX && sel >= n {
+            if let Some(c) = self.choosing.as_mut() {
+                c.sel = 0;
+            }
+            if let Some(m) = self.symbols.as_mut() {
+                m.sel = 0;
+            }
+            if let Some(m) = self.punct_menu.as_mut() {
+                m.sel = 0;
+            }
+        }
     }
 
     pub fn is_composing(&self) -> bool {
@@ -702,7 +738,10 @@ impl Session {
             return q.cands.iter().take(pp).enumerate().map(|(i, t)| (self.opts.select_keys[i], t.clone())).collect();
         }
         if let Some(m) = &self.cand_menu {
-            return m.actions.iter().take(pp).enumerate().map(|(i, a)| (self.opts.select_keys[i], a.label().to_string())).collect();
+            // Every action is shown (at most four), even with fewer candidates per page: the
+            // arrow keys reach all of them.
+            let n = self.opts.select_keys.len();
+            return m.actions.iter().take(n).enumerate().map(|(i, a)| (self.opts.select_keys[i], a.label().to_string())).collect();
         }
         if let Some(m) = &self.punct_menu {
             return m
