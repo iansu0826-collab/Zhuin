@@ -7,3 +7,4 @@ __pycache__/
 /dist_model/
 /zhuin-model.zip
 /Zhuin-*.msi
+/tools/newword/target/
