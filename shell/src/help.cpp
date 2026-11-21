@@ -182,7 +182,7 @@ const std::vector<HelpTopic> kTopics = {
      L"如果鍵盤清單裡沒有 Zhuin，按「加入鍵盤清單」。"},
     {kSystem, L"工作列「中／英」",
      L"工作列 中 英 圖示 指示 右鍵 選單 taskbar indicator",
-     L"左鍵：切換中文／英文。右鍵：切換中文標點、全形、簡體輸出，或開啟編輯自訂詞彙與設定；有新版本時最上面會出現下載的項目。"},
+     L"左鍵：切換中文／英文。右鍵：切換中文標點、全形、簡體輸出，或開啟編輯自訂詞彙與設定。"},
     {kSystem, L"每個程式記住中英模式",
      L"程式 記住 中英 模式 終端機 cmd powershell vscode 程式碼 預設英文 terminal editor per app",
      L"在某個程式切換中／英後，下次開啟同一個程式會沿用。終端機與程式編輯器（cmd、PowerShell、Windows Terminal、"
@@ -208,7 +208,7 @@ const std::vector<HelpTopic> kTopics = {
      L"其他已開著的程式，安裝程式會列出名稱，關閉再打開後生效。設定「關於」會顯示目前的版本。"},
     {kSystem, L"解除安裝",
      L"解除安裝 移除 刪除程式 卸載 uninstall remove",
-     L"開始功能表 Zhuin → Uninstall Zhuin、設定「關於」→ 解除安裝，或 Windows 設定 → 應用程式。"
+     L"開始功能表 Zhuin →「解除安裝 Zhuin」、設定「關於」→ 解除安裝，或 Windows 設定 → 應用程式 → Zhuin 注音輸入法。不需要關閉其他程式。"
      L"使用者資料（自訂詞彙、學習紀錄）會保留。"},
 };
 
