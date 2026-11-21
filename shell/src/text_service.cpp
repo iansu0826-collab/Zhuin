@@ -1,4 +1,5 @@
 #include "text_service.h"
+#include "trace.h"
 #include <inputscope.h>
 #include <shellapi.h>
 #include <new>
@@ -267,6 +268,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
     if (engine_.Composing()) AbortAndReset();
     field_ = Field::Normal;  // checked again with the next key
     autoClosed_ = 0;
+    Trace(L"focus %p immersive=%d", static_cast<void*>(focus), Immersive() ? 1 : 0);
     engine_.SetPrivate(false);
     CheckReload();
     if (focus && chinese_) engine_.Preload();  // the first key then finds the model loaded
@@ -408,6 +410,8 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   KeyInfo k;
   wchar_t wide = 0;
   const Act act = Decide(wp, lp, &k, &wide);
+  Trace(L"key %02x act=%d composing=%d choosing=%d", static_cast<unsigned>(wp), static_cast<int>(act), engine_.Composing() ? 1 : 0,
+        engine_.Choosing() ? 1 : 0);
   // The words typed next continue the text before the caret (it may have moved since the last
   // commit). Only when the key starts a composition, and never in a password field.
   std::wstring before;
@@ -818,6 +822,8 @@ void TextService::UpdateCandidates() {
     // Programs that draw candidates themselves (UI-less mode) ask us not to show the window.
     const bool draw = uiElement_ ? uiElement_->Update(threadMgr_, std::move(texts), static_cast<unsigned>(list.selected)) : true;
     shownList_ = list;
+    Trace(L"candidates rows=%zu draw=%d immersive=%d view=%p anchor=%ld,%ld,%ld,%ld", list.rows.size(), draw ? 1 : 0,
+          Immersive() ? 1 : 0, static_cast<void*>(viewWnd_), anchor_.left, anchor_.top, anchor_.right, anchor_.bottom);
     if (draw) {
       window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
       window_.Show(anchor_, list);

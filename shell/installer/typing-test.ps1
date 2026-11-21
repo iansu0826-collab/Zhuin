@@ -44,6 +44,7 @@ public static class T {
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, StringBuilder l);
   [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool WritePrivateProfileString(string section, string key, string value, string file);
   delegate bool EnumProc(IntPtr h, IntPtr l);
   [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc f, IntPtr l);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
@@ -135,6 +136,17 @@ New-Item -ItemType Directory -Force $userDir | Out-Null
 $shopMovie = [regex]::Unescape('\u5e97\u5f71')     # the user word
 $movie = [regex]::Unescape('\u96fb\u5f71')         # the lexicon word
 [IO.File]::AppendAllText((Join-Path $userDir 'user_words.tsv'), $shopMovie + "`t" + [regex]::Unescape('\u3109\u3127\u3122\u02cb \u3127\u3125\u02c7') + "`r`n", (New-Object Text.UTF8Encoding $false))
+# The IME's diagnostic log (zhuin-trace.log in each program's temporary folder), shown at the end.
+[void][T]::WritePrivateProfileString('Zhuin', 'Trace', '1', (Join-Path $userDir 'settings.ini'))
+function ShowTrace {
+  $logs = @(Get-Item (Join-Path $env:TEMP 'zhuin-trace.log') -ErrorAction SilentlyContinue) +
+          @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Packages\*\AC\Temp\zhuin-trace.log') -ErrorAction SilentlyContinue)
+  foreach ($l in $logs) {
+    Write-Host "--- trace: $($l.FullName)"
+    Get-Content $l.FullName -Encoding UTF8 -Tail 60 | ForEach-Object { Write-Host "  $_" }
+  }
+  if ($logs.Count -eq 0) { Write-Host '--- trace: no zhuin-trace.log found' }
+}
 
 Write-Host '--- make Zhuin the default input method'
 $p = Start-Process $Settings -ArgumentList '/default' -Wait -PassThru
@@ -326,6 +338,7 @@ Write-Host "INFO  search box: '$st'"
 Check "Start search uses the user word ($shopMovie, not $movie)" ($st -like "*$shopMovie*")
 [T]::Tap(0x1B); [T]::Tap(0x1B); [T]::Tap(0x1B)   # cancel the composition, close the search
 
+ShowTrace
 if ($fail -gt 0) {
   try { [T]::Screenshot($Shot); Write-Host "screenshot: $Shot" } catch { Write-Host "no screenshot: $_" }
 }

@@ -1,4 +1,5 @@
 #include "settings.h"
+#include "trace.h"
 #include <shlobj.h>
 #include <aclapi.h>
 #include <sddl.h>
@@ -105,6 +106,7 @@ ZhuinSettings LoadSettings() {
   s.startFullWidthEnglish = GetInt(L"StartFullWidthEnglish", 0, path) != 0;
   s.learn = GetInt(L"Learn", 1, path) != 0;
   s.appWords = GetInt(L"AppWords", 1, path) != 0;
+  TraceOn() = GetInt(L"Trace", 0, path) != 0;
   s.emoji = GetInt(L"Emoji", 1, path) != 0;
   s.mixedEnglish = GetInt(L"MixedEnglish", 1, path) != 0;
   s.fontSize = GetInt(L"FontSize", s.fontSize, path);

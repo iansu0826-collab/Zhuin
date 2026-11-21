@@ -1,5 +1,6 @@
 #include "candidate_window.h"
 #include "globals.h"
+#include "trace.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -510,6 +511,7 @@ void CandidateWindow::SetOwner(HWND owner) {
 
 void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
   if (list.rows.empty() || !EnsureWindow()) {
+    Trace(L"window: no window (rows=%zu error=%lu)", list.rows.size(), GetLastError());
     Hide();
     return;
   }
@@ -540,6 +542,8 @@ void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
     if (zoom_) DwmSetAttr(zoom_, kDwmBorderColor, &border, sizeof(border));
   }
   SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  Trace(L"window %p shown at %d,%d %dx%d visible=%d owner=%p", static_cast<void*>(hwnd_), x, y, w, h, IsWindowVisible(hwnd_) ? 1 : 0,
+        static_cast<void*>(GetWindow(hwnd_, GW_OWNER)));
   if (rt_) {
     rt_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
     rt_->Resize(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)));
@@ -710,6 +714,8 @@ void CandidateWindow::ShowGdi(const RECT& anchor) {
     if (y + h > mi.rcWork.bottom) y = anchor.top - h - 2;
   }
   SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  Trace(L"window %p shown at %d,%d %dx%d visible=%d owner=%p", static_cast<void*>(hwnd_), x, y, w, h, IsWindowVisible(hwnd_) ? 1 : 0,
+        static_cast<void*>(GetWindow(hwnd_, GW_OWNER)));
   InvalidateRect(hwnd_, nullptr, FALSE);
 }
 

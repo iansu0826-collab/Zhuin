@@ -1,4 +1,5 @@
 #include "ui_element.h"
+#include "trace.h"
 #include <new>
 
 namespace {
@@ -140,7 +141,9 @@ bool CandidateUIElement::Update(ITfThreadMgr* tm, std::vector<std::wstring> rows
     tm->GetFocus(&dim_);
     BOOL show = TRUE;
     DWORD id = 0;
-    if (SUCCEEDED(mgr->BeginUIElement(this, &show, &id))) {
+    HRESULT hr = mgr->BeginUIElement(this, &show, &id);
+    Trace(L"BeginUIElement hr=%08lx show=%d", static_cast<unsigned long>(hr), show ? 1 : 0);
+    if (SUCCEEDED(hr)) {
       active_ = true;
       id_ = id;
       drawn_ = show != FALSE;
