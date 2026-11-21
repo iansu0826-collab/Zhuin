@@ -500,6 +500,14 @@ unsigned CandidateWindow::DpiAt(POINT pt) const {
   return dpi ? dpi : 96;
 }
 
+void CandidateWindow::SetOwner(HWND owner) {
+  if (owner) owner = GetAncestor(owner, GA_ROOT);  // an owner must be a top-level window
+  for (HWND w : {hwnd_, zoom_}) {
+    if (w && reinterpret_cast<HWND>(GetWindowLongPtrW(w, GWLP_HWNDPARENT)) != owner)
+      SetWindowLongPtrW(w, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner));
+  }
+}
+
 void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
   if (list.rows.empty() || !EnsureWindow()) {
     Hide();

@@ -134,4 +134,6 @@ class TextService : public ITfTextInputProcessorEx,
   bool shiftAlone_ = false;
   bool asyncEdit_ = false;  // edit sessions requested outside key events must be asynchronous
   RECT anchor_ = {};
+  HWND viewWnd_ = nullptr;  // the document's window (owner of the candidate window in immersive mode)
+  bool Immersive();         // Start search, Store apps: TF_TMF_IMMERSIVEMODE
 };

@@ -1,14 +1,85 @@
 #include "settings.h"
 #include <shlobj.h>
+#include <aclapi.h>
+#include <sddl.h>
+#include <userenv.h>
+
+bool InAppContainer() {
+  static const bool sandboxed = [] {
+    DWORD is = 0, len = 0;
+    return GetTokenInformation(GetCurrentProcessToken(), TokenIsAppContainer, &is, sizeof(is), &len) && is != 0;
+  }();
+  return sandboxed;
+}
 
 std::wstring UserDataDir() {
   wchar_t appdata[MAX_PATH];
   std::wstring dir;
+  if (InAppContainer()) {
+    // Sandboxed programs (Start search, Store apps): the user's real folder, which the known-folder
+    // functions may redirect into the app's own storage. Read-only here (see ShareWithSandboxedApps).
+    static const std::wstring real = [] {
+      wchar_t profile[MAX_PATH];
+      DWORD n = MAX_PATH;
+      if (GetUserProfileDirectoryW(GetCurrentProcessToken(), profile, &n)) return std::wstring(profile) + L"\\AppData\\Roaming\\Zhuin";
+      wchar_t p[MAX_PATH];
+      return SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, p)) ? std::wstring(p) + L"\\Zhuin" : std::wstring();
+    }();
+    return real;
+  }
   if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appdata))) {
     dir = std::wstring(appdata) + L"\\Zhuin";
     CreateDirectoryW(dir.c_str(), nullptr);
   }
   return dir;
+}
+
+void ShareWithSandboxedApps(bool on) {
+  if (InAppContainer()) return;  // only the user's own programs may change this
+  // ALL APPLICATION PACKAGES and ALL RESTRICTED APPLICATION PACKAGES: read only, and only the
+  // settings and the user words (not the learning files or the quick text).
+  static const wchar_t* const kSids[] = {L"S-1-15-2-1", L"S-1-15-2-2"};
+  for (const std::wstring& path : {SettingsPath(), UserWordsPath()}) {
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd) !=
+        ERROR_SUCCESS)
+      continue;
+    // Already as wanted? (an explicit allow ACE for the first SID)
+    bool has = false;
+    PSID first = nullptr;
+    ConvertStringSidToSidW(kSids[0], &first);
+    for (DWORD i = 0; dacl && first && i < dacl->AceCount; ++i) {
+      ACCESS_ALLOWED_ACE* ace = nullptr;
+      if (GetAce(dacl, i, reinterpret_cast<void**>(&ace)) && ace->Header.AceType == ACCESS_ALLOWED_ACE_TYPE &&
+          !(ace->Header.AceFlags & INHERITED_ACE) && EqualSid(&ace->SidStart, first))
+        has = true;
+    }
+    if (first) LocalFree(first);
+    if (has != on) {
+      EXPLICIT_ACCESSW ea[2] = {};
+      PSID sids[2] = {};
+      for (int k = 0; k < 2; ++k) {
+        ConvertStringSidToSidW(kSids[k], &sids[k]);
+        ea[k].grfAccessPermissions = FILE_GENERIC_READ;
+        ea[k].grfAccessMode = on ? GRANT_ACCESS : REVOKE_ACCESS;
+        ea[k].grfInheritance = NO_INHERITANCE;
+        ea[k].Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        ea[k].Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+        ea[k].Trustee.ptstrName = static_cast<LPWSTR>(sids[k]);
+      }
+      PACL updated = nullptr;
+      if (sids[0] && sids[1] && SetEntriesInAclW(2, ea, dacl, &updated) == ERROR_SUCCESS) {
+        SetNamedSecurityInfoW(const_cast<LPWSTR>(path.c_str()), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
+                              updated, nullptr);
+        LocalFree(updated);
+      }
+      for (PSID s : sids)
+        if (s) LocalFree(s);
+    }
+    LocalFree(sd);
+  }
 }
 
 std::wstring SettingsPath() { return UserDataDir() + L"\\settings.ini"; }
@@ -33,6 +104,7 @@ ZhuinSettings LoadSettings() {
   s.startFullWidth = GetInt(L"StartFullWidth", 1, path) != 0;
   s.startFullWidthEnglish = GetInt(L"StartFullWidthEnglish", 0, path) != 0;
   s.learn = GetInt(L"Learn", 1, path) != 0;
+  s.appWords = GetInt(L"AppWords", 1, path) != 0;
   s.emoji = GetInt(L"Emoji", 1, path) != 0;
   s.mixedEnglish = GetInt(L"MixedEnglish", 1, path) != 0;
   s.fontSize = GetInt(L"FontSize", s.fontSize, path);
@@ -79,6 +151,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"StartFullWidth", s.startFullWidth);
   putInt(L"StartFullWidthEnglish", s.startFullWidthEnglish);
   putInt(L"Learn", s.learn);
+  putInt(L"AppWords", s.appWords);
   putInt(L"Emoji", s.emoji);
   putInt(L"MixedEnglish", s.mixedEnglish);
   putInt(L"FontSize", s.fontSize);

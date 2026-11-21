@@ -61,6 +61,10 @@ class CandidateWindow {
   // `anchor` is the composition rectangle in screen coordinates.
   void Show(const RECT& anchor, const CandidateList& list);
   void Hide();
+  // Immersive programs (Start search, Store apps) draw in a band above ordinary topmost windows;
+  // a popup appears there only when it is owned by the program's window (as in Microsoft's
+  // sample IME). nullptr: no owner, as for desktop programs.
+  void SetOwner(HWND owner);
 
   // Draw a sample page into another render target at (x, y) DIPs, e.g. the settings preview.
   // Returns the size it takes in DIPs (call with rt == nullptr to measure only).

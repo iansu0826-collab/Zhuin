@@ -12,7 +12,8 @@ param(
   [Parameter(Mandatory)] [string] $Settings,
   [string] $Keys = 'rup wu0 wu0 fu4cp3cl3',
   [string] $Expect = ([regex]::Unescape('\u4eca\u5929\u5929\u6c23\u5f88\u597d')),  # jin tian tian qi hen hao (escaped: PS 5.1 reads ANSI)
-  [string] $Shot = (Join-Path $env:RUNNER_TEMP 'typing-test.png')
+  [string] $Shot = (Join-Path $env:RUNNER_TEMP 'typing-test.png'),
+  [string] $Out = ''   # folder for the Start search screenshots (search-*.png)
 )
 $ErrorActionPreference = 'Stop'
 $fail = 0
@@ -127,6 +128,14 @@ public static class T {
 }
 "@
 
+# A user word for the Start search test (dian4 ying3 written with another first character), against the sample model's usual word.
+# Written before Notepad runs: the IME in an ordinary program lets sandboxed programs read it.
+$userDir = Join-Path $env:APPDATA 'Zhuin'
+New-Item -ItemType Directory -Force $userDir | Out-Null
+$shopMovie = [regex]::Unescape('\u5e97\u5f71')     # the user word
+$movie = [regex]::Unescape('\u96fb\u5f71')         # the lexicon word
+[IO.File]::AppendAllText((Join-Path $userDir 'user_words.tsv'), $shopMovie + "`t" + [regex]::Unescape('\u3109\u3127\u3122\u02cb \u3127\u3125\u02c7') + "`r`n", (New-Object Text.UTF8Encoding $false))
+
 Write-Host '--- make Zhuin the default input method'
 $p = Start-Process $Settings -ArgumentList '/default' -Wait -PassThru
 Check "zhuin_settings /default ($($p.ExitCode))" ($p.ExitCode -eq 0)
@@ -225,6 +234,72 @@ Check 'cancelling a reconversion keeps the text' ($t3 -eq $Expect)
 [T]::Tap(0x0D)
 $t4 = WpfText
 Check 'after the cancel, Enter reaches the text box again' ($t4 -eq "$Expect`r`n" -or $t4 -eq "$Expect`n")
+
+Write-Host '--- Start search (Win+S): the user word, and the candidate list'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class S {
+  delegate bool EnumProc(IntPtr h, IntPtr l);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr l);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+  [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr h, uint cmd);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+  [StructLayout(LayoutKind.Sequential)] public struct R { public int L, T, Rt, B; }
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out R r);
+  // Zhuin candidate windows: "pid visible owner-class rect" for each.
+  public static List<string> Candidates() {
+    var o = new List<string>();
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      var c = new StringBuilder(64); GetClassName(h, c, 64);
+      if (c.ToString() != "ZhuinCandidateWindow") return true;
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      IntPtr owner = GetWindow(h, 4);  // GW_OWNER
+      var oc = new StringBuilder(64); if (owner != IntPtr.Zero) GetClassName(owner, oc, 64);
+      R r; GetWindowRect(h, out r);
+      o.Add(pid + " visible=" + IsWindowVisible(h) + " owner=" + oc + " rect=" + r.L + "," + r.T + "," + r.Rt + "," + r.B);
+      return true;
+    }, IntPtr.Zero);
+    return o;
+  }
+}
+"@
+function SearchText {
+  try {
+    $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+    $vp = $null
+    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$vp)) { return $vp.Current.Value }
+    return $el.Current.Name
+  } catch { return "(UI Automation: $_)" }
+}
+function SearchShot($name) { if ($Out) { New-Item -ItemType Directory -Force $Out | Out-Null; [T]::Screenshot((Join-Path $Out "search-$name.png")) } }
+[T]::Chord([uint16[]](0x5B), 0x53)   # Win+S
+Start-Sleep -Seconds 4
+$host2proc = Get-Process SearchHost, SearchApp -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+if (-not $host2proc) { $host2proc = Get-Process SearchHost, SearchApp -ErrorAction SilentlyContinue | Select-Object -First 1 }
+Write-Host "INFO  search process: $($host2proc.ProcessName) $($host2proc.Id)"
+$searchMods = @(try { $host2proc.Modules | Where-Object { $_.ModuleName -like 'zhuin_*' } | ForEach-Object { $_.ModuleName } } catch { })
+[T]::Type('2u04u/3')
+Start-Sleep -Seconds 2
+Write-Host "INFO  Zhuin modules in the search process: $($searchMods -join ', ')"
+SearchShot '1-typed'
+[T]::Tap(0x28)   # Down: the candidate list
+Start-Sleep -Seconds 1
+$cands = [S]::Candidates()
+$cands | ForEach-Object { Write-Host "INFO  candidate window: $_" }
+SearchShot '2-candidates'
+Check 'a candidate window is shown in Start search' (@($cands | Where-Object { $_ -match 'visible=True' -and $_ -match "^$($host2proc.Id) " }).Count -ge 1)
+[T]::Tap(0x1B)   # close the list
+Start-Sleep -Milliseconds 500
+# The composition is in the search box already (no Enter: in Start search it opens the first result).
+$st = SearchText
+Write-Host "INFO  search box: '$st'"
+Check "Start search uses the user word ($shopMovie, not $movie)" ($st -like "*$shopMovie*")
+[T]::Tap(0x1B); [T]::Tap(0x1B); [T]::Tap(0x1B)   # cancel the composition, close the search
 
 if ($fail -gt 0) {
   try { [T]::Screenshot($Shot); Write-Host "screenshot: $Shot" } catch { Write-Host "no screenshot: $_" }

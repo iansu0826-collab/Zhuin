@@ -541,6 +541,7 @@ void PlaceEdits() {
 }
 
 void Save(HWND hwnd) {
+  ShareWithSandboxedApps(g_ui->Settings().appWords);
   if (!SaveSettings(g_ui->Settings())) MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);
   ApplyTheme(hwnd);
   ApplyBackdrop(hwnd);
@@ -561,6 +562,7 @@ std::wstring EditText(HWND e) {
 
 void ReloadWordsAndStats() {
   g_ui->SetWords(LoadUserWords());
+  ShareWithSandboxedApps(g_ui->Settings().appWords);  // the list may have been rewritten
   size_t picks = 0, sentences = 0;
   LearningStats(&picks, &sentences);
   g_ui->SetLearningStats(picks, sentences);

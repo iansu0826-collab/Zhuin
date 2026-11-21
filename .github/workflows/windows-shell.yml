@@ -71,6 +71,13 @@ jobs:
         continue-on-error: true   # still publish the screenshots when a page check fails
         shell: powershell         # Windows PowerShell: Add-Type with the .NET Framework references
         run: ./shell/installer/installer-screens.ps1 -Msi dist/Zhuin-sample-model.msi -NextMsi build/Zhuin-sample-model-next.msi -Out dist/preview
+      - name: Real typing (Notepad, WPF text box, Start search) with the installed IME
+        shell: powershell
+        run: |
+          $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$pwd\dist\Zhuin-sample-model.msi`"", '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "msiexec $($p.ExitCode)" }
+          $tip = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\CLSID\{6365A6CA-0250-43D3-9E36-62347A588B14}\InprocServer32').'(default)'
+          ./shell/installer/typing-test.ps1 -Settings "$(Split-Path $tip)\zhuin_settings.exe" -Out dist/preview -Shot dist/preview/typing-failed.png
       - name: Developer tools (dumpbin)
         uses: ilammy/msvc-dev-cmd@v1
       - name: Show DLL dependencies (must be system DLLs only)
@@ -87,7 +94,7 @@ jobs:
           name: zhuin-windows
           path: dist
       - name: Publish binaries to the windows-build branch (so MSIs can also be built on Linux)
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && !cancelled()   # also after a failed test: its screenshots
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'windows-build'
@@ -103,34 +110,6 @@ jobs:
           git add -A
           git commit -q -m "Windows binaries for $env:GITHUB_SHA"
           git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" windows-build
-
-  # Real typing: install the MSI, make Zhuin the default input method, press keys in Notepad and
-  # read back what it received.
-  typing:
-    needs: build
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with:
-          name: zhuin-windows
-          path: dist
-      - name: Install
-        shell: pwsh
-        run: |
-          $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$pwd\dist\Zhuin-sample-model.msi`"", '/qn', '/norestart' -Wait -PassThru
-          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "msiexec $($p.ExitCode)" }
-          $tip = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\CLSID\{6365A6CA-0250-43D3-9E36-62347A588B14}\InprocServer32').'(default)'
-          "SETTINGS=$(Split-Path $tip)\zhuin_settings.exe" >> $env:GITHUB_ENV
-      - name: Type into Notepad
-        shell: powershell
-        run: ./shell/installer/typing-test.ps1 -Settings $env:SETTINGS
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: typing-test-screenshot
-          path: ${{ runner.temp }}/typing-test.png
-          retention-days: 7
 
   # Memory, address space and key latency of the engine with the real model (the parts on the
   # msi-download branch, which the next release packages), in a 64-bit and a 32-bit process;

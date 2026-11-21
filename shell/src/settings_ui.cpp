@@ -435,6 +435,9 @@ void SettingsUI::BuildPages() {
   }
   words.push_back(header(L"學習紀錄"));
   words.push_back(toggle(L"根據選字調整候選順序", L"記住你選過的字詞，下次優先顯示", &ZhuinSettings::learn));
+  words.push_back(toggle(L"在開始搜尋與市集 App 使用自訂詞彙",
+                         L"讓 Win＋S 搜尋等沙盒程式讀取自訂詞彙與設定（只能讀取；學習紀錄與快捷文字不分享）",
+                         &ZhuinSettings::appWords));
   words.push_back(button(L"選字紀錄", L"記住 " + std::to_wstring(learnedPicks_) + L" 個選過的字詞，以及單字的預設選擇",
                          L"清除", Action::ClearPicks));
   words.push_back(button(L"整句學習", L"" + std::to_wstring(learnedSentences_) + L" 筆詞語接續的紀錄（例如「這個」常接「問題」）",

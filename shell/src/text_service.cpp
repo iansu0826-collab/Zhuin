@@ -161,7 +161,10 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   if (uiElement_) {
     CandidateUIElement::Callbacks cb;
     cb.show = [this](bool on) {
-      if (on && engine_.Choosing()) window_.Show(anchor_, shownList_);
+      if (on && engine_.Choosing()) {
+        window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
+        window_.Show(anchor_, shownList_);
+      }
       else window_.Hide();
     };
     cb.pick = [this](int row) { OnPick(row); };
@@ -628,11 +631,14 @@ void TextService::CheckReload() {
     if (picks || sentences) engine_.ResetLearning(picks, sentences);
     resetPicks_ = settings_.resetPicks;
     resetSentences_ = settings_.resetSentences;
+    ShareWithSandboxedApps(settings_.appWords);
   }
   unsigned long long wt = FileStamp(UserWordsPath());
   if (wt != wordsStamp_) {
     wordsStamp_ = wt;
     engine_.ReloadUserWords();
+    // A rewritten list (a word added from the candidate menu) loses the sharing: set it again.
+    ShareWithSandboxedApps(settings_.appWords);
   }
   unsigned long long qt = FileStamp(QuickTextPath());
   if (qt != quickStamp_) {
@@ -703,11 +709,24 @@ void TextService::UpdateCandidates() {
     // Programs that draw candidates themselves (UI-less mode) ask us not to show the window.
     const bool draw = uiElement_ ? uiElement_->Update(threadMgr_, std::move(texts), static_cast<unsigned>(list.selected)) : true;
     shownList_ = list;
-    if (draw) window_.Show(anchor_, list);
+    if (draw) {
+      window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
+      window_.Show(anchor_, list);
+    }
     else window_.Hide();
   } else {
     HideCandidates();
   }
+}
+
+bool TextService::Immersive() {
+  ITfThreadMgrEx* ex = nullptr;
+  DWORD flags = 0;
+  if (threadMgr_ && SUCCEEDED(threadMgr_->QueryInterface(IID_ITfThreadMgrEx, reinterpret_cast<void**>(&ex))) && ex) {
+    ex->GetActiveFlags(&flags);
+    ex->Release();
+  }
+  return (flags & TF_TMF_IMMERSIVEMODE) != 0;
 }
 
 void TextService::HideCandidates() {
@@ -885,6 +904,8 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
       RECT rc = {};
       BOOL clipped = FALSE;
       if (SUCCEEDED(view->GetTextExt(ec, range, &rc, &clipped))) anchor_ = rc;
+      HWND w = nullptr;
+      if (SUCCEEDED(view->GetWnd(&w))) viewWnd_ = w;
       view->Release();
     }
   }

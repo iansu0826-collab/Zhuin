@@ -12,6 +12,7 @@ struct ZhuinSettings {
   bool chinesePunct = true;                // full-width Chinese punctuation
   bool startChinese = true;                // start in Chinese mode
   bool learn = true;                       // reorder candidates by the user's choices (learning)
+  bool appWords = true;                    // Start search and Store apps may read the user words (ShareWithSandboxedApps)
   bool emoji = true;                       // emoji in the candidate list
   bool mixedEnglish = true;                // letters that cannot be Bopomofo become English
   bool startFullWidth = true;              // Chinese mode starts full-width (punctuation and symbols)
@@ -76,7 +77,13 @@ bool HasUserData(const std::wstring& folder);
 // or space and its Bopomofo / Dachen keys). Words already in the list are skipped.
 bool ImportWordList(const std::wstring& file, int* added, int* skipped, std::wstring* error);
 
-std::wstring UserDataDir();    // %APPDATA%\Zhuin (created if missing)
+std::wstring UserDataDir();    // %APPDATA%\Zhuin (created if missing; in a sandboxed program the user's real folder)
+// Running in a sandboxed program (AppContainer: Start search, Windows Settings, Store apps).
+bool InAppContainer();
+// Let sandboxed programs read settings.ini and user_words.tsv (read only; not the learning files
+// or the quick text), so the user words apply in Start search too; `on` = false takes it back.
+// Does nothing when called from a sandboxed program.
+void ShareWithSandboxedApps(bool on);
 std::wstring QuickTextPath();  // %APPDATA%\Zhuin\quick_text.tsv
 std::wstring SettingsPath();
 std::wstring UserWordsPath();  // %APPDATA%\Zhuin\user_words.tsv
