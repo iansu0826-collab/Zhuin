@@ -391,6 +391,9 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, B
   KeyInfo k;
   wchar_t w = 0;
   *eaten = (wp != VK_SHIFT && Decide(wp, lp, &k, &w) != Act::None) ? TRUE : FALSE;
+  // Programs with their own TSF key handling (WPF, XAML, Start search) only pass on keys that
+  // were eaten here, so a lone Shift is watched in the test calls too (OnTestKeyUp).
+  shiftAlone_ = (wp == VK_SHIFT);
   return S_OK;
 }
 
@@ -476,14 +479,18 @@ STDMETHODIMP TextService::OnPreservedKey(ITfContext* ctx, REFGUID guid, BOOL* ea
   return S_OK;
 }
 
-STDMETHODIMP TextService::OnTestKeyUp(ITfContext*, WPARAM, LPARAM, BOOL* eaten) {
+STDMETHODIMP TextService::OnTestKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
   if (eaten) *eaten = FALSE;
+  if (wp == VK_SHIFT && shiftAlone_ && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU)) {
+    shiftAlone_ = false;  // a lone Shift tap toggles Chinese / English (once: OnKeyUp may follow)
+    ToggleChinese();
+  }
   return S_OK;
 }
 
 STDMETHODIMP TextService::OnKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
   if (eaten) *eaten = FALSE;
-  if (wp == VK_SHIFT && shiftAlone_) {
+  if (wp == VK_SHIFT && shiftAlone_ && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU)) {
     shiftAlone_ = false;  // a lone Shift tap toggles Chinese / English
     ToggleChinese();
   }

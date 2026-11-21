@@ -120,6 +120,7 @@ class CandidateWindow {
 
   HWND hwnd_ = nullptr;
   HWND zoom_ = nullptr;
+  HWND owner_ = nullptr;  // SetOwner: applied when the windows exist
   int fontPt_ = 14;
   Style style_;
   bool dwmCorners_ = false;  // Windows 11 draws rounded corners and the border

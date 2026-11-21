@@ -333,10 +333,32 @@ Write-Host "INFO  Zhuin modules in the search process: $($searchMods -join ', ')
 SearchShot '1-typed'
 [T]::Tap(0x28)   # Down: the candidate list
 Start-Sleep -Seconds 1
-$cands = [S]::Candidates()
+$cands = [S]::Candidates()   # desktop programs' windows only: EnumWindows skips immersive ones
 $cands | ForEach-Object { Write-Host "INFO  candidate window: $_" }
 SearchShot '2-candidates'
-Check 'a candidate window is shown in Start search' (@($cands | Where-Object { $_ -match 'visible=True' -and $_ -match "^$($host2proc.Id) " }).Count -ge 1)
+# Where the IME showed the list (its log), and whether it is on the screen there: the screenshots
+# before and after Down differ in that rectangle (a list hidden behind the search panel does not).
+$shown = $null
+$searchLog = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Packages\*\AC\Temp\zhuin-trace.log') -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($searchLog) { $shown = Get-Content $searchLog.FullName -Encoding UTF8 | Where-Object { $_ -match "SearchHost\.exe .* shown at" } | Select-Object -Last 1 }
+Write-Host "INFO  search candidate window (IME log): $shown"
+$onScreen = $false
+if ($Out -and $shown -match 'shown at (-?\d+),(-?\d+) (\d+)x(\d+)') {
+  Add-Type -AssemblyName System.Drawing
+  $x0 = [int]$Matches[1]; $y0 = [int]$Matches[2]; $w = [int]$Matches[3]; $h = [int]$Matches[4]
+  $a = New-Object System.Drawing.Bitmap (Join-Path $Out 'search-1-typed.png')
+  $b = New-Object System.Drawing.Bitmap (Join-Path $Out 'search-2-candidates.png')
+  $n = 0; $d = 0
+  for ($y = [Math]::Max(0, $y0); $y -lt [Math]::Min($a.Height, $y0 + $h); $y += 3) {
+    for ($x = [Math]::Max(0, $x0); $x -lt [Math]::Min($a.Width, $x0 + $w); $x += 3) {
+      $n++; if ($a.GetPixel($x, $y).ToArgb() -ne $b.GetPixel($x, $y).ToArgb()) { $d++ }
+    }
+  }
+  $a.Dispose(); $b.Dispose()
+  Write-Host "INFO  pixels changed where the list is: $d of $n"
+  $onScreen = $n -gt 0 -and $d -gt $n * 0.2
+}
+Check 'a candidate window is shown in Start search (on the screen)' $onScreen
 [T]::Tap(0x1B)   # close the list
 Start-Sleep -Milliseconds 500
 # The composition is in the search box already (no Enter: in Start search it opens the first result).

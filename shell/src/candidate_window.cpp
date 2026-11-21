@@ -126,15 +126,17 @@ bool CandidateWindow::EnsureWindow() {
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return false;
     g_classRegistered = true;
   }
+  // Owned by the program's window in immersive mode (Start search): such programs draw in a
+  // band above ordinary topmost windows, and an owned window is shown with its owner.
   hwnd_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kClass, L"", WS_POPUP, 0, 0, 10, 10,
-                          nullptr, nullptr, g_hInst, this);
+                          owner_, nullptr, g_hInst, this);
   if (!hwnd_) return false;
   SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
   // Windows 11: rounded corners with a DWM-drawn border. Earlier versions draw our own border.
   dwmCorners_ = SUCCEEDED(DwmSetAttr(hwnd_, kDwmCornerPreference, &kDwmRound, sizeof(kDwmRound)));
   // The enlarged glyph: never takes the mouse (WS_EX_TRANSPARENT) or the focus.
   zoom_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, kZoomClass, L"",
-                          WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, g_hInst, this);
+                          WS_POPUP, 0, 0, 10, 10, owner_, nullptr, g_hInst, this);
   if (zoom_) {
     SetWindowLongPtrW(zoom_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     DwmSetAttr(zoom_, kDwmCornerPreference, &kDwmRound, sizeof(kDwmRound));
@@ -503,6 +505,7 @@ unsigned CandidateWindow::DpiAt(POINT pt) const {
 
 void CandidateWindow::SetOwner(HWND owner) {
   if (owner) owner = GetAncestor(owner, GA_ROOT);  // an owner must be a top-level window
+  owner_ = owner;  // also for windows created later (EnsureWindow)
   for (HWND w : {hwnd_, zoom_}) {
     if (w && reinterpret_cast<HWND>(GetWindowLongPtrW(w, GWLP_HWNDPARENT)) != owner)
       SetWindowLongPtrW(w, GWLP_HWNDPARENT, reinterpret_cast<LONG_PTR>(owner));
