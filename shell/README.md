@@ -26,6 +26,10 @@
 - **引擎**：`EngineHost` 以 `LoadLibrary` 載入 `zhuin_ffi.dll`，每個程式共用一份引擎（模型、詞庫、學習），每個執行緒的文字服務各有一個輸入工作階段，所有呼叫以同一把鎖依序執行；文件取得焦點時在背景載入，之後保留到程式結束（學習紀錄每次送出就寫入檔案）。
 - **候選視窗**：Direct2D／DirectWrite 自繪的彈出視窗；另實作 `ITfCandidateListUIElementBehavior`（UI-less）。
 - **設定**：設定程式寫 `%APPDATA%\Zhuin\settings.ini`，文字服務在下一個按鍵時比對檔案時間後重新載入。
+- **單按 Shift**：WPF、XAML（開始搜尋）等自行處理 TSF 按鍵的程式只轉送測試時吃下的按鍵，所以在 `OnTestKeyDown`／`OnTestKeyUp` 也判斷單按 Shift（只切換一次）。
+- **開始搜尋（沉浸式模式）**：`TF_TMF_IMMERSIVEMODE` 時候選視窗建立時就以文件視窗（`ITfContextView::GetWnd` 的最上層視窗）為擁有者，否則會畫在搜尋面板後面；沙盒程式由 `GetUserProfileDirectoryW` 找到使用者資料夾，`settings.ini` 與 `user_words.tsv` 開放唯讀給 App 容器。
+- **英數模式括號配對**：以 `InsertTextAtSelection` 插入一對並把游標移到中間；IMM32 程式（`TS_SS_TRANSITORY`）不配對。
+- **診斷記錄**：在 `settings.ini` 的 `[Zhuin]` 加上 `Trace=1`，每個程式會把焦點、按鍵、候選視窗位置寫到自己暫存資料夾的 `zhuin-trace.log`（沙盒程式為 `%LOCALAPPDATA%\Packages\<套件>\AC\Temp`）。預設關閉。
 
 ## 建置與安裝
 
