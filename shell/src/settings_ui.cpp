@@ -540,10 +540,8 @@ void SettingsUI::Layout() {
       continue;
     }
     float h = it.desc.empty() ? cardPlain : cardDesc;
-    if (it.kind == Kind::Info) {
-      const int lines = 1 + static_cast<int>(std::count(it.desc.begin(), it.desc.end(), L'\n'));
-      h = 26 + lineBody + lineSmall * lines;
-    }
+    // Long descriptions wrap (the quick start page has whole sentences).
+    if (it.kind == Kind::Info) h = 26 + lineBody + MeasureWrapped(it.desc, wrapFmt_, (x1 - 20) - (x0 + 20));
     if (it.kind == Kind::Form) h = cardDesc + controlH + 12;
     if (it.kind == Kind::Search) h = controlH + 28;
     if (it.kind == Kind::Help) h = 14 + lineBody + 6 + MeasureWrapped(it.desc, wrapFmt_, (x1 - 20) - (x0 + 20)) + 16;
@@ -726,15 +724,10 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
     }
     if (it.kind == Kind::Info) {
       text(it.title, bodyFmt_, {tx, c.top + 12, c.right - 20, c.top + 12 + lineBody}, p.text);
-      size_t start = 0;
-      float ly2 = c.top + 12 + lineBody;
-      while (start <= it.desc.size()) {
-        size_t end = it.desc.find(L'\n', start);
-        if (end == std::wstring::npos) end = it.desc.size();
-        text(it.desc.substr(start, end - start), smallFmt_, {tx, ly2, c.right - 20, ly2 + lineSmall}, p.sub);
-        ly2 += lineSmall;
-        start = end + 1;
-      }
+      brush->SetColor(Color(p.sub, 1.0f));
+      rt->DrawText(it.desc.c_str(), static_cast<UINT32>(it.desc.size()), wrapFmt_,
+                   D2D1::RectF(tx, c.top + 12 + lineBody, c.right - 20, c.bottom), brush,
+                   static_cast<D2D1_DRAW_TEXT_OPTIONS>(0x4 /*colour font*/));
       continue;
     }
     if (it.desc.empty()) {
