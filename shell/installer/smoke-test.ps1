@@ -112,6 +112,17 @@ Start-Sleep -Seconds 600
   $engineOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'engine-check.ps1') -Dest $dest -UserFile (Join-Path $env:RUNNER_TEMP 'zhuin-user2.tsv') 2>&1
   $engineOut | ForEach-Object { Write-Host $_ }
   Check 'engine checks after the upgrade' ($LASTEXITCODE -eq 0)
+
+  Write-Host '--- after the upgrade: which programs would be restarted (dry run, nothing is closed)'
+  $plan = Join-Path $env:RUNNER_TEMP 'restart-plan.txt'
+  Remove-Item $plan -ErrorAction SilentlyContinue
+  $p = Start-Process "$dest\x64\zhuin_settings.exe" -ArgumentList '/after-install', "`"$root\.`"", "`"$dest\.`"", '/dry-run', "`"$plan`"" -Wait -PassThru
+  Check "after-install dry run exit code ($($p.ExitCode))" ($p.ExitCode -eq 0)
+  $rows = @(if (Test-Path $plan) { Get-Content $plan -Encoding UTF8 | Where-Object { $_ } | ForEach-Object { $f = $_ -split "`t"; [pscustomobject]@{ Kind = $f[0]; Name = $f[1]; Path = $f[2] } } })
+  $rows | ForEach-Object { Write-Host "      $($_.Kind)  $($_.Name)  $($_.Path)" }
+  Check 'the program holding the old DLL is listed' (@($rows | Where-Object { $_.Path -like '*pwsh.exe' -and $_.Kind -ne 'skip' }).Count -ge 1)
+  Check 'never restarts File Explorer or a Windows component' (@($rows | Where-Object { $_.Kind -eq 'restart' -and ($_.Path -like "$env:WINDIR\*" -or $_.Path -like '*explorer.exe') }).Count -eq 0)
+  Check 'never restarts the installer' (@($rows | Where-Object { $_.Kind -ne 'skip' -and $_.Path -like '*msiexec.exe' }).Count -eq 0)
   Stop-Process -Id $hold.Id -Force -ErrorAction SilentlyContinue
   $msi = $up
 }

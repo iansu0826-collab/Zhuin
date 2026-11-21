@@ -21,20 +21,17 @@
       <TextStyle Id="WixUI_Font_Title" FaceName="Microsoft JhengHei UI" Size="9" Bold="yes" />
       <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
       <DialogRef Id="ErrorDlg" />
-      <DialogRef Id="FatalError" />
       <DialogRef Id="FilesInUse" />
       <DialogRef Id="MsiRMFilesInUse" />
       <DialogRef Id="PrepareDlg" />
       <DialogRef Id="ProgressDlg" />
       <DialogRef Id="ResumeDlg" />
       <DialogRef Id="UserExit" />
-      <DialogRef Id="WelcomeDlg" />
       <DialogRef Id="MaintenanceWelcomeDlg" />
       <DialogRef Id="MaintenanceTypeDlg" />
       <DialogRef Id="VerifyReadyDlg" />
       <DialogRef Id="ExitDialog" />
-      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
-      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="1" Condition="NOT Installed OR PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ZhuinWelcomeDlg" Order="1" Condition="NOT Installed OR PATCH" />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
       <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
@@ -47,6 +44,44 @@
       <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="AfterInstall" Order="2"
                Condition="NOT WIXUI_EXITDIALOGOPTIONALCHECKBOX AND NOT Installed" />
       <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+
+      <!-- The standard welcome and failure pages have room for about six lines: these show their
+           text in a scrolling box instead (welcome.rtf, error.rtf; tools/make_installer_rtf.py). -->
+      <Dialog Id="ZhuinWelcomeDlg" Width="370" Height="270" Title="!(loc.WelcomeDlg_Title)">
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="!(loc.WelcomeDlgBitmap)" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUIBack)" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="135" Y="16" Width="220" Height="36" Transparent="yes" NoPrefix="yes" Text="!(loc.WelcomeDlgTitle)" />
+        <Control Id="Info" Type="ScrollableText" X="135" Y="56" Width="225" Height="170" Sunken="yes" TabSkip="no">
+          <Text SourceFile="$(SrcDir)\welcome.rtf" />
+        </Control>
+      </Dialog>
+      <Dialog Id="ZhuinFatalError" Width="370" Height="270" Title="!(loc.FatalError_Title)">
+        <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="!(loc.WixUIFinish)">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUICancel)" />
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="!(loc.FatalErrorBitmap)" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUIBack)" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="135" Y="16" Width="220" Height="36" Transparent="yes" NoPrefix="yes" Text="!(loc.FatalErrorTitle)" />
+        <Control Id="Info" Type="ScrollableText" X="135" Y="56" Width="225" Height="170" Sunken="yes" TabSkip="no">
+          <Text SourceFile="$(SrcDir)\error.rtf" />
+        </Control>
+      </Dialog>
+      <InstallUISequence>
+        <Show Dialog="ZhuinWelcomeDlg" Before="ProgressDlg" Condition="NOT Installed OR PATCH" />
+        <Show Dialog="ZhuinFatalError" OnExit="error" />
+      </InstallUISequence>
+      <AdminUISequence>
+        <Show Dialog="ZhuinFatalError" OnExit="error" />
+      </AdminUISequence>
     </UI>
     <UIRef Id="WixUI_Common" />
     <Property Id="ARPNOMODIFY" Value="1" />

@@ -1377,6 +1377,23 @@ fn committed_text_can_be_reconverted() {
     typ(&mut s, &mut e, "su3");
     s.handle_key(&mut e, Key::Esc, false);
     assert_eq!(s.take_commit(), "");
+    // ... also one that starts without an ordinary key (Ctrl+[ puts 「」 in the composition),
+    // after a reconversion that was committed or left by a focus change.
+    for leave in [Key::Enter, Key::Tab] {
+        assert!(s.reconvert(&mut e, "今天"));
+        if leave == Key::Enter {
+            s.handle_key(&mut e, Key::Enter, false);
+        } else {
+            s.flush(&mut e);
+        }
+        assert_eq!(s.take_commit(), "今天");
+        assert!(s.ctrl_key(&mut e, '[', false));
+        assert!(s.is_composing());
+        s.handle_key(&mut e, Key::Esc, false);
+        s.handle_key(&mut e, Key::Esc, false);
+        assert_eq!(s.take_commit(), "", "the old reconverted text came back");
+        assert!(!s.is_composing());
+    }
     // Nothing Chinese: not reconverted.
     assert!(!s.reconvert(&mut e, "hello"));
     assert!(!s.is_composing());

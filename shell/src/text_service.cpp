@@ -411,6 +411,7 @@ STDMETHODIMP TextService::OnPreservedKey(ITfContext* ctx, REFGUID guid, BOOL* ea
   }
   CheckReload();
   field_ = CheckField(ctx);
+  engine_.SetPrivate(field_ == Field::Private);  // a private field learns nothing, here too
   *eaten = StartReconversion(ctx) ? TRUE : FALSE;
   return S_OK;
 }

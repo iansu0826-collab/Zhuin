@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <msi.h>
 #include <restartmanager.h>
+#include <tlhelp32.h>
 #include <shobjidl.h>
 #include <d2d1.h>
 
@@ -162,7 +163,7 @@ int RetireOldVersions(std::wstring installDir, std::wstring keepDir) {
 // until they restart. Restart Manager lists them; those that support being restarted (they
 // registered with RegisterApplicationRestart: File Explorer, Office, most browsers ...) can be
 // closed and reopened at once, after asking; the others are named so the user can do it.
-void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDir) {
+void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDir, const std::wstring& dryRun) {
   installDir = NoTrailingSlash(installDir);
   keepDir = NoTrailingSlash(keepDir);
   const std::wstring keepName = keepDir.substr(keepDir.find_last_of(L'\\') + 1);
@@ -208,30 +209,92 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
   if (r != ERROR_SUCCESS) return;
   procs.resize(count);
 
+  // What to do with each program, decided by its kind and where its program file is:
+  //  - this program and the installer (msiexec): nothing, they are closing anyway;
+  //  - File Explorer (the desktop, taskbar and Start) and Windows' own background components
+  //    (Start menu, search, the touch keyboard ...): never closed. Closing them leaves a black
+  //    screen if Windows does not start them again; they use the new version after signing in;
+  //  - other Windows programs with a window (classic Notepad, Paint ...): named, to reopen;
+  //  - programs with a window that registered with Windows to be restarted: offered to restart;
+  //  - other programs with a window: named, to reopen; background programs: nothing.
+  wchar_t winDirBuf[MAX_PATH] = {};
+  GetWindowsDirectoryW(winDirBuf, MAX_PATH);
+  const std::wstring winDir = std::wstring(winDirBuf) + L"\\";
+  auto imagePath = [](DWORD pid) {
+    std::wstring path;
+    if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+      wchar_t buf[MAX_PATH * 2] = {};
+      DWORD n = MAX_PATH * 2;
+      if (QueryFullProcessImageNameW(h, 0, buf, &n)) path.assign(buf, n);
+      CloseHandle(h);
+    }
+    return path;
+  };
+  auto startsWith = [](const std::wstring& s, const std::wstring& prefix) {
+    return s.size() >= prefix.size() && _wcsnicmp(s.c_str(), prefix.c_str(), prefix.size()) == 0;
+  };
+  auto fileName = [](const std::wstring& path) { return path.substr(path.find_last_of(L'\\') + 1); };
+
   std::vector<RM_UNIQUE_PROCESS> restartable;
   std::vector<std::wstring> autoNames, manualNames;
+  bool shell = false;
+  std::wstring report;  // dry run: kind<TAB>name<TAB>path per program
   auto add = [](std::vector<std::wstring>& v, const std::wstring& n) {
     if (!n.empty() && std::find(v.begin(), v.end(), n) == v.end()) v.push_back(n);
   };
   for (const RM_PROCESS_INFO& p : procs) {
-    if (p.Process.dwProcessId == GetCurrentProcessId()) continue;
-    if (p.ApplicationType == RmService || p.ApplicationType == RmCritical) continue;  // no windows to type in
-    if (p.bRestartable) {
+    const std::wstring path = imagePath(p.Process.dwProcessId);
+    const std::wstring exe = fileName(path);
+    const bool windowed = p.ApplicationType == RmMainWindow || p.ApplicationType == RmOtherWindow || p.ApplicationType == RmConsole;
+    const wchar_t* kind;
+    if (p.Process.dwProcessId == GetCurrentProcessId() || _wcsicmp(exe.c_str(), L"msiexec.exe") == 0) {
+      kind = L"skip";
+    } else if (p.ApplicationType == RmExplorer || _wcsicmp(exe.c_str(), L"explorer.exe") == 0) {
+      kind = L"shell";
+      shell = true;
+    } else if (p.ApplicationType == RmService || p.ApplicationType == RmCritical || !windowed) {
+      kind = L"skip";
+      if (startsWith(path, winDir)) shell = true;  // a Windows background component
+    } else if (path.empty() || startsWith(path, winDir)) {
+      kind = L"manual";  // a Windows program, or one we may not even query (elevated): never closed by us
+    } else if (p.bRestartable && p.ApplicationType == RmMainWindow) {
+      kind = L"restart";
+    } else {
+      kind = L"manual";
+    }
+    report += std::wstring(kind) + L"\t" + p.strAppName + L"\t" + path + L"\r\n";
+    if (wcscmp(kind, L"restart") == 0) {
       restartable.push_back(p.Process);
       add(autoNames, p.strAppName);
-    } else {
+    } else if (wcscmp(kind, L"manual") == 0) {
       add(manualNames, p.strAppName);
     }
   }
-  if (autoNames.empty() && manualNames.empty()) return;
+  if (!dryRun.empty()) {  // CI: write the decisions instead of asking
+    const std::string utf8 = [&] {
+      int n = WideCharToMultiByte(CP_UTF8, 0, report.c_str(), static_cast<int>(report.size()), nullptr, 0, nullptr, nullptr);
+      std::string out(n, '\0');
+      WideCharToMultiByte(CP_UTF8, 0, report.c_str(), static_cast<int>(report.size()), out.data(), n, nullptr, nullptr);
+      return out;
+    }();
+    HANDLE f = CreateFileW(dryRun.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+      DWORD w = 0;
+      WriteFile(f, utf8.data(), static_cast<DWORD>(utf8.size()), &w, nullptr);
+      CloseHandle(f);
+    }
+    return;
+  }
+  if (autoNames.empty() && manualNames.empty() && !shell) return;
   auto lines = [](const std::vector<std::wstring>& v) {
     std::wstring s;
     for (size_t i = 0; i < v.size() && i < 12; ++i) s += L"　• " + v[i] + L"\n";
     if (v.size() > 12) s += L"　（還有 " + std::to_wstring(v.size() - 12) + L" 個）\n";
     return s;
   };
-  std::wstring text = L"新版 Zhuin 已安裝完成。下列程式在安裝前就已開啟，還在使用舊版輸入法，重新開啟後才會使用新版：\n\n";
+  std::wstring text = L"新版 Zhuin 已安裝完成。安裝前就已開啟的程式還在使用舊版輸入法，重新開啟後才會使用新版。\n\n";
   if (!manualNames.empty()) text += L"請自行關閉再開啟：\n" + lines(manualNames) + L"\n";
+  if (shell) text += L"Windows 的檔案總管、工作列、開始功能表與搜尋：下次登出再登入（或重新開機）後使用新版，不需要現在處理。\n\n";
   if (autoNames.empty()) {
     MessageBoxW(nullptr, text.c_str(), L"Zhuin 安裝完成", MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
     return;
@@ -240,17 +303,43 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
           L"還沒儲存的文件，程式會先詢問）：\n" + lines(autoNames) +
           L"\n要現在自動重新開啟這些程式嗎？選「否」也沒關係，下次開啟時就會使用新版。";
   if (MessageBoxW(nullptr, text.c_str(), L"Zhuin 安裝完成", MB_ICONQUESTION | MB_YESNO | MB_SETFOREGROUND) != IDYES) return;
-  // A session with only those programs: shutting down asks them to close (no force), then
-  // Restart Manager starts them again.
+  // Safety net: should the desktop disappear anyway, start it again.
+  auto explorerRunning = [] {
+    DWORD session = 0, mine = 0;
+    ProcessIdToSessionId(GetCurrentProcessId(), &mine);
+    bool found = false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return true;  // cannot tell: do nothing
+    PROCESSENTRY32W pe = {sizeof(pe)};
+    for (BOOL ok = Process32FirstW(snap, &pe); ok && !found; ok = Process32NextW(snap, &pe))
+      found = _wcsicmp(pe.szExeFile, L"explorer.exe") == 0 && ProcessIdToSessionId(pe.th32ProcessID, &session) && session == mine;
+    CloseHandle(snap);
+    return found;
+  };
+  const bool hadExplorer = explorerRunning();
+  // A session with only those programs. RmShutdownOnlyRegistered: Restart Manager closes them
+  // only if all of them can be restarted, and asks them to close (no force).
   if (RmStartSession(&session, 0, key) != ERROR_SUCCESS) return;
+  DWORD shut = ERROR_GEN_FAILURE;
   if (RmRegisterResources(session, 0, nullptr, static_cast<UINT>(restartable.size()), restartable.data(), 0, nullptr) == ERROR_SUCCESS) {
-    const DWORD shut = RmShutdown(session, 0, nullptr);
-    RmRestart(session, 0, nullptr);
-    if (shut != ERROR_SUCCESS)
-      MessageBoxW(nullptr, L"有些程式沒有關閉（可能正在等你儲存文件），請自行關閉再開啟。", L"Zhuin 安裝完成",
-                  MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
+    shut = RmShutdown(session, RmShutdownOnlyRegistered, nullptr);
+    if (shut == ERROR_SUCCESS || shut == ERROR_FAIL_SHUTDOWN) RmRestart(session, 0, nullptr);
   }
   RmEndSession(session);
+  Sleep(2000);
+  if (hadExplorer && !explorerRunning()) {
+    wchar_t exe[MAX_PATH * 2];
+    swprintf_s(exe, L"%sexplorer.exe", winDir.c_str());
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(exe, nullptr, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+    }
+  }
+  if (shut != ERROR_SUCCESS)
+    MessageBoxW(nullptr, L"有些程式沒有自動重新開啟（可能正在等你儲存文件，或不支援自動重新啟動），請自行關閉再開啟。", L"Zhuin 安裝完成",
+                MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
 }
 
 // ---- About information
@@ -836,7 +925,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   if (cmd && wcsstr(cmd, L"/after-install")) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv && argc >= 4) RestartProgramsUsingOldVersion(argv[2], argv[3]);
+    // CI: /after-install <root> <new> /dry-run <file> writes what it would do, asks nothing.
+    std::wstring dryRun;
+    for (int i = 4; argv && i + 1 < argc; ++i)
+      if (_wcsicmp(argv[i], L"/dry-run") == 0) dryRun = argv[i + 1];
+    if (argv && argc >= 4) RestartProgramsUsingOldVersion(argv[2], argv[3], dryRun);
     if (argv) LocalFree(argv);
     if (!welcome) return 0;  // else: the quick-start page (first install)
   }

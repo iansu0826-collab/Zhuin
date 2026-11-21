@@ -6,7 +6,10 @@
 #include "settings.h"
 #include "zhuin.h"
 
-// Loads zhuin_ffi.dll (next to this DLL) lazily and wraps the C ABI.
+// Wraps the C ABI of zhuin_ffi.dll (next to this DLL). One engine (model, lexicon, learning) is
+// shared by the whole process; each text service (one per thread) has its own input session.
+// The engine is loaded once, in the background (Preload) or at the first key, and kept for the
+// life of the process; every call into it is serialized by one process-wide lock.
 // Every call is safe when the engine is unavailable (it then does nothing and
 // reports "not handled", so the keyboard keeps working as a plain keyboard).
 class EngineHost {
@@ -16,8 +19,8 @@ class EngineHost {
   EngineHost(const EngineHost&) = delete;
   EngineHost& operator=(const EngineHost&) = delete;
 
-  bool Ensure();   // loads library + model + session on first use (waits for a preload)
-  void Preload();  // starts loading the model in the background, so the first key is quick
+  bool Ensure();          // session (and, the first time in the process, the engine) on first use
+  static void Preload();  // starts loading the engine in the background, so the first key is quick
 
   void ApplySettings(const ZhuinSettings& s);
   void SetFullWidth(bool on);  // remembered and applied when the engine loads
@@ -58,63 +61,10 @@ class EngineHost {
   Page GetPage();
 
  private:
-  void LoadEngine();
-  void JoinLoader();
-  HANDLE loader_ = nullptr;  // preload thread
-  bool tried_ = false;
+  void Sync();  // before a call that may learn: this field's learning setting on the shared engine
   bool fullWidth_ = true;
   bool private_ = false;
   bool learn_ = true;
-  HMODULE lib_ = nullptr;
-  ZhuinEngine* engine_ = nullptr;
+  bool tried_ = false;  // a session was attempted (the engine may have failed to load)
   ZhuinSession* session_ = nullptr;
-
-#define ZHUIN_FN(name) decltype(&name) name##_ = nullptr;
-  ZHUIN_FN(zhuin_abi_version)
-  ZHUIN_FN(zhuin_open)
-  ZHUIN_FN(zhuin_close)
-  ZHUIN_FN(zhuin_reload_user_words)
-  ZHUIN_FN(zhuin_session_new)
-  ZHUIN_FN(zhuin_session_free)
-  ZHUIN_FN(zhuin_session_set_options)
-  ZHUIN_FN(zhuin_session_set_full_width)
-  ZHUIN_FN(zhuin_set_learning)
-  ZHUIN_FN(zhuin_session_set_emoji)
-  ZHUIN_FN(zhuin_session_set_mixed_english)
-  ZHUIN_FN(zhuin_session_would_handle)
-  ZHUIN_FN(zhuin_session_key)
-  ZHUIN_FN(zhuin_session_ctrl_key)
-  ZHUIN_FN(zhuin_session_would_handle_ctrl)
-  ZHUIN_FN(zhuin_session_title)
-  ZHUIN_FN(zhuin_session_flush)
-  ZHUIN_FN(zhuin_session_reset)
-  ZHUIN_FN(zhuin_session_commit)
-  ZHUIN_FN(zhuin_session_composing)
-  ZHUIN_FN(zhuin_session_preedit)
-  ZHUIN_FN(zhuin_session_cursor)
-  ZHUIN_FN(zhuin_session_choosing)
-  ZHUIN_FN(zhuin_session_candidate_count)
-  ZHUIN_FN(zhuin_session_candidate_text)
-  ZHUIN_FN(zhuin_session_candidate_label)
-  ZHUIN_FN(zhuin_session_candidate_selected)
-  ZHUIN_FN(zhuin_session_select_row)
-  ZHUIN_FN(zhuin_session_page)
-  ZHUIN_FN(zhuin_session_page_count)
-  ZHUIN_FN(zhuin_session_turn_page)
-  ZHUIN_FN(zhuin_session_candidate_menu)
-  ZHUIN_FN(zhuin_session_clipboard)
-  ZHUIN_FN(zhuin_session_candidate_info)
-  ZHUIN_FN(zhuin_session_reading)
-  ZHUIN_FN(zhuin_session_grid_cols)
-  ZHUIN_FN(zhuin_session_toggle_grid)
-  ZHUIN_FN(zhuin_session_set_numbers)
-  ZHUIN_FN(zhuin_session_set_assoc)
-  ZHUIN_FN(zhuin_set_light_tone_lenient)
-  ZHUIN_FN(zhuin_reset_learning)
-  ZHUIN_FN(zhuin_reload_learning)
-  ZHUIN_FN(zhuin_session_set_option)
-  ZHUIN_FN(zhuin_session_reload_quick_text)
-  ZHUIN_FN(zhuin_session_set_context)
-  ZHUIN_FN(zhuin_session_reconvert)
-#undef ZHUIN_FN
 };

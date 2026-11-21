@@ -1076,6 +1076,7 @@ impl Session {
 
     /// Discard everything (Esc, or when the focus moves and nothing should be kept).
     pub fn reset(&mut self) {
+        self.reconverted = None;
         self.items.clear();
         self.pending.clear();
         self.cursor = 0;
@@ -1879,6 +1880,7 @@ impl Session {
     }
 
     fn commit_all(&mut self, eng: &mut Engine) {
+        self.reconverted = None; // committed: Esc on a later composition must not bring it back
         self.finalize_pending_or_number();
         // A single character chosen from the list becomes the default for that syllable typed alone.
         for p in &self.pins {

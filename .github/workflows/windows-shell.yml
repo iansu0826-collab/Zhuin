@@ -47,7 +47,7 @@ jobs:
           Copy-Item shell/scripts/*.ps1 dist/
           # Everything needed to build an MSI with a real model: dist/installer/build-msi.ps1 (+ Zhuin.wxs) and dist/res/zhuin.ico
           New-Item -ItemType Directory -Force dist/installer, dist/res | Out-Null
-          Copy-Item shell/installer/Zhuin.wxs, shell/installer/Zhuin.zh-TW.wxl, shell/installer/build-msi.ps1 dist/installer/
+          Copy-Item shell/installer/Zhuin.wxs, shell/installer/Zhuin.zh-TW.wxl, shell/installer/welcome.rtf, shell/installer/error.rtf, shell/installer/build-msi.ps1 dist/installer/
           Copy-Item shell/res/zhuin.ico dist/res/
           Get-ChildItem -Recurse dist | Select-Object FullName, Length
       - name: Build CLI and a sample model (for the MSI smoke test)
@@ -67,6 +67,10 @@ jobs:
       - name: MSI install / upgrade while in use / smoke test / uninstall
         shell: pwsh
         run: ./shell/installer/smoke-test.ps1 -Msi dist/Zhuin-sample-model.msi -UpgradeMsi build/Zhuin-sample-model-next.msi
+      - name: Installer pages with the full user interface (screenshots to the windows-build branch)
+        continue-on-error: true   # still publish the screenshots when a page check fails
+        shell: pwsh
+        run: ./shell/installer/installer-screens.ps1 -Msi dist/Zhuin-sample-model.msi -NextMsi build/Zhuin-sample-model-next.msi -Out dist/preview
       - name: Developer tools (dumpbin)
         uses: ilammy/msvc-dev-cmd@v1
       - name: Show DLL dependencies (must be system DLLs only)
