@@ -128,3 +128,20 @@ target/release/zhuin train --lexicon data/build/lexicon_v9.tsv --corpus data/bui
 
 v8 結果：單字 9,886 → 24,133 個；Big5 13,070 個漢字只剩 兙 兡 嗧（一字兩音節的單位字）無法以單一音節輸入。
 各測試集的每百字選字次數與 v7 完全相同。
+
+## v10–v13：擴充 B 區罕用字、修正詞頻先驗（交付版 v13）
+
+```bash
+# 罕用字含擴充 B 區以後（共 38,846 個單字）→ extra_chars_v10.tsv、list_only_v10.tsv；char_primary_v10.tsv 同 v9 的做法
+cat data/build/lexicon_ext.tsv data/build/new_words_tw.tsv data/build/oov_words_tw.tsv data/build/extra_chars_v10.tsv \
+  | awk -F'\t' '!seen[$1"\t"$2]++' > data/build/lexicon_v10.tsv
+# 詞頻先驗：jieba 同一詞列兩次取較大值；只列簡體的詞算給台灣字形；
+# 簡繁寫法相同但轉換會變的詞（了解／瞭解、里／裡、台／臺）依語料中兩種寫法的比例分配（--corpus-counts：前一版模型的 lexicon.tsv）
+python3 tools/build_jieba_lexicon.py --jieba data/raw/dict.txt.big --lexicon data/build/lexicon.tsv --min-freq 40 \
+  --out-lexicon /tmp/unused.tsv --out-prior data/build/prior_v13.tsv --corpus-counts model_v12/lexicon.tsv
+target/release/zhuin train --lexicon data/build/lexicon_v10.tsv --corpus data/build/corpus_all_seg.txt \
+  --out model --prior data/build/prior_v13.tsv --prior-weight 0.5 --trigram-min 3 --bigram-min 3 --ctx-min 3 \
+  --merge data/build/new_words_tw.tsv --list-only data/build/list_only_v10.tsv --primary data/build/char_primary_v10.tsv
+```
+
+改程式後先執行 `cargo build --release` 再訓練（`cargo test` 不會重建 `target/release/zhuin`）。結果見 BASELINE.md 的 v10–v13。
