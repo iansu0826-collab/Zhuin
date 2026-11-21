@@ -1418,3 +1418,32 @@ fn the_text_before_the_cursor_is_context() {
     assert!(joined > plain + 1.0, "joined {joined}, plain {plain}");
     let _ = &mut e;
 }
+
+#[test]
+fn a_user_word_wins_unless_the_context_asks_for_the_other_word() {
+    // 算是 is far more common than 算式; the user added 算式.
+    let lexicon = "算是\tㄙㄨㄢˋ ㄕˋ\t1\n算式\tㄙㄨㄢˋ ㄕˋ\t1\n這樣\tㄓㄜˋ ㄧㄤˋ\t1\n不錯\tㄅㄨˋ ㄘㄨㄛˋ\t1\n\
+                   這個\tㄓㄜˋ ㄍㄜˋ\t1\n很\tㄏㄣˇ\t1\n好\tㄏㄠˇ\t1\n寫\tㄒㄧㄝˇ\t1\n的\tㄉㄜ˙\t1\n人\tㄖㄣˊ\t1\n";
+    let mut corpus = String::new();
+    for _ in 0..300 {
+        corpus.push_str("這樣 算是 不錯\n他 算是 很 好 的 人\n算是\n");
+    }
+    for _ in 0..3000 {
+        corpus.push_str("他 很 好\n這個 人 很 好\n寫 的 人\n"); // other text: 算是 is a small share of the corpus
+    }
+    for _ in 0..5 {
+        corpus.push_str("寫 這個 算式\n");
+    }
+    let mut lex = Lexicon::new();
+    lex.load_tsv(lexicon.as_bytes()).unwrap();
+    let lm = train::train(&mut lex, corpus.as_bytes()).unwrap();
+    let mut e = Engine::new(lex, lm);
+    let conv = |e: &Engine, z: &str| e.convert(&zhuin_core::bopomofo::parse_reading(z), 1)[0].text.clone();
+    assert_eq!(conv(&e, "ㄙㄨㄢˋ ㄕˋ"), "算是");
+    e.load_user_words("算式\tㄙㄨㄢˋ ㄕˋ\n".as_bytes()).unwrap();
+    // Typed alone, or where the context does not decide: the user word.
+    assert_eq!(conv(&e, "ㄙㄨㄢˋ ㄕˋ"), "算式");
+    assert_eq!(conv(&e, "ㄓㄜˋ ㄍㄜˋ ㄙㄨㄢˋ ㄕˋ"), "這個算式");
+    // The context clearly asks for 算是.
+    assert_eq!(conv(&e, "ㄓㄜˋ ㄧㄤˋ ㄙㄨㄢˋ ㄕˋ ㄅㄨˋ ㄘㄨㄛˋ"), "這樣算是不錯");
+}

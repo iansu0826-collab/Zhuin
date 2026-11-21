@@ -183,6 +183,8 @@ pub struct Lm {
     user_boost: FastMap<u32, f64>,
     /// Apply what was learned from the user's choices (the overlay). Off = the stored model only.
     pub use_overlay: bool,
+    /// Total of the words' raw counts as contexts (≈ corpus tokens), for [`Lm::log_freq`].
+    raw_total: std::sync::OnceLock<f64>,
 }
 
 #[inline]
@@ -241,6 +243,7 @@ impl Lm {
             ov: Overlay::default(),
             user_boost: FastMap::default(),
             use_overlay: true,
+            raw_total: std::sync::OnceLock::new(),
         };
         let mut lm = lm;
         lm.prior_off = lm.off[6] + 4 * lm.n_tri;
@@ -422,14 +425,20 @@ impl Lm {
     }
 
     fn p1(&self, w: u32) -> f64 {
+        self.p1b(w, true)
+    }
+
+    /// `boost`: include the user words' pseudo-frequency (see [`Lm::add_boost`]).
+    fn p1b(&self, w: u32, boost: bool) -> f64 {
+        let user = if boost { self.user_boost.get(&w).copied().unwrap_or(0.0) } else { 0.0 };
         let learned = if self.use_overlay { self.ov.boost.get(&w).copied().unwrap_or(0.0) } else { 0.0 };
         let learned_total = if self.use_overlay { self.ov.cont1_total } else { 0.0 };
-        let c = self.cont1(w) + self.prior1(w) + self.user_boost.get(&w).copied().unwrap_or(0.0) + learned;
+        let c = self.cont1(w) + self.prior1(w) + user + learned;
         (c + self.alpha) / (self.cont1_total + self.prior_total + learned_total + self.alpha * self.vocab)
     }
 
-    fn p2_cont(&self, v: u32, w: u32) -> f64 {
-        let p1 = self.p1(w);
+    fn p2_cont(&self, v: u32, w: u32, boost: bool) -> f64 {
+        let p1 = self.p1b(w, boost);
         let cx = self.ctx2(v);
         if cx.cont_tot > 0.0 {
             let cont = self.bi(v, w).cont as f64;
@@ -453,7 +462,11 @@ impl Lm {
     }
 
     fn p3(&self, u: u32, v: u32, w: u32) -> f64 {
-        let lower = self.p2_cont(v, w);
+        self.p3b(u, v, w, true)
+    }
+
+    fn p3b(&self, u: u32, v: u32, w: u32, boost: bool) -> f64 {
+        let lower = self.p2_cont(v, w, boost);
         let (cx, ts, te) = self.ctx3(u, v);
         if cx.tot > 0.0 {
             let c = self.tri_in(ts, te, u, v, w) as f64;
@@ -476,6 +489,31 @@ impl Lm {
             _ => self.p3(u, v, w),
         }
         .ln()
+    }
+
+    /// ln P(w | u, v) from the corpus and learning only, without the user words' boost: how
+    /// much the context itself supports a word.
+    pub fn log_prob_unboosted(&self, u: u32, v: u32, w: u32) -> f64 {
+        if self.order < 3 {
+            return self.log_prob(u, v, w);
+        }
+        self.p3b(u, v, w, false).ln()
+    }
+
+    /// How often the word occurs in the corpus (its count as a context).
+    pub fn count(&self, w: u32) -> f64 {
+        self.ctx2(w).raw_tot as f64
+    }
+
+    /// ln of the word's share of the corpus by its own count (how often it occurs, whatever
+    /// precedes it): the baseline against which a context's preference for a word is measured.
+    /// Unlike the Kneser–Ney unigram this does not shrink words that follow few others (個).
+    pub fn log_freq(&self, w: u32) -> f64 {
+        let total = *self.raw_total.get_or_init(|| {
+            let s = self.s();
+            (0..self.n_words).map(|v| f32_at(s, self.off[0] + 12 * v) as f64).sum::<f64>().max(1.0)
+        });
+        ((self.count(w) + 0.5) / total).ln()
     }
 
     /// ln P(w) for a syllable typed on its own with nothing before it: such a character is

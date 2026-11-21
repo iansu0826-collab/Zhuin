@@ -30,6 +30,8 @@ pub struct Options {
     /// A lone syllable with no text before it: weight of the start-of-sentence distribution
     /// (the rest is the general unigram), see [`Lm::log_prob_lone`].
     pub lone_mix: f64,
+    /// See [`USER_CONTEXT_MARGIN`].
+    pub user_margin: f64,
 }
 
 /// What comes before the cursor (see [`Engine::context_of`]): the last two words, and the
@@ -90,6 +92,7 @@ impl Default for Options {
             light_tone_lenient: true,
             fuzzy: 0,
             lone_mix: 0.2,
+            user_margin: USER_CONTEXT_MARGIN,
         }
     }
 }
@@ -171,6 +174,18 @@ const MEASURE_WORDS: &[&str] = &[
 /// counted, even at 100 times the weight. Now the user's word wins unless the context is clearly
 /// against it (這首詩選自詩經 keeps 選自).
 pub const USER_WORD_BONUS: f64 = 3.0;
+
+/// A user word wins wherever it matches the syllables, unless the surrounding sentence (not the
+/// corpus frequency of the other word) makes the other choice more than e^3 ≈ 20 times as
+/// likely: 算式 for ㄙㄨㄢˋ ㄕˋ alone or in 這個算式, but 我算是學生, 這樣算是不錯.
+pub const USER_CONTEXT_MARGIN: f64 = 3.0;
+
+/// A user word seen at least this often in the corpus has a reliable context preference of its
+/// own; one seen less is neutral.
+const USER_SEEN_COUNT: f64 = 20.0;
+
+/// User-word spans checked per conversion (each costs an extra search).
+const MAX_USER_SPANS: usize = 6;
 
 /// Most word sequences kept from the user file (the most frequent ones).
 pub const MAX_USER_TRIGRAMS: usize = 30_000;
@@ -310,11 +325,125 @@ impl Engine {
         after_number: bool,
         ctx: &Context,
     ) -> Vec<Candidate> {
+        let out = self.decode(input, n_best, pins, &[], after_number, ctx);
+        if self.user_entries.is_empty() || out.is_empty() {
+            return out;
+        }
+        // User words come first: wherever one matches the syllables it is used, unless the
+        // sentence around it (not how common the other word is) asks for something else (see
+        // USER_CONTEXT_MARGIN). Decided the same way whether the search chose it or not.
+        let mut pins = pins.to_vec();
+        let mut excludes: Vec<(usize, usize, u32)> = Vec::new();
+        let mut best = out;
+        let mut changed = false;
+        for (start, end, text) in self.user_spans(input) {
+            if pins.iter().any(|(ps, pe, _)| *ps < end && start < *pe) {
+                continue; // the user chose something there
+            }
+            let Some(wid) = self.lex.word_id(&text) else { continue };
+            let top = &best[0];
+            if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
+                // Chosen: keep it unless the context asks for the best choice without it.
+                let mut ex = excludes.clone();
+                ex.push((start, end, wid));
+                let Some(alt) = self.decode(input, 1, &pins, &ex, after_number, ctx).into_iter().next() else { continue };
+                if alt.text == top.text {
+                    continue;
+                }
+                let context = self.context_support(&alt, start, end, ctx) - self.context_support(top, start, end, ctx);
+                if context >= self.opts.user_margin {
+                    excludes = ex;
+                    changed = true;
+                    best = vec![alt];
+                }
+            } else {
+                // Not chosen: use it unless the context asks for what was chosen.
+                let mut with = pins.clone();
+                with.push((start, end, text.clone()));
+                let Some(forced) = self.decode(input, 1, &with, &excludes, after_number, ctx).into_iter().next() else { continue };
+                if forced.text == top.text {
+                    continue;
+                }
+                let context = self.context_support(top, start, end, ctx) - self.context_support(&forced, start, end, ctx);
+                if context < self.opts.user_margin {
+                    pins = with;
+                    changed = true;
+                    best = vec![forced];
+                }
+            }
+        }
+        if changed {
+            let mut again = self.decode(input, n_best, &pins, &excludes, after_number, ctx);
+            if again.is_empty() {
+                again = best;
+            }
+            return again;
+        }
+        best // unchanged: the original n-best list
+    }
+
+    /// How much the context supports a conversion's words at syllables `[start, end)`: the
+    /// first of them as continuation of what precedes (probability here relative to its usual
+    /// frequency; nothing at a sentence start, and a user word the corpus hardly has is neutral),
+    /// plus the probability of the next two words after them. Not the words inside the span:
+    /// how common they are, or how well they go together, is not context.
+    fn context_support(&self, cand: &Candidate, start: usize, end: usize, ctx: &Context) -> f64 {
+        let (mut u, mut v) = ctx.pair();
+        let (mut total, mut after) = (0.0, 0);
+        for g in &cand.segments {
+            let w = self.lex.word_id(&g.text).filter(|&id| id > UNK).unwrap_or(UNK);
+            if g.start <= start && g.end > start {
+                // the word that enters the span
+                let neutral = (u, v) == (BOS, BOS) || w == UNK || (self.is_user_word(&g.text) && self.lm.count(w) < USER_SEEN_COUNT);
+                if !neutral {
+                    total += self.lm.log_prob_unboosted(u, v, w) - self.lm.log_freq(w);
+                }
+            } else if g.start >= end && after < 2 {
+                total += self.lm.log_prob_unboosted(u, v, w);
+                after += 1;
+            }
+            u = v;
+            v = w;
+        }
+        total
+    }
+
+    /// Where user words match the syllables exactly: (start, end, text), longest first, then
+    /// left to right; at most a few.
+    fn user_spans(&self, input: &[Syllable]) -> Vec<(usize, usize, String)> {
+        let mut out = Vec::new();
+        for s in 0..input.len() {
+            for (len, eid, penalty) in self.matches_at(input, s) {
+                let e = self.lex.entry(eid);
+                if penalty == 0.0 && self.user_entries.contains(&e.source(eid)) && !self.hidden.contains(&e.word) {
+                    out.push((s, s + len, self.lex.word_str(e.word).to_string()));
+                }
+            }
+        }
+        out.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+        out.dedup();
+        out.truncate(MAX_USER_SPANS);
+        out
+    }
+
+    /// The search. `excludes`: (start, end, word) that may not be used there.
+    fn decode(
+        &self,
+        input: &[Syllable],
+        n_best: usize,
+        pins: &[(usize, usize, String)],
+        excludes: &[(usize, usize, u32)],
+        after_number: bool,
+        ctx: &Context,
+    ) -> Vec<Candidate> {
         let n = input.len();
         if n == 0 || n_best == 0 {
             return Vec::new();
         }
         let mut nodes = self.build_nodes(input);
+        if !excludes.is_empty() {
+            nodes.retain(|nd| nd.text.is_some() || !excludes.iter().any(|&(s, e, w)| nd.start == s && nd.end == e && nd.word == w));
+        }
         if after_number {
             for nd in nodes.iter_mut().filter(|nd| nd.start == 0 && nd.text.is_none()) {
                 if MEASURE_WORDS.contains(&self.lex.word_str(nd.word)) {

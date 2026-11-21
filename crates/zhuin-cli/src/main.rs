@@ -17,7 +17,7 @@ USAGE:
                 [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--list-only <rare chars file>] [--primary <char readings file>]
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
-  zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <file>]
+  zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
 ";
 
 fn die(msg: &str) -> ! {
@@ -187,6 +187,12 @@ fn main() -> std::io::Result<()> {
                 if let Ok(f) = File::open(&u) {
                     engine.load_user(BufReader::new(f))?;
                 }
+            }
+            if let Some(m) = flag(rest, "--user-margin").and_then(|s| s.parse().ok()) {
+                engine.opts.user_margin = m;
+            }
+            if let Some(w) = flag(rest, "--words") {
+                engine.load_user_words(BufReader::new(File::open(&w)?))?;
             }
             let input = if let Some(k) = flag(rest, "--keys") {
                 keys_to_syllables(&k)
