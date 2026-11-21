@@ -77,7 +77,7 @@ class TextService : public ITfTextInputProcessorEx,
  private:
   ~TextService();
 
-  enum class Act { None, ToggleWidth, WidthChar, Engine, CtrlPunct };
+  enum class Act { None, ToggleWidth, WidthChar, Engine, CtrlPunct, EnglishPair, EnglishClose };
   struct KeyInfo {
     unsigned code = 0;
     bool shift = false;
@@ -132,6 +132,14 @@ class TextService : public ITfTextInputProcessorEx,
   bool fullWidthZh_ = true;   // Chinese mode: punctuation / symbols
   bool fullWidthEn_ = false;  // English mode: every printable key
   bool shiftAlone_ = false;
+  // English mode, auto-pairing: closing brackets / quotes inserted with their opening one and not
+  // typed over yet; and whether the focused document is a "transitory" one (an IMM32 program
+  // seen through TSF: the caret cannot be placed reliably, so nothing is paired there).
+  int autoClosed_ = 0;
+  bool transitory_ = false;
+  static bool Transitory(ITfContext* ctx);
+  bool InsertPair(ITfContext* ctx, wchar_t open);  // "()" with the caret between
+  bool StepOver(ITfContext* ctx, wchar_t close);   // the next character is `close`: move past it
   bool asyncEdit_ = false;  // edit sessions requested outside key events must be asynchronous
   RECT anchor_ = {};
   HWND viewWnd_ = nullptr;  // the document's window (owner of the candidate window in immersive mode)

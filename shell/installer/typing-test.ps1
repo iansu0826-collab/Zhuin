@@ -235,6 +235,31 @@ Check 'cancelling a reconversion keeps the text' ($t3 -eq $Expect)
 $t4 = WpfText
 Check 'after the cancel, Enter reaches the text box again' ($t4 -eq "$Expect`r`n" -or $t4 -eq "$Expect`n")
 
+# Brackets and quotes come in pairs in every mode, the caret between them; a closing key typed
+# right before the added partner steps over it.
+Write-Host '--- Brackets and quotes in pairs (Chinese half width, English half and full width)'
+function Tail($n) { $t = WpfText; Write-Host "INFO  text: '$t'"; if ($t.Length -ge $n) { $t.Substring($t.Length - $n) } else { $t } }
+[T]::Chord([uint16[]](0x10), 0x20)   # Shift+Space: Chinese, half width
+[T]::Type('(')
+[T]::Tap(0x0D)
+Check 'Chinese half width: ( gives ()' ((Tail 2) -eq '()')
+[T]::Chord([uint16[]](0x10), 0x20)   # back to full width
+[T]::Tap(0x0D)
+[T]::Tap(0x10)                       # Shift alone: English
+Start-Sleep -Milliseconds 300
+[T]::Type('(a')
+Check 'English: ( gives () with the caret inside' ((Tail 3) -eq '(a)')
+[T]::Type(')"b')
+Check 'English: ) steps over, " gives ""' ((Tail 6) -eq '(a)"b"')
+[T]::Type('"[')
+Check 'English: " steps over, [ gives []' ((Tail 8) -eq '(a)"b"[]')
+[T]::Tap(0x23)                       # End: past ]
+[T]::Chord([uint16[]](0x10), 0x20)   # Shift+Space: English, full width
+[T]::Type('(')
+Check 'English full width: ( gives a full-width pair' ((Tail 2) -eq ([regex]::Unescape('\uFF08\uFF09')))
+[T]::Chord([uint16[]](0x10), 0x20)   # back to half width
+[T]::Tap(0x10)                       # back to Chinese
+
 Write-Host '--- Start search (Win+S): the user word, and the candidate list'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -TypeDefinition @"

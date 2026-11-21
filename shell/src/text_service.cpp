@@ -43,6 +43,26 @@ void SafeRelease(T*& p) {
 
 bool KeyDown(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
 
+// English mode auto-pairing: the closing partner of an opening bracket or double quote (also
+// full width), or 0.
+wchar_t EnglishCloser(wchar_t c) {
+  switch (c) {
+    case L'(': return L')';
+    case L'[': return L']';
+    case L'{': return L'}';
+    case L'"': return L'"';
+    case 0xFF08: return 0xFF09;  // （）
+    case 0xFF3B: return 0xFF3D;  // ［］
+    case 0xFF5B: return 0xFF5D;  // ｛｝
+    case 0xFF02: return 0xFF02;  // ＂
+    default: return 0;
+  }
+}
+
+bool IsEnglishClosing(wchar_t c) {
+  return c == L')' || c == L']' || c == L'}' || c == L'"' || c == 0xFF09 || c == 0xFF3D || c == 0xFF5D || c == 0xFF02;
+}
+
 wchar_t ToFull(wchar_t c) {
   if (c == L' ') return 0x3000;
   if (c >= 0x21 && c <= 0x7e) return static_cast<wchar_t>(c + 0xFEE0);
@@ -246,6 +266,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
   if (focus != prev) {
     if (engine_.Composing()) AbortAndReset();
     field_ = Field::Normal;  // checked again with the next key
+    autoClosed_ = 0;
     engine_.SetPrivate(false);
     CheckReload();
     if (focus && chinese_) engine_.Preload();  // the first key then finds the model loaded
@@ -323,6 +344,21 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
   if (ctrl || alt || win) return Act::None;
 
   if (!chinese_) {
+    // Brackets and double quotes in pairs, like the Chinese mode's（）「」: ( [ { " and their
+    // full-width forms. Not ' (the apostrophe of don't), not in IMM32 programs.
+    if (settings_.autoPair && !transitory_) {
+      wchar_t ch = ToChar(vk, lp);
+      if (fullWidthEn_ && ch >= 0x20 && ch <= 0x7e) ch = ToFull(ch);
+      // A closing one may step over the partner added before (" is both).
+      if (autoClosed_ > 0 && IsEnglishClosing(ch)) {
+        *wide = ch;
+        return Act::EnglishClose;
+      }
+      if (EnglishCloser(ch)) {
+        *wide = ch;
+        return Act::EnglishPair;
+      }
+    }
     if (fullWidthEn_) {
       wchar_t ch = ToChar(vk, lp);
       if (ch >= 0x20 && ch <= 0x7e) {
@@ -344,6 +380,9 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
 
 STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
+  transitory_ = Transitory(ctx);
+  // The caret moved away from the pairs inserted before: closing keys type as usual again.
+  if ((wp >= VK_PRIOR && wp <= VK_DOWN) || wp == VK_RETURN || wp == VK_TAB || wp == VK_ESCAPE) autoClosed_ = 0;
   // Keys pass straight through a password field, so OnKeyDown would never see that the focus
   // moved on to an ordinary field of the same document: look again here.
   if (field_ == Field::Secure) field_ = CheckField(ctx);
@@ -360,6 +399,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU) return S_OK;
 
   CheckReload();
+  transitory_ = Transitory(ctx);
   const bool fresh = !engine_.Composing() && !engine_.Choosing();
   if (fresh) {  // a new word: what kind of field is this?
     field_ = CheckField(ctx);
@@ -393,6 +433,19 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
     case Act::WidthChar:
       InsertText(ctx, std::wstring(1, wide));
       *eaten = TRUE;
+      return S_OK;
+    case Act::EnglishPair:
+      *eaten = InsertPair(ctx, wide) ? TRUE : FALSE;
+      return S_OK;
+    case Act::EnglishClose:
+      if (StepOver(ctx, wide)) {
+        *eaten = TRUE;
+      } else if (EnglishCloser(wide)) {  // " with nothing to step over: a new pair
+        *eaten = InsertPair(ctx, wide) ? TRUE : FALSE;
+      } else if (fullWidthEn_) {  // nothing to step over: type it as usual
+        InsertText(ctx, std::wstring(1, wide));
+        *eaten = TRUE;
+      }
       return S_OK;
     case Act::Engine: {
       bool handled = engine_.Key(k.code, k.shift);
@@ -504,6 +557,62 @@ TextService::Field TextService::CheckField(ITfContext* ctx) {
   }
   prop->Release();
   return ran ? found : field_;
+}
+
+bool TextService::Transitory(ITfContext* ctx) {
+  TF_STATUS st = {};
+  return ctx && SUCCEEDED(ctx->GetStatus(&st)) && (st.dwStaticFlags & TS_SS_TRANSITORY) != 0;
+}
+
+bool TextService::InsertPair(ITfContext* ctx, wchar_t open) {
+  const wchar_t pair[2] = {open, EnglishCloser(open)};
+  bool ok = false;
+  Run(ctx, [&](TfEditCookie ec) -> HRESULT {
+    ITfInsertAtSelection* insert = nullptr;
+    if (FAILED(ctx->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(&insert))) || !insert) return E_FAIL;
+    ITfRange* range = nullptr;
+    HRESULT hr = insert->InsertTextAtSelection(ec, 0, pair, 2, &range);
+    insert->Release();
+    if (FAILED(hr) || !range) return FAILED(hr) ? hr : E_FAIL;
+    // The caret between the two.
+    range->Collapse(ec, TF_ANCHOR_START);
+    LONG moved = 0;
+    range->ShiftEnd(ec, 1, &moved, nullptr);
+    range->Collapse(ec, TF_ANCHOR_END);
+    TF_SELECTION sel = {};
+    sel.range = range;
+    sel.style.ase = TF_AE_NONE;
+    ok = moved == 1 && SUCCEEDED(ctx->SetSelection(ec, 1, &sel));
+    range->Release();
+    return S_OK;
+  });
+  if (ok) ++autoClosed_;
+  return ok;
+}
+
+bool TextService::StepOver(ITfContext* ctx, wchar_t close) {
+  bool ok = false;
+  Run(ctx, [&](TfEditCookie ec) -> HRESULT {
+    TF_SELECTION sel = {};
+    ULONG got = 0;
+    if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
+    ITfRange* r = sel.range;
+    BOOL empty = FALSE;
+    r->IsEmpty(ec, &empty);
+    LONG moved = 0;
+    wchar_t next = 0;
+    ULONG n = 0;
+    if (empty && SUCCEEDED(r->ShiftEnd(ec, 1, &moved, nullptr)) && moved == 1 && SUCCEEDED(r->GetText(ec, 0, &next, 1, &n)) &&
+        n == 1 && next == close) {
+      r->Collapse(ec, TF_ANCHOR_END);
+      sel.style.ase = TF_AE_NONE;
+      ok = SUCCEEDED(ctx->SetSelection(ec, 1, &sel));
+    }
+    r->Release();
+    return S_OK;
+  });
+  if (ok) --autoClosed_;
+  return ok;
 }
 
 bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {

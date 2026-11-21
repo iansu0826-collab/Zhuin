@@ -1131,6 +1131,39 @@ fn brackets_are_closed_automatically() {
 }
 
 #[test]
+fn quotes_and_half_width_brackets_are_closed_automatically_too() {
+    let (mut e, mut s) = (engine(), Session::new());
+    // Full width: Shift+' gives ＂＂ with the cursor inside.
+    s.handle_key(&mut e, Key::Char('\''), true);
+    typ(&mut s, &mut e, "su3");
+    assert_eq!(s.preedit(), "＂你＂");
+    s.handle_key(&mut e, Key::Char('\''), true); // steps over the closing one
+    typ(&mut s, &mut e, "cl3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "＂你＂好");
+    // Half width: ( [ { " ' are typed by the IME, in pairs.
+    s.set_options(Options { full_width: false, ..Options::default() });
+    for (key, shift, pair) in [('9', true, "()"), ('[', false, "[]"), ('[', true, "{}"), ('\'', true, "\"\""), ('\'', false, "''")] {
+        assert!(s.would_handle(Key::Char(key), shift), "{pair}");
+        assert!(s.handle_key(&mut e, Key::Char(key), shift));
+        assert_eq!(s.preedit(), pair);
+        typ(&mut s, &mut e, "su3");
+        let close = pair.chars().nth(1).unwrap();
+        let (ckey, cshift) = match close { ')' => ('0', true), ']' => (']', false), '}' => (']', true), '"' => ('\'', true), _ => ('\'', false) };
+        assert!(s.handle_key(&mut e, Key::Char(ckey), cshift)); // steps over
+        s.handle_key(&mut e, Key::Enter, false);
+        let want = format!("{}你{}", pair.chars().next().unwrap(), close);
+        assert_eq!(s.take_commit(), want);
+    }
+    // Other half-width symbols are still left to the application.
+    assert!(!s.would_handle(Key::Char(','), true));
+    // An apostrophe after English letters (don't) is not paired.
+    typ(&mut s, &mut e, "don");
+    s.handle_key(&mut e, Key::Char('\''), false);
+    assert!(!s.preedit().contains("''"), "{}", s.preedit());
+}
+
+#[test]
 fn simplified_output() {
     let (mut e, mut s) = (engine(), Session::new());
     s.set_options(Options { simplified: true, ..Options::default() });

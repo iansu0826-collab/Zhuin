@@ -564,7 +564,15 @@ const OTHER_PUNCT: &[&str] = &["，", "。", "、", "；", "：", "？", "！", 
 const PAIRS: &[(&str, &str)] = &[
     ("「", "」"), ("『", "』"), ("（", "）"), ("《", "》"), ("〈", "〉"), ("【", "】"), ("〔", "〕"), ("〖", "〗"),
     ("｛", "｝"), ("［", "］"), ("“", "”"), ("‘", "’"), ("﹁", "﹂"), ("﹃", "﹄"), ("(", ")"), ("[", "]"), ("{", "}"),
+    ("＂", "＂"), ("＇", "＇"), ("\"", "\""), ("'", "'"),
 ];
+
+/// Half-width symbol keys typed by the IME itself when auto-pairing is on (the other half-width
+/// symbols are left to the application): opening brackets and quotes, which get their closing
+/// partner, and the closing ones, which step over a partner added automatically.
+fn half_pair_key(ch: char) -> bool {
+    matches!(ch, '(' | '[' | '{' | '"' | '\'' | ')' | ']' | '}')
+}
 
 fn closer_for(open: &str) -> Option<&'static str> {
     PAIRS.iter().find(|(o, _)| *o == open).map(|(_, c)| *c)
@@ -1233,7 +1241,11 @@ impl Session {
             Key::Char(' ') => false,
             Key::Char('`') if !shift => true, // opens the symbol menu
             Key::Char(c) => {
-                (!shift && dachen_key(c).is_some()) || (self.opts.full_width && symbol_key(c, shift).is_some())
+                (!shift && dachen_key(c).is_some())
+                    || (self.opts.full_width && symbol_key(c, shift).is_some())
+                    || (!self.opts.full_width && self.opts.auto_pair && symbol_key(c, shift).is_some_and(|ch| {
+                        half_pair_key(ch) && closer_for(&ch.to_string()).is_some()
+                    }))
             }
             _ => false,
         }
@@ -1498,6 +1510,24 @@ impl Session {
                     if let Some(ch) = symbol_key(c, shift) {
                         self.punct(eng, &to_full(ch).to_string());
                         return true;
+                    }
+                } else if self.opts.auto_pair {
+                    // Half-width brackets and quotes are paired too: () [] {} "" ''.
+                    // ' right after English letters is an apostrophe (don't): not paired.
+                    let apostrophe = |ch: char| {
+                        ch == '\''
+                            && (!self.pending.is_empty()
+                                || matches!(self.cursor.checked_sub(1).and_then(|i| self.items.get(i)), Some(Item::Eng(_))))
+                    };
+                    if let Some(ch) = symbol_key(c, shift).filter(|&ch| half_pair_key(ch) && !apostrophe(ch)) {
+                        let p = ch.to_string();
+                        let steps_over = self.pending.is_empty()
+                            && self.auto_close == Some(self.cursor)
+                            && matches!(self.items.get(self.cursor), Some(Item::Punct(x)) if *x == p);
+                        if closer_for(&p).is_some() || steps_over || composing {
+                            self.punct(eng, &p);
+                            return true;
+                        }
                     }
                 }
                 if composing {
