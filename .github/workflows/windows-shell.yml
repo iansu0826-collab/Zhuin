@@ -69,7 +69,7 @@ jobs:
         run: ./shell/installer/smoke-test.ps1 -Msi dist/Zhuin-sample-model.msi -UpgradeMsi build/Zhuin-sample-model-next.msi
       - name: Installer pages with the full user interface (screenshots to the windows-build branch)
         continue-on-error: true   # still publish the screenshots when a page check fails
-        shell: pwsh
+        shell: powershell         # Windows PowerShell: Add-Type with the .NET Framework references
         run: ./shell/installer/installer-screens.ps1 -Msi dist/Zhuin-sample-model.msi -NextMsi build/Zhuin-sample-model-next.msi -Out dist/preview
       - name: Developer tools (dumpbin)
         uses: ilammy/msvc-dev-cmd@v1
