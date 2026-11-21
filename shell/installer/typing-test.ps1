@@ -147,6 +147,7 @@ function ShowTrace {
   }
   if ($logs.Count -eq 0) { Write-Host '--- trace: no zhuin-trace.log found' }
 }
+trap { Write-Host "ERROR  $_"; ShowTrace; exit 1 }
 
 Write-Host '--- make Zhuin the default input method'
 $p = Start-Process $Settings -ArgumentList '/default' -Wait -PassThru
@@ -213,7 +214,13 @@ Check 'WPF window in the foreground' ([T]::Focus($wh))
 for ($i = 0; $i -lt 5 -and -not ([T]::Layout($wh)).EndsWith('0404'); $i++) { [T]::RequestChinese($wh); Start-Sleep -Seconds 1 }
 Write-Host "INFO  WPF keyboard layout: $([T]::Layout($wh))"
 Check 'WPF window uses a Traditional Chinese input method' (([T]::Layout($wh)).EndsWith('0404'))
-function WpfText { Start-Sleep -Milliseconds 700; if (Test-Path $state) { [IO.File]::ReadAllText($state) } else { '' } }
+function WpfText {
+  Start-Sleep -Milliseconds 700
+  for ($i = 0; $i -lt 10; $i++) {  # the window rewrites the file every 150 ms
+    try { if (Test-Path $state) { return [IO.File]::ReadAllText($state) } else { return '' } } catch { Start-Sleep -Milliseconds 50 }
+  }
+  return ''
+}
 Start-Sleep -Seconds 1
 [T]::Type($Keys)
 [T]::Tap(0x0D)
