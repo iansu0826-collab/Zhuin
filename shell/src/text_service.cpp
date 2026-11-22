@@ -641,6 +641,34 @@ bool TextService::StepOver(ITfContext* ctx, wchar_t close) {
   return ok;
 }
 
+void TextService::KeepCaretInside(ITfContext* ctx, int back, wchar_t close) {
+  Run(ctx, [&](TfEditCookie ec) -> HRESULT {
+    TF_SELECTION sel = {};
+    ULONG got = 0;
+    if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
+    ITfRange* r = sel.range;
+    BOOL empty = FALSE;
+    r->IsEmpty(ec, &empty);
+    ITfRange* probe = nullptr;
+    if (empty && SUCCEEDED(r->Clone(&probe)) && probe) {
+      LONG moved = 0;
+      wchar_t prev = 0;
+      ULONG n = 0;
+      // Still right after the closing bracket: put it back inside.
+      if (SUCCEEDED(probe->ShiftStart(ec, -1, &moved, nullptr)) && moved == -1 && SUCCEEDED(probe->GetText(ec, 0, &prev, 1, &n)) &&
+          n == 1 && prev == close) {
+        r->ShiftStart(ec, -back, &moved, nullptr);
+        r->Collapse(ec, TF_ANCHOR_START);
+        sel.style.ase = TF_AE_NONE;
+        ctx->SetSelection(ec, 1, &sel);
+      }
+      probe->Release();
+    }
+    r->Release();
+    return S_OK;
+  });
+}
+
 bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
   bool ok = false;
   auto* session = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
@@ -819,7 +847,10 @@ void TextService::ApplyResult(ITfContext* ctx) {
     // one already there (or type it, if the caret moved meanwhile).
     const bool stepped = move > 0 && !composition_ && commit.size() == 1 && StepOver(ctx, commit[0]);
     const int back = move < 0 ? -move : 0;
-    if (!stepped) Run(ctx, [this, ctx, commit, back](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &commit, back); });
+    if (!stepped) {
+      Run(ctx, [this, ctx, commit, back](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &commit, back); });
+      if (back > 0) KeepCaretInside(ctx, back, commit.back());
+    }
   }
   if (composing) {
     std::wstring pre = engine_.Preedit();
@@ -948,6 +979,7 @@ void TextService::AbortAndReset() {
     ITfContext* ctx = composingCtx_;
     ctx->AddRef();
     Run(ctx, [this, ctx, text, back](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &text, back); });
+    if (back > 0 && !text.empty()) KeepCaretInside(ctx, back, text.back());
     ctx->Release();
   }
   SafeRelease(composition_);
@@ -1099,11 +1131,15 @@ HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const 
       prop->Clear(ec, range);
       prop->Release();
     }
-    // Move the caret after the committed text (or inside its bracket pair).
+    // Move the caret after the committed text (or inside its bracket pair); again once the
+    // composition has ended: Chromium puts the caret at the end of the composition then.
     caretAt(range);
+    composition_->EndComposition(ec);
+    if (caretBack > 0) caretAt(range);
     range->Release();
+  } else {
+    composition_->EndComposition(ec);
   }
-  composition_->EndComposition(ec);
   SafeRelease(composition_);
   SafeRelease(composingCtx_);
   return S_OK;

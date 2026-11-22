@@ -260,8 +260,9 @@ Write-Host '--- Brackets and quotes in pairs (Chinese half width, English half a
 function Tail($n) { $t = WpfText; Write-Host "INFO  text: '$t'"; if ($t.Length -ge $n) { $t.Substring($t.Length - $n) } else { $t } }
 [T]::Chord([uint16[]](0x10), 0x20)   # Shift+Space: Chinese, half width
 [T]::Type('(')
-[T]::Tap(0x0D)
+[T]::Tap(0x0D)                       # committed: the caret stays between the brackets
 Check 'Chinese half width: ( gives ()' ((Tail 2) -eq '()')
+[T]::Tap(0x23)                       # End: past )
 [T]::Chord([uint16[]](0x10), 0x20)   # back to full width
 [T]::Tap(0x0D)
 [T]::Tap(0x10)                       # Shift alone: English

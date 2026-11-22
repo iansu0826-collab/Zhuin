@@ -141,6 +141,9 @@ class TextService : public ITfTextInputProcessorEx,
   static bool Transitory(ITfContext* ctx);
   bool InsertPair(ITfContext* ctx, wchar_t open);  // "()" with the caret between
   bool StepOver(ITfContext* ctx, wchar_t close);   // the next character is `close`: move past it
+  // After a commit that ended inside a bracket pair: if the caret is still right after the
+  // closing bracket `close` (some programs put it at the end), move it `back` units back.
+  void KeepCaretInside(ITfContext* ctx, int back, wchar_t close);
   bool asyncEdit_ = false;  // edit sessions requested outside key events must be asynchronous
   RECT anchor_ = {};
   HWND viewWnd_ = nullptr;  // the document's window (owner of the candidate window in immersive mode)
