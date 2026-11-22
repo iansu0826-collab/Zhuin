@@ -1,0 +1,55 @@
+# Screenshots for the README: installs the latest release (with the real language model), types
+# each feature with real key presses (shell/installer/demo-shots.ps1) and publishes the PNG files
+# to the demo-shots branch, from where they are copied to docs/images.
+name: demo-shots
+on:
+  workflow_dispatch:
+  push:
+    branches: ['claude/**']
+    paths: ['shell/installer/demo-shots.ps1', '.github/workflows/demo-shots.yml']
+permissions:
+  contents: write
+jobs:
+  shots:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Traditional Chinese fonts (Microsoft JhengHei)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          Get-ChildItem C:\Windows\Fonts -Filter 'msjh*' | Select-Object Name
+          $cap = Get-WindowsCapability -Online | Where-Object Name -like 'Language.Fonts.Hant*'
+          $cap | Select-Object Name, State
+          $cap | Where-Object State -ne 'Installed' | Add-WindowsCapability -Online
+          Get-ChildItem C:\Windows\Fonts -Filter 'msjh*' | Select-Object Name
+      - name: Install the latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo $env:GITHUB_REPOSITORY --pattern '*.msi' --dir rel
+          $msi = (Get-ChildItem rel/*.msi | Select-Object -First 1).FullName
+          Write-Host "installing $msi"
+          $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { throw "msiexec $($p.ExitCode)" }
+      - name: Screenshots
+        shell: powershell
+        run: |
+          $tip = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\CLSID\{6365A6CA-0250-43D3-9E36-62347A588B14}\InprocServer32').'(default)'
+          ./shell/installer/demo-shots.ps1 -Settings "$(Split-Path $tip)\zhuin_settings.exe" -Out demo
+      - name: Publish to the demo-shots branch
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'demo-shots'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          if (Test-Path demo) { Copy-Item demo/*.png $out/ }
+          "source commit: $env:GITHUB_SHA`nrun: $env:GITHUB_RUN_ID" | Set-Content "$out/BUILD_INFO.txt"
+          Set-Location $out
+          git init -q -b demo-shots
+          git config user.name 'github-actions'
+          git config user.email 'github-actions@users.noreply.github.com'
+          git add -A
+          git commit -q -m "Demo screenshots for $env:GITHUB_SHA"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/$env:GITHUB_REPOSITORY.git" demo-shots
