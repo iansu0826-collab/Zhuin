@@ -249,6 +249,13 @@ pub struct Session {
     clipboard: Option<String>,
     /// `word<TAB>reading` the user asked to add to the user word list.
     new_user_word: Option<String>,
+    /// Where the caret goes after the commit: < 0 = that many UTF-16 units before its end (inside
+    /// a bracket pair still open); > 0 = the commit is a closing bracket that may instead step
+    /// over the same character right after the caret. See [`Session::take_caret_move`].
+    caret_move: i32,
+    /// A closing bracket committed after the caret (the composition ended inside the pair):
+    /// typing it next steps over it.
+    outside_close: Option<String>,
     /// A user word deleted from the candidate actions, for the caller to remove from user_words.tsv.
     removed_user_word: Option<String>,
     /// Index of a closing bracket added automatically (typing it again steps over it).
@@ -869,6 +876,13 @@ impl Session {
     pub fn take_commit(&mut self) -> String {
         std::mem::take(&mut self.commit)
     }
+    /// Where the caret goes with the text from [`Session::take_commit`]: < 0 = that many UTF-16
+    /// units before the end of the inserted text (inside a bracket pair), > 0 = the text is a
+    /// closing bracket: if the same character follows the caret, move past it instead of
+    /// inserting. 0 = after the text.
+    pub fn take_caret_move(&mut self) -> i32 {
+        std::mem::take(&mut self.caret_move)
+    }
     pub fn has_commit(&self) -> bool {
         !self.commit.is_empty()
     }
@@ -1322,6 +1336,20 @@ impl Session {
     /// application should handle it (any text in [`Session::take_commit`]
     /// must be inserted first).
     pub fn handle_key(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
+        // A closing bracket left after the caret is stepped over only by the very next key.
+        let outside = self.outside_close.take();
+        if matches!(key, Key::Char(_)) && !self.is_composing() && !self.is_choosing() {
+            self.outside_close = outside;
+        }
+        self.caret_move = 0;
+        let handled = self.handle_key_inner(eng, key, shift);
+        if self.is_composing() {
+            self.outside_close = None;
+        }
+        handled
+    }
+
+    fn handle_key_inner(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
         if !self.is_composing() {
             self.reconverted = None; // that composition is over
         }
@@ -1863,6 +1891,12 @@ impl Session {
     }
 
     fn punct(&mut self, eng: &mut Engine, p: &str) {
+        // The closing bracket left after the caret when the composition ended inside the pair.
+        if !self.is_composing() && self.outside_close.take().as_deref() == Some(p) {
+            self.commit.push_str(p);
+            self.caret_move = 1; // step over it if it is still there
+            return;
+        }
         // Typing the closing bracket that was added automatically steps over it.
         if self.pending.is_empty() && self.auto_close == Some(self.cursor) && matches!(self.items.get(self.cursor), Some(Item::Punct(c)) if c == p) {
             self.auto_close = None;
@@ -1946,6 +1980,14 @@ impl Session {
             }
         }
         self.refresh(eng);
+        // Committed inside a bracket pair (「|」): the caret stays between, as while composing.
+        let inside = (self.auto_close == Some(self.cursor))
+            .then(|| match self.items.get(self.cursor) {
+                Some(Item::Punct(c)) => Some(c.clone()),
+                _ => None,
+            })
+            .flatten()
+            .map(|close| (close, self.preedit().encode_utf16().count().saturating_sub(self.cursor_utf16())));
         let mut last_word = None;
         if let Some(v) = self.view.take() {
             for run in &v.runs {
@@ -1959,6 +2001,10 @@ impl Session {
             self.commit.push_str(&v.text);
         }
         self.reset();
+        if let Some((close, back)) = inside.filter(|(_, b)| *b > 0) {
+            self.caret_move = -(back as i32);
+            self.outside_close = Some(close);
+        }
         // What comes next continues what was just committed (until the document says otherwise).
         self.context = eng.context_of(&self.commit);
         if self.opts.assoc {

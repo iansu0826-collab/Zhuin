@@ -52,6 +52,7 @@ struct Api {
   ZHUIN_FN(zhuin_session_flush)
   ZHUIN_FN(zhuin_session_reset)
   ZHUIN_FN(zhuin_session_commit)
+  ZHUIN_FN(zhuin_session_caret_move)
   ZHUIN_FN(zhuin_session_composing)
   ZHUIN_FN(zhuin_session_preedit)
   ZHUIN_FN(zhuin_session_cursor)
@@ -121,6 +122,7 @@ void LoadEngine() {
   ZHUIN_LOAD(zhuin_session_flush)
   ZHUIN_LOAD(zhuin_session_reset)
   ZHUIN_LOAD(zhuin_session_commit)
+  ZHUIN_LOAD(zhuin_session_caret_move)
   ZHUIN_LOAD(zhuin_session_composing)
   ZHUIN_LOAD(zhuin_session_preedit)
   ZHUIN_LOAD(zhuin_session_cursor)
@@ -349,10 +351,14 @@ void EngineHost::Reset() {
   LOCKED;
   g.zhuin_session_reset_(session_);
 }
-std::wstring EngineHost::TakeCommit() {
+std::wstring EngineHost::TakeCommit(int* caretMove) {
+  if (caretMove) *caretMove = 0;
   if (!session_) return {};
   LOCKED;
-  return FromUtf8(g.zhuin_session_commit_(session_));
+  std::wstring text = FromUtf8(g.zhuin_session_commit_(session_));
+  int move = g.zhuin_session_caret_move_(session_);
+  if (caretMove) *caretMove = move;
+  return text;
 }
 bool EngineHost::Composing() {
   if (!session_) return false;

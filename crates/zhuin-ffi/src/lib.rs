@@ -913,6 +913,18 @@ pub unsafe extern "C" fn zhuin_session_commit(s: *mut ZhuinSession) -> *const c_
     })
 }
 
+/// Where the caret goes with the text just taken from `zhuin_session_commit`: < 0 = that many
+/// UTF-16 units before the end of the inserted text (the composition ended inside a bracket
+/// pair); > 0 = the text is a closing bracket: if the same character follows the caret, move
+/// past it instead of inserting; 0 = after the text. Cleared by the call.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_caret_move(s: *mut ZhuinSession) -> i32 {
+    guard(0, || sess(s).map_or(0, |s| s.session.take_caret_move()))
+}
+
 /// 1 while a composition is active.
 ///
 /// # Safety

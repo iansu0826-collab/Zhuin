@@ -1583,3 +1583,40 @@ fn a_word_chosen_once_is_used_in_other_sentences_and_forget_is_per_word() {
     assert_eq!(e2.last_word(&r("ㄍㄨㄥˋ ㄆㄧㄣˇ")), None);
     assert_eq!(e2.user_sequences(), 2); // 上 一下 stays
 }
+
+#[test]
+fn a_commit_inside_a_bracket_pair_keeps_the_caret_inside() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.handle_key(&mut e, Key::Char('9'), true); // （）
+    typ(&mut s, &mut e, "su3");
+    assert_eq!(s.preedit(), "（你）");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "（你）");
+    assert_eq!(s.take_caret_move(), -1); // （你|）
+    // The closing bracket typed next steps over the one after the caret.
+    assert!(s.handle_key(&mut e, Key::Char('0'), true));
+    assert_eq!(s.take_commit(), "）");
+    assert_eq!(s.take_caret_move(), 1);
+    // Only right after: another key first, and ） is typed as usual.
+    s.handle_key(&mut e, Key::Char('9'), true);
+    s.flush(&mut e); // e.g. switching to English ends the composition
+    assert_eq!(s.take_commit(), "（）");
+    assert_eq!(s.take_caret_move(), -1);
+    s.handle_key(&mut e, Key::Char('1'), true); // ！
+    assert_eq!(s.take_commit(), "！");
+    assert_eq!(s.take_caret_move(), 0);
+    s.handle_key(&mut e, Key::Char('0'), true);
+    assert_eq!(s.take_commit(), "）");
+    assert_eq!(s.take_caret_move(), 0);
+    // Not inside a pair: the caret goes after the text.
+    typ(&mut s, &mut e, "su3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你");
+    assert_eq!(s.take_caret_move(), 0);
+    // Half width too.
+    s.set_options(Options { full_width: false, ..Options::default() });
+    s.handle_key(&mut e, Key::Char('9'), true);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "()");
+    assert_eq!(s.take_caret_move(), -1);
+}

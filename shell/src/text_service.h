@@ -77,7 +77,7 @@ class TextService : public ITfTextInputProcessorEx,
  private:
   ~TextService();
 
-  enum class Act { None, ToggleWidth, WidthChar, Engine, CtrlPunct, EnglishPair, EnglishClose };
+  enum class Act { None, ToggleWidth, WidthChar, Engine, CtrlPunct, EnglishPair, EnglishClose, FlushPass };
   struct KeyInfo {
     unsigned code = 0;
     bool shift = false;
@@ -107,7 +107,8 @@ class TextService : public ITfTextInputProcessorEx,
 
   HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);
   HRESULT SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret);
-  HRESULT EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText);
+  // caretBack: the caret that many UTF-16 units before the end of the text (inside a bracket pair).
+  HRESULT EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText, int caretBack = 0);
 
   ITfThreadMgr* threadMgr_ = nullptr;
   TfClientId clientId_ = TF_CLIENTID_NULL;

@@ -80,6 +80,10 @@ void zhuin_session_reset(ZhuinSession*);  /* discard the buffer */
 
 /* Text to insert; cleared by the call. "" if none. Valid until the next call. */
 const char* zhuin_session_commit(ZhuinSession*);
+/* With the text just taken: < 0 = caret that many UTF-16 units before its end (inside a bracket
+ * pair); > 0 = a closing bracket: step over the same character after the caret instead of
+ * inserting it; 0 = caret after the text. Cleared by the call. */
+int32_t zhuin_session_caret_move(ZhuinSession*);
 int32_t zhuin_session_composing(ZhuinSession*);
 const char* zhuin_session_preedit(ZhuinSession*);  /* valid until the next key */
 uint32_t zhuin_session_cursor(ZhuinSession*);      /* caret in the preedit, UTF-16 units */

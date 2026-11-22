@@ -317,6 +317,8 @@ if ($edgeOk) {
     $st = EdgeState; Write-Host "INFO  edge su3cl3 $k Enter -> $st"
     Check "Edge: su3cl3 $k Enter keeps the caret at the end" ($st.EndsWith('\n"|4'))
   }
+  # The numeric keypad's + (a key the IME does not convert): after the committed text.
+  EdgeClear; [T]::Type('su3cl3'); [T]::Tap(0x6B); [T]::Tap(0x0D); EdgeCase "su3cl3 keypad+ Enter" ('"' + $nh + '+\n"|4')
   # A bracket pair: the caret stays inside, also when the composition ends (Shift to English).
   EdgeClear; [T]::Type('('); EdgeCase "(" ('"' + [regex]::Unescape('\uff08\uff09') + '"|1')
   [T]::Tap(0x10); Start-Sleep -Milliseconds 300; [T]::Type('ab')

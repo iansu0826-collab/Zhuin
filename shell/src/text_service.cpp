@@ -291,6 +291,7 @@ bool TextService::TranslateKey(WPARAM vk, KeyInfo* out) {
       case VK_OEM_2: k.code = '/'; break;
       case VK_OEM_1: k.code = ';'; break;
       case VK_OEM_MINUS: k.code = '-'; break;
+      case VK_OEM_PLUS: k.code = '='; break;
       case VK_OEM_4: k.code = '['; break;
       case VK_OEM_6: k.code = ']'; break;
       case VK_OEM_5: k.code = '\\'; break;
@@ -372,7 +373,16 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
   }
 
   KeyInfo k;
-  if (!TranslateKey(vk, &k)) return Act::None;
+  if (!TranslateKey(vk, &k)) {
+    // Another printable key (numeric keypad, keys of other layouts) while composing: commit
+    // first, then let the program type it after the text (not inside the composition, where
+    // the commit would leave the caret before it).
+    if (engine_.Composing() || engine_.Choosing()) {
+      wchar_t ch = ToChar(vk, lp);
+      if (ch >= 0x20 && ch != 0x7f) return Act::FlushPass;
+    }
+    return Act::None;
+  }
   if (engine_.WouldHandle(k.code, k.shift)) {
     *key = k;
     return Act::Engine;
@@ -453,6 +463,11 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
         InsertText(ctx, std::wstring(1, wide));
         *eaten = TRUE;
       }
+      return S_OK;
+    case Act::FlushPass:
+      engine_.Flush();
+      ApplyResult(ctx);
+      *eaten = FALSE;  // the program types the key after the committed text
       return S_OK;
     case Act::Engine: {
       bool handled = engine_.Key(k.code, k.shift);
@@ -622,7 +637,7 @@ bool TextService::StepOver(ITfContext* ctx, wchar_t close) {
     r->Release();
     return S_OK;
   });
-  if (ok) --autoClosed_;
+  if (ok && autoClosed_ > 0) --autoClosed_;
   return ok;
 }
 
@@ -795,11 +810,16 @@ void CopyToClipboard(const std::wstring& text) {
 void TextService::ApplyResult(ITfContext* ctx) {
   std::wstring clip = engine_.Clipboard();  // "copy" from a candidate's right-click actions
   if (!clip.empty()) CopyToClipboard(clip);
-  std::wstring commit = engine_.TakeCommit();
+  int move = 0;
+  std::wstring commit = engine_.TakeCommit(&move);
   bool composing = engine_.Composing();
 
   if (!commit.empty()) {
-    Run(ctx, [this, ctx, commit](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &commit); });
+    // A closing bracket typed right after a commit that ended inside the pair: step over the
+    // one already there (or type it, if the caret moved meanwhile).
+    const bool stepped = move > 0 && !composition_ && commit.size() == 1 && StepOver(ctx, commit[0]);
+    const int back = move < 0 ? -move : 0;
+    if (!stepped) Run(ctx, [this, ctx, commit, back](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &commit, back); });
   }
   if (composing) {
     std::wstring pre = engine_.Preedit();
@@ -920,12 +940,14 @@ void TextService::OnCandidateMenu(int row) {
 void TextService::AbortAndReset() {
   // Focus moved or the IME is going away: keep what the user typed.
   engine_.Flush();
-  std::wstring text = engine_.TakeCommit();
+  int move = 0;
+  std::wstring text = engine_.TakeCommit(&move);
+  const int back = move < 0 ? -move : 0;  // ended inside a bracket pair: the caret stays inside
   HideCandidates();
   if (composition_ && composingCtx_) {
     ITfContext* ctx = composingCtx_;
     ctx->AddRef();
-    Run(ctx, [this, ctx, text](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &text); });
+    Run(ctx, [this, ctx, text, back](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &text, back); });
     ctx->Release();
   }
   SafeRelease(composition_);
@@ -1036,7 +1058,24 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
 }
 
 // Replaces the composition text with *finalText (if given), clears the underline and ends the composition.
-HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText) {
+HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText, int caretBack) {
+  // The caret at the end of `range`, or caretBack characters before it.
+  auto caretAt = [&](ITfRange* range) {
+    ITfRange* end = nullptr;
+    if (FAILED(range->Clone(&end)) || !end) return;
+    end->Collapse(ec, TF_ANCHOR_END);
+    if (caretBack > 0) {
+      LONG moved = 0;
+      end->ShiftStart(ec, -caretBack, &moved, nullptr);
+      end->Collapse(ec, TF_ANCHOR_START);
+    }
+    TF_SELECTION sel = {};
+    sel.range = end;
+    sel.style.ase = TF_AE_NONE;
+    sel.style.fInterimChar = FALSE;
+    ctx->SetSelection(ec, 1, &sel);
+    end->Release();
+  };
   if (!composition_) {
     // Not composing (e.g. direct punctuation): insert at the selection.
     if (finalText && !finalText->empty()) {
@@ -1044,6 +1083,7 @@ HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const 
       if (SUCCEEDED(ctx->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(&insert)))) {
         ITfRange* range = nullptr;
         insert->InsertTextAtSelection(ec, 0, finalText->c_str(), static_cast<LONG>(finalText->size()), &range);
+        if (range && caretBack > 0) caretAt(range);
         SafeRelease(range);
         insert->Release();
       }
@@ -1059,17 +1099,8 @@ HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const 
       prop->Clear(ec, range);
       prop->Release();
     }
-    // Move the caret after the committed text.
-    ITfRange* end = nullptr;
-    if (SUCCEEDED(range->Clone(&end)) && end) {
-      end->Collapse(ec, TF_ANCHOR_END);
-      TF_SELECTION sel = {};
-      sel.range = end;
-      sel.style.ase = TF_AE_NONE;
-      sel.style.fInterimChar = FALSE;
-      ctx->SetSelection(ec, 1, &sel);
-      end->Release();
-    }
+    // Move the caret after the committed text (or inside its bracket pair).
+    caretAt(range);
     range->Release();
   }
   composition_->EndComposition(ec);

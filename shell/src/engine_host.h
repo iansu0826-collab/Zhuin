@@ -44,7 +44,8 @@ class EngineHost {
   void SetContext(const std::wstring& before);  // text before the cursor
   bool Reconvert(const std::wstring& text);     // committed text back into the composition
 
-  std::wstring TakeCommit();
+  // caretMove: see zhuin_session_caret_move (inside a bracket pair, or step over a closing one).
+  std::wstring TakeCommit(int* caretMove = nullptr);
   bool Composing();
   std::wstring Preedit();
   unsigned Cursor();  // UTF-16 units
