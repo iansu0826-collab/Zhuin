@@ -51,7 +51,7 @@ pub fn train_merge<R: BufRead>(
     merge: Option<&HashSet<String>>,
     list_only: Option<&HashSet<String>>,
 ) -> io::Result<Lm> {
-    train_ext(lex, corpus, prune, prior, &TrainExtra { merge, list_only, primary: None })
+    train_ext(lex, corpus, prune, prior, &TrainExtra { merge, list_only, primary: None, join: None })
 }
 
 /// Optional training inputs (see [`train_merge`] and [`Lexicon::apply_word_counts_by_reading_use`]).
@@ -61,10 +61,44 @@ pub struct TrainExtra<'a> {
     pub merge: Option<&'a HashSet<String>>,
     /// Words offered in candidate lists but never counted.
     pub list_only: Option<&'a HashSet<String>>,
+    /// Words to form by joining adjacent tokens of a pre-segmented corpus (up to
+    /// [`JOIN_MAX_TOKENS`]; the segmenter split terms it did not know: 迴歸 係數 → 迴歸係數).
+    pub join: Option<&'a HashSet<String>>,
     /// Each character's (and multi-reading word's) most common reading: with it, a single
     /// character's count is split over its readings by how it is used
     /// (see `Lexicon::apply_word_counts_by_reading_use`).
     pub primary: Option<&'a HashMap<String, Vec<crate::bopomofo::Syllable>>>,
+}
+
+/// At most this many adjacent tokens are joined into one word (see [`TrainExtra::join`]).
+pub const JOIN_MAX_TOKENS: usize = 4;
+
+/// Joins adjacent CJK tokens into the longest word of `join` (greedy, left to right).
+pub fn join_tokens<'t>(tokens: &[&'t str], join: &HashSet<String>) -> Vec<std::borrow::Cow<'t, str>> {
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let mut step = 1;
+        if tokens[i].chars().all(is_cjk) {
+            let mut k = JOIN_MAX_TOKENS.min(tokens.len() - i);
+            while k >= 2 {
+                if tokens[i..i + k].iter().all(|t| t.chars().all(is_cjk)) {
+                    let w: String = tokens[i..i + k].concat();
+                    if join.contains(&w) {
+                        out.push(std::borrow::Cow::Owned(w));
+                        step = k;
+                        break;
+                    }
+                }
+                k -= 1;
+            }
+        }
+        if step == 1 {
+            out.push(std::borrow::Cow::Borrowed(tokens[i]));
+        }
+        i += step;
+    }
+    out
 }
 
 pub fn train_ext<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune, prior: Option<&Prior>, extra: &TrainExtra) -> io::Result<Lm> {
@@ -132,7 +166,13 @@ pub fn train_ext<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune, prior: 
                 }
                 run.clear();
             };
-            for t in line.split_whitespace() {
+            let raw: Vec<&str> = line.split_whitespace().collect();
+            let joined = extra.join.map(|j| join_tokens(&raw, j));
+            let tokens: Vec<&str> = match &joined {
+                Some(j) => j.iter().map(|c| c.as_ref()).collect(),
+                None => raw.clone(),
+            };
+            for t in tokens {
                 let mut cs = t.chars();
                 if let (Some(c), None, true) = (cs.next(), cs.next(), merge.is_some()) {
                     if is_cjk(c) {

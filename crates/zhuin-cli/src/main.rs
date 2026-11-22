@@ -14,7 +14,8 @@ zhuin - Zhuyin conversion engine tools
 
 USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
-                [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--list-only <rare chars file>] [--primary <char readings file>]
+                [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--join <words file>] [--list-only <rare chars file>] [--primary <char readings file>]
+  zhuin count-words --words <file> --corpus <segmented text>...   (occurrences, single or adjacent tokens joined)
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
@@ -128,7 +129,15 @@ fn main() -> std::io::Result<()> {
                 eprintln!("primary readings: {}", map.len());
                 map
             });
-            let extra = train::TrainExtra { merge: merge.as_ref(), list_only: list_only.as_ref(), primary: primary.as_ref() };
+            // --join <words file>: words (first column) to form from adjacent tokens of a segmented corpus.
+            let join: Option<std::collections::HashSet<String>> = flag(rest, "--join").map(|p| {
+                let text = std::fs::read_to_string(&p).unwrap_or_else(|e| die(&format!("{p}: {e}")));
+                let set: std::collections::HashSet<String> =
+                    text.lines().filter_map(|l| l.split('\t').next()).filter(|w| w.chars().count() >= 2).map(String::from).collect();
+                eprintln!("join: {} words", set.len());
+                set
+            });
+            let extra = train::TrainExtra { merge: merge.as_ref(), list_only: list_only.as_ref(), primary: primary.as_ref(), join: join.as_ref() };
             let lm = train::train_ext(&mut lex, BufReader::with_capacity(1 << 20, reader), prune, prior.as_ref(), &extra)?;
             fs::create_dir_all(&out)?;
             lex.write_tsv(BufWriter::new(File::create(out.join("lexicon.tsv"))?))?;
@@ -140,6 +149,35 @@ fn main() -> std::io::Result<()> {
                 lm.num_contexts(),
                 lm.num_trigrams()
             );
+        }
+        "count-words" => {
+            // How often each word of --words occurs in segmented corpora: as one token, or as
+            // adjacent tokens joined (as `train --join` would). Prints word<TAB>count (count > 0).
+            let words_path = req(rest, "--words");
+            let text = fs::read_to_string(&words_path)?;
+            let set: std::collections::HashSet<String> =
+                text.lines().filter_map(|l| l.split('\t').next()).filter(|w| !w.is_empty()).map(String::from).collect();
+            let mut counts: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+            for p in flags(rest, "--corpus") {
+                use std::io::BufRead;
+                let r = BufReader::with_capacity(1 << 20, File::open(&p)?);
+                for line in r.lines() {
+                    let line = line?;
+                    let raw: Vec<&str> = line.split_whitespace().collect();
+                    for t in train::join_tokens(&raw, &set) {
+                        if set.contains(t.as_ref()) {
+                            *counts.entry(t.into_owned()).or_default() += 1;
+                        }
+                    }
+                }
+            }
+            let mut all: Vec<_> = counts.into_iter().collect();
+            all.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            use std::io::Write;
+            let mut out = BufWriter::new(std::io::stdout().lock());
+            for (w, n) in all {
+                writeln!(out, "{w}\t{n}")?;
+            }
         }
         "eval" => {
             let mut engine = load_model(Path::new(&req(rest, "--model")))?;

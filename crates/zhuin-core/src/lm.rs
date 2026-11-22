@@ -570,10 +570,48 @@ impl Lm {
     }
 }
 
+/// Raw trigram counts, in shards (so that growing a table never needs room for a second copy of
+/// all counts) with the three word ids packed into 63 bits stored as two u32 (12 bytes an entry
+/// with the f32 count).
+const TRI_SHARDS: usize = 64;
+
+#[derive(Default)]
+struct TriCounts {
+    shards: Vec<FastMap<[u32; 2], f32>>,
+}
+
+impl TriCounts {
+    fn pack(u: u32, v: u32, w: u32) -> [u32; 2] {
+        debug_assert!(u < 1 << 21 && v < 1 << 21 && w < 1 << 21);
+        let k = ((u as u64) << 42) | ((v as u64) << 21) | w as u64;
+        [(k >> 32) as u32, k as u32]
+    }
+    fn unpack(k: [u32; 2]) -> (u32, u32, u32) {
+        let k = ((k[0] as u64) << 32) | k[1] as u64;
+        ((k >> 42) as u32, ((k >> 21) & 0x1F_FFFF) as u32, (k & 0x1F_FFFF) as u32)
+    }
+    fn add(&mut self, u: u32, v: u32, w: u32) {
+        if self.shards.is_empty() {
+            self.shards = (0..TRI_SHARDS).map(|_| FastMap::default()).collect();
+        }
+        let shard = (v as usize ^ (w as usize).wrapping_mul(31)) % TRI_SHARDS;
+        *self.shards[shard].entry(Self::pack(u, v, w)).or_default() += 1.0;
+    }
+    fn len(&self) -> usize {
+        self.shards.iter().map(|m| m.len()).sum()
+    }
+    fn iter(&self) -> impl Iterator<Item = ((u32, u32, u32), f32)> + '_ {
+        self.shards.iter().flat_map(|m| m.iter().map(|(&k, &c)| (Self::unpack(k), c)))
+    }
+    fn into_iter(self) -> impl Iterator<Item = ((u32, u32, u32), f32)> {
+        self.shards.into_iter().flat_map(|m| m.into_iter().map(|(k, c)| (Self::unpack(k), c)))
+    }
+}
+
 /// Accumulates raw trigram counts from a corpus.
 #[derive(Default)]
 pub struct LmBuilder {
-    tri: FastMap<(u32, u32, u32), f32>,
+    tri: TriCounts,
     prior: Vec<f64>,
     prior_weight: f64,
 }
@@ -596,7 +634,7 @@ impl LmBuilder {
         let (mut u, mut v) = (BOS, BOS);
         for &w in tokens {
             if w != crate::lexicon::UNK {
-                *self.tri.entry((u, v, w)).or_default() += 1.0;
+                self.tri.add(u, v, w);
             }
             u = v;
             v = w;
@@ -626,7 +664,7 @@ impl LmBuilder {
         let mut bi: FastMap<(u32, u32), Bi> = FastMap::default();
         let mut cont_map: FastMap<(u32, u32), f32> = FastMap::default();
         let (mut n1_3, mut n2_3) = (0f64, 0f64);
-        for (&(u, v, w), &c) in &self.tri {
+        for ((u, v, w), c) in self.tri.iter() {
             let cx = ctx3.entry((u, v)).or_default();
             cx.tot += c;
             cx.types += 1.0;
