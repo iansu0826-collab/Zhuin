@@ -279,6 +279,59 @@ Check 'English full width: ( gives a full-width pair' ((Tail 2) -eq ([regex]::Un
 [T]::Chord([uint16[]](0x10), 0x20)   # back to half width
 [T]::Tap(0x10)                       # back to Chinese
 
+Write-Host '--- Edge (Chromium): where the caret ends after a commit'
+# The page shows its text and caret in the window title: "<json text>|<caret>".
+$page = Join-Path $env:TEMP 'zhuin-edge.html'
+Set-Content $page -Encoding UTF8 -Value @"
+<!doctype html><meta charset="utf-8"><title>Z:</title>
+<textarea id="t" autofocus style="width:90%;height:200px;font-size:24px"></textarea>
+<script>const t=document.getElementById('t');setInterval(()=>{document.title='Z:'+JSON.stringify(t.value)+'|'+t.selectionStart},100);t.focus();</script>
+"@
+$edgeExe = @("${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+$edgeData = Join-Path $env:TEMP 'zhuin-edge-profile'
+$edgeOk = $false
+if ($edgeExe) {
+  Start-Process $edgeExe -ArgumentList "--user-data-dir=`"$edgeData`"", '--no-first-run', '--no-default-browser-check', "--app=file:///$($page -replace '\\','/')" | Out-Null
+  $eh = [IntPtr]::Zero
+  for ($i = 0; $i -lt 100 -and $eh -eq [IntPtr]::Zero; $i++) {
+    Start-Sleep -Milliseconds 300
+    $ep = Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like 'Z:*' } | Select-Object -First 1
+    if ($ep) { $eh = $ep.MainWindowHandle }
+  }
+  $edgeOk = $eh -ne [IntPtr]::Zero
+}
+Write-Host "INFO  Edge window: $edgeOk"
+if ($edgeOk) {
+  Start-Sleep -Seconds 2
+  [void][T]::Focus($eh)
+  for ($i = 0; $i -lt 5 -and -not ([T]::Layout($eh)).EndsWith('0404'); $i++) { [T]::RequestChinese($eh); Start-Sleep -Seconds 1 }
+  function EdgeState { Start-Sleep -Milliseconds 600; (Get-Process -Id $ep.Id).MainWindowTitle.Substring(2) }
+  function EdgeClear { [T]::Chord([uint16[]](0x11), 0x41); [T]::Tap(0x2E); Start-Sleep -Milliseconds 300 }
+  function EdgeCase($name, $want) { $got = EdgeState; Write-Host "INFO  edge $name -> $got"; Check "Edge: $name gives $want" ($got -eq $want) }
+  $nh = [regex]::Unescape('\u4f60\u597d')   # the sample model's su3cl3
+  # Chinese, then a full-width symbol (committed with the text), then Enter: the caret stays after it.
+  EdgeClear; [T]::Type('su3cl3+'); EdgeCase "su3cl3 +" ('"' + $nh + [regex]::Unescape('\uff0b') + '"|3')
+  [T]::Tap(0x0D); EdgeCase "su3cl3 + Enter" ('"' + $nh + [regex]::Unescape('\uff0b') + '\n"|4')
+  foreach ($k in '!', '?', ':', '*', '$', '%') {
+    EdgeClear; [T]::Type("su3cl3$k"); [T]::Tap(0x0D)
+    $st = EdgeState; Write-Host "INFO  edge su3cl3 $k Enter -> $st"
+    Check "Edge: su3cl3 $k Enter keeps the caret at the end" ($st.EndsWith('\n"|4'))
+  }
+  # A bracket pair: the caret stays inside, also when the composition ends (Shift to English).
+  EdgeClear; [T]::Type('('); EdgeCase "(" ('"' + [regex]::Unescape('\uff08\uff09') + '"|1')
+  [T]::Tap(0x10); Start-Sleep -Milliseconds 300; [T]::Type('ab')
+  EdgeCase "( Shift ab" ('"' + [regex]::Unescape('\uff08') + 'ab' + [regex]::Unescape('\uff09') + '"|3')
+  [T]::Tap(0x10); Start-Sleep -Milliseconds 300
+  EdgeClear; [T]::Type('(su3'); [T]::Tap(0x0D); EdgeCase "( su3 Enter" ('"' + [regex]::Unescape('\uff08\u4f60\uff09') + '"|2')
+  [T]::Type(')'); EdgeCase "( su3 Enter )" ('"' + [regex]::Unescape('\uff08\u4f60\uff09') + '"|3')
+  # Half width: the symbol goes to the program after the Chinese text.
+  EdgeClear; [T]::Chord([uint16[]](0x10), 0x20); [T]::Type('su3cl3+'); [T]::Tap(0x0D)
+  EdgeCase "half width su3cl3 + Enter" ('"' + $nh + '+\n"|4')
+  [T]::Chord([uint16[]](0x10), 0x20)
+  Stop-Process -Id $ep.Id -Force -ErrorAction SilentlyContinue
+  Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
 Write-Host '--- Start search (Win+S): the user word, and the candidate list'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type -TypeDefinition @"
