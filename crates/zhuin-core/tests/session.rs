@@ -904,6 +904,46 @@ fn right_click_actions_on_a_candidate() {
 }
 
 #[test]
+fn a_user_word_can_be_deleted_from_its_right_click_actions() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let labels = |s: &Session| s.page_candidates().iter().map(|(_, t)| t.clone()).collect::<Vec<_>>();
+    typ(&mut s, &mut e, "su3cl3");
+    s.handle_key(&mut e, Key::Down, false);
+    let word = labels(&s)[0].clone();
+    e.load_user_words(format!("{word}\n").as_bytes()).unwrap();
+    s.open_candidate_menu(&mut e, 0);
+    let actions = labels(&s);
+    assert!(!actions.iter().any(|a| a.starts_with("加入自訂詞彙")), "{actions:?}");
+    let unpin = actions.iter().position(|a| a == "從自訂詞彙刪除").expect("delete offered");
+    s.select_row(&mut e, unpin);
+    assert_eq!(s.take_removed_user_word().as_deref(), Some(word.as_str()));
+    assert_eq!(labels(&s)[0], word); // back in the list
+}
+
+#[test]
+fn a_word_chosen_from_the_list_is_remembered_for_its_reading_when_committed() {
+    let lexicon = "貢品\tㄍㄨㄥˋ ㄆㄧㄣˇ\t1\n供品\tㄍㄨㄥˋ ㄆㄧㄣˇ\t1\n他\tㄊㄚ\t1\n";
+    let mut lex = Lexicon::new();
+    lex.load_tsv(lexicon.as_bytes()).unwrap();
+    let lm = train::train(&mut lex, "貢品\n貢品\n他 的 貢品\n他\n".as_bytes()).unwrap();
+    let (mut e, mut s) = (Engine::new(lex, lm), Session::new());
+    typ(&mut s, &mut e, "ej/4qup3"); // ㄍㄨㄥˋ ㄆㄧㄣˇ
+    assert_eq!(s.preedit(), "貢品");
+    s.handle_key(&mut e, Key::Down, false);
+    let cands: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    let i = cands.iter().position(|c| c == "供品").unwrap_or_else(|| panic!("{cands:?}"));
+    s.select_row(&mut e, i);
+    let syls = zhuin_core::bopomofo::parse_reading("ㄍㄨㄥˋ ㄆㄧㄣˇ");
+    assert_eq!(e.last_word(&syls), None); // not before the commit
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "供品");
+    assert_eq!(e.last_word(&syls), Some("供品"));
+    // Next time: 供品 by itself.
+    typ(&mut s, &mut e, "ej/4qup3");
+    assert_eq!(s.preedit(), "供品");
+}
+
+#[test]
 fn forgetting_a_candidate_clears_its_learning() {
     let (mut e, mut s) = (engine(), Session::new());
     e.record_pick("好");
@@ -1479,4 +1519,67 @@ fn a_user_word_wins_unless_the_context_asks_for_the_other_word() {
     assert_eq!(conv(&e, "ㄓㄜˋ ㄍㄜˋ ㄙㄨㄢˋ ㄕˋ"), "這個算式");
     // The context clearly asks for 算是.
     assert_eq!(conv(&e, "ㄓㄜˋ ㄧㄤˋ ㄙㄨㄢˋ ㄕˋ ㄅㄨˋ ㄘㄨㄛˋ"), "這樣算是不錯");
+}
+
+#[test]
+fn a_word_chosen_once_is_used_in_other_sentences_and_forget_is_per_word() {
+    let lexicon = "貢品\tㄍㄨㄥˋ ㄆㄧㄣˇ\t1\n供品\tㄍㄨㄥˋ ㄆㄧㄣˇ\t1\n給\tㄍㄟˇ\t1\n我\tㄨㄛˇ\t1\n上\tㄕㄤˋ\t1\n一下\tㄧ ㄒㄧㄚˋ\t1\n\
+                   選字\tㄒㄩㄢˇ ㄗˋ\t1\n選自\tㄒㄩㄢˇ ㄗˋ\t1\n他\tㄊㄚ\t1\n很\tㄏㄣˇ\t1\n好\tㄏㄠˇ\t1\n的\tㄉㄜ˙\t1\n";
+    let mut corpus = String::new();
+    for _ in 0..200 {
+        corpus.push_str("貢品\n他 的 貢品\n選自\n上 一下\n");
+    }
+    for _ in 0..2000 {
+        corpus.push_str("他 很 好\n給 我\n");
+    }
+    let mut lex = Lexicon::new();
+    lex.load_tsv(lexicon.as_bytes()).unwrap();
+    let lm = train::train(&mut lex, corpus.as_bytes()).unwrap();
+    let mut e = Engine::new(lex, lm);
+    let r = zhuin_core::bopomofo::parse_reading;
+    let conv = |e: &Engine, z: &str| e.convert(&r(z), 1)[0].text.clone();
+    assert_eq!(conv(&e, "ㄍㄟˇ ㄨㄛˇ ㄍㄨㄥˋ ㄆㄧㄣˇ"), "給我貢品");
+    e.load_user_words("選字\tㄒㄩㄢˇ ㄗˋ\n".as_bytes()).unwrap();
+    assert_eq!(conv(&e, "ㄒㄩㄢˇ ㄗˋ"), "選字");
+
+    // Corrected to 供品 in one sentence (chosen from the list, then committed)...
+    e.learn(&["上", "一下", "供品"]);
+    e.record_last_word(&r("ㄍㄨㄥˋ ㄆㄧㄣˇ"), "供品");
+    assert_eq!(conv(&e, "ㄕㄤˋ ㄧ ㄒㄧㄚˋ ㄍㄨㄥˋ ㄆㄧㄣˇ"), "上一下供品");
+    // ...it is used in another sentence too, and alone.
+    assert_eq!(conv(&e, "ㄍㄟˇ ㄨㄛˇ ㄍㄨㄥˋ ㄆㄧㄣˇ"), "給我供品");
+    assert_eq!(conv(&e, "ㄍㄨㄥˋ ㄆㄧㄣˇ"), "供品");
+    // The latest choice wins.
+    e.record_last_word(&r("ㄍㄨㄥˋ ㄆㄧㄣˇ"), "貢品");
+    assert_eq!(conv(&e, "ㄍㄟˇ ㄨㄛˇ ㄍㄨㄥˋ ㄆㄧㄣˇ"), "給我貢品");
+    e.record_last_word(&r("ㄍㄨㄥˋ ㄆㄧㄣˇ"), "供品");
+
+    // Saved and read back (last_choice.tsv, user.tsv).
+    let mut saved = Vec::new();
+    e.save_last_choices(&mut saved).unwrap();
+    let user_lines = e.take_unsaved_user_lines();
+
+    // Forgetting 供品 forgets only 供品: the user word 選字 stays, and so does other learning.
+    e.record_pick("選字");
+    e.forget("供品");
+    assert_eq!(conv(&e, "ㄍㄟˇ ㄨㄛˇ ㄍㄨㄥˋ ㄆㄧㄣˇ"), "給我貢品");
+    assert_eq!(conv(&e, "ㄕㄤˋ ㄧ ㄒㄧㄚˋ ㄍㄨㄥˋ ㄆㄧㄣˇ"), "上一下貢品");
+    assert_eq!(conv(&e, "ㄒㄩㄢˇ ㄗˋ"), "選字");
+    assert!(e.is_user_word("選字"));
+    assert_eq!(e.pick_count("選字"), 1);
+    // The files say so too: an engine reading them back has 供品 forgotten.
+    let last_lines = e.take_unsaved_last_choices();
+    let forget_lines = e.take_unsaved_user_lines();
+    assert!(forget_lines.starts_with("\t\t\t供品\n"), "{forget_lines:?}");
+    let mut lex2 = Lexicon::new();
+    lex2.load_tsv(lexicon.as_bytes()).unwrap();
+    let lm2 = train::train(&mut lex2, corpus.as_bytes()).unwrap();
+    let mut e2 = Engine::new(lex2, lm2);
+    e2.load_last_choices(&saved[..]).unwrap();
+    e2.load_user(user_lines.as_bytes()).unwrap();
+    assert_eq!(conv(&e2, "ㄍㄟˇ ㄨㄛˇ ㄍㄨㄥˋ ㄆㄧㄣˇ"), "給我供品"); // before the forget
+    e2.load_last_choices(last_lines.as_bytes()).unwrap();
+    e2.load_user(forget_lines.as_bytes()).unwrap();
+    assert_eq!(e2.last_word(&r("ㄍㄨㄥˋ ㄆㄧㄣˇ")), None);
+    assert_eq!(e2.user_sequences(), 2); // 上 一下 stays
 }

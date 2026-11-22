@@ -185,7 +185,7 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    12
+    13
 }
 
 /// The text before the cursor in the document (UTF-8, a few characters are enough): the first
@@ -340,6 +340,12 @@ impl ZhuinSession {
                 add_user_word_line(eng, &line);
             }
         }
+        if let Some(word) = self.session.take_removed_user_word() {
+            // SAFETY: as above.
+            if let Some(eng) = unsafe { self.engine.as_mut() } {
+                remove_user_word(eng, &word);
+            }
+        }
         self.clipboard = CString::new(self.session.take_clipboard().unwrap_or_default().replace('\0', "")).unwrap_or_default();
         self.preedit = CString::new(self.session.preedit().replace('\0', "")).unwrap_or_default();
         let page = self.session.page_candidates();
@@ -365,6 +371,25 @@ fn append(path: &std::path::Path, text: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = f.write_all(text.as_bytes());
     }
+}
+
+/// A user word deleted from the candidate actions: drop its lines from `user_words.tsv` (the
+/// other words and comments stay as they are) and stop using it.
+fn remove_user_word(eng: &mut ZhuinEngine, word: &str) {
+    if let Some(p) = eng.user_words.clone() {
+        if let Ok(text) = std::fs::read_to_string(&p) {
+            let kept: Vec<&str> = text
+                .lines()
+                .filter(|l| l.trim().trim_start_matches('\u{feff}').split('\t').next().map(str::trim) != Some(word))
+                .collect();
+            let mut out = kept.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            rewrite(&p, |w| w.write_all(out.as_bytes()));
+        }
+    }
+    load_words(eng);
 }
 
 /// A word pinned from the candidate actions: append it to `user_words.tsv` (so it survives a
@@ -1165,6 +1190,21 @@ mod tests {
             let words = std::fs::read_to_string(user.with_file_name("user_words.tsv")).unwrap();
             assert!(words.contains(&format!("{first}\t")), "{words}");
             assert_eq!(zhuin_session_turn_page(s, 1), 0); // no list open
+            zhuin_session_reset(s);
+
+            // ...and deleting it from its actions removes only its line; 愛台 stays.
+            type_keys(s, "su3cl3");
+            zhuin_session_key(s, ZHUIN_KEY_DOWN, 0);
+            let row = (0..zhuin_session_candidate_count(s)).find(|&i| label(i) == first).unwrap();
+            zhuin_session_candidate_menu(s, row);
+            let del = (0..zhuin_session_candidate_count(s)).find(|&i| label(i) == "從自訂詞彙刪除").expect("delete offered");
+            zhuin_session_select_row(s, del);
+            let words = std::fs::read_to_string(user.with_file_name("user_words.tsv")).unwrap();
+            assert!(!words.contains(&format!("{first}\t")), "{words}");
+            assert!(words.contains("愛台"), "{words}");
+            zhuin_session_reset(s);
+            type_keys(s, "94w96");
+            assert_eq!(CStr::from_ptr(zhuin_session_preedit(s)).to_str().unwrap(), "愛台");
             zhuin_session_reset(s);
 
             zhuin_session_set_options(s, c"asd".as_ptr(), 3, 0, 1);

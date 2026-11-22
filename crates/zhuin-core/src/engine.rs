@@ -220,6 +220,13 @@ pub struct Engine {
     /// Last character the user chose for a single syllable (keyed by the syllable as typed).
     last_choice: HashMap<u16, String>,
     unsaved_last_choice: Vec<(u16, String)>,
+    /// Words of two or more characters the user chose from the list, by their toneless reading:
+    /// the latest choice for a reading is used wherever that reading is typed (like a user word,
+    /// see [`Engine::convert_in_context`]).
+    last_words: HashMap<Vec<u16>, String>,
+    unsaved_last_words: Vec<(Vec<u16>, String)>,
+    /// Words whose sentence learning was forgotten since the user file was last appended to.
+    user_forgotten: Vec<String>,
     learning: bool,
     /// Toneless syllables that exist in the lexicon, and partial syllables (initial / initial+medial).
     valid_syl: HashSet<u16>,
@@ -258,6 +265,9 @@ impl Engine {
             unsaved_picks: Vec::new(),
             last_choice: HashMap::new(),
             unsaved_last_choice: Vec::new(),
+            last_words: HashMap::new(),
+            unsaved_last_words: Vec::new(),
+            user_forgotten: Vec::new(),
             learning: true,
             valid_syl,
             prefix_syl,
@@ -326,7 +336,7 @@ impl Engine {
         ctx: &Context,
     ) -> Vec<Candidate> {
         let out = self.decode(input, n_best, pins, &[], after_number, ctx);
-        if self.user_entries.is_empty() || out.is_empty() {
+        if (self.user_entries.is_empty() && (self.last_words.is_empty() || !self.learning)) || out.is_empty() {
             return out;
         }
         // User words come first: wherever one matches the syllables it is used, unless the
@@ -423,6 +433,29 @@ impl Engine {
         out.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
         out.dedup();
         out.truncate(MAX_USER_SPANS);
+        // Then words the user chose from the list before (the latest choice for a reading).
+        if self.learning && !self.last_words.is_empty() {
+            let mut learned = Vec::new();
+            for s in 0..input.len() {
+                for (len, eid, penalty) in self.matches_at(input, s) {
+                    if len < 2 || penalty != 0.0 {
+                        continue;
+                    }
+                    let key: Vec<u16> = input[s..s + len].iter().map(|x| x.toneless().raw()).collect();
+                    let e = self.lex.entry(eid);
+                    let text = self.lex.word_str(e.word);
+                    if self.last_words.get(&key).is_some_and(|t| t == text) && !self.hidden.contains(&e.word) {
+                        let span = (s, s + len, text.to_string());
+                        if !out.contains(&span) && !learned.contains(&span) {
+                            learned.push(span);
+                        }
+                    }
+                }
+            }
+            learned.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+            learned.truncate(MAX_USER_SPANS);
+            out.extend(learned);
+        }
         out
     }
 
@@ -825,6 +858,8 @@ impl Engine {
             self.unsaved_picks.clear();
             self.last_choice.clear();
             self.unsaved_last_choice.clear();
+            self.last_words.clear();
+            self.unsaved_last_words.clear();
         }
         if sentences {
             self.lm.clear_overlay();
@@ -950,6 +985,7 @@ impl Engine {
     }
     /// Forget what was learned about `text`: its pick count and any syllable for which it is the
     /// remembered single-character choice. (Recorded so the files can replay it.)
+    /// Only that word: what was learned about other words (and the user words) stays.
     pub fn forget(&mut self, text: &str) {
         if self.picks.remove(text).is_some() {
             self.unsaved_picks.push(format!("\t{text}")); // a line starting with TAB resets the count
@@ -959,6 +995,56 @@ impl Engine {
             self.last_choice.remove(&k);
             self.unsaved_last_choice.push((k, String::new())); // an empty text removes the entry
         }
+        let keys: Vec<Vec<u16>> = self.last_words.iter().filter(|(_, t)| t.as_str() == text).map(|(k, _)| k.clone()).collect();
+        for k in keys {
+            self.last_words.remove(&k);
+            self.unsaved_last_words.push((k, String::new()));
+        }
+        // Sentence learning: the word sequences with this word, and the model overlay built from them.
+        let has = |k: &(String, String, String)| k.0 == text || k.1 == text || k.2 == text;
+        let before = self.user_counts.len();
+        self.user_counts.retain(|k, _| !has(k));
+        self.user_unsaved.retain(|k| !has(k));
+        if self.user_counts.len() != before {
+            self.user_forgotten.push(text.to_string());
+            self.rebuild_overlay();
+        }
+    }
+
+    /// The model overlay again from the learned word sequences (after some were forgotten).
+    fn rebuild_overlay(&mut self) {
+        self.lm.clear_overlay();
+        let all: Vec<((String, String, String), u32)> = self.user_counts.iter().map(|(k, &n)| (k.clone(), n)).collect();
+        for ((a, b, c), n) in all {
+            if let (Some(ia), Some(ib), Some(ic)) = (self.lex.word_id(&a), self.lex.word_id(&b), self.lex.word_id(&c)) {
+                if ic > UNK {
+                    self.lm.add_observation(ia, ib, ic, self.opts.user_weight * n as f64);
+                }
+            }
+        }
+    }
+
+    /// The user chose `text` (two or more characters, one per syllable) for `syls` and committed
+    /// it: from now on it is used wherever that reading is typed, unless the context asks for
+    /// another word (as for a user word).
+    pub fn record_last_word(&mut self, syls: &[Syllable], text: &str) {
+        if !self.learning || syls.len() < 2 || text.chars().count() != syls.len() {
+            return;
+        }
+        let key: Vec<u16> = syls.iter().map(|s| s.toneless().raw()).collect();
+        if self.last_words.get(&key).map(|t| t.as_str()) == Some(text) {
+            return;
+        }
+        self.last_words.insert(key.clone(), text.to_string());
+        self.unsaved_last_words.push((key, text.to_string()));
+    }
+    /// The word the user chose last for this reading (tones ignored), if any.
+    pub fn last_word(&self, syls: &[Syllable]) -> Option<&str> {
+        if !self.learning {
+            return None;
+        }
+        let key: Vec<u16> = syls.iter().map(|s| s.toneless().raw()).collect();
+        self.last_words.get(&key).map(|s| s.as_str())
     }
 
     /// New last-choice records as `syllable<TAB>text` lines (syllable = packed number); marks them saved.
@@ -966,6 +1052,9 @@ impl Engine {
         let mut out = String::new();
         for (k, t) in self.unsaved_last_choice.drain(..) {
             out.push_str(&format!("{}\t{}\n", k, t));
+        }
+        for (k, t) in self.unsaved_last_words.drain(..) {
+            out.push_str(&format!("{}\t{}\n", word_key(&k), t));
         }
         out
     }
@@ -976,10 +1065,15 @@ impl Engine {
         for (k, t) in all {
             writeln!(w, "{k}\t{t}")?;
         }
+        let mut words: Vec<_> = self.last_words.iter().map(|(k, t)| (word_key(k), t)).collect();
+        words.sort();
+        for (k, t) in words {
+            writeln!(w, "{k}\t{t}")?;
+        }
         Ok(())
     }
     pub fn last_choices_len(&self) -> usize {
-        self.last_choice.len()
+        self.last_choice.len() + self.last_words.len()
     }
     /// Load last-choice records; later lines win. Returns the number of lines read.
     pub fn load_last_choices<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
@@ -993,6 +1087,15 @@ impl Engine {
                         self.last_choice.remove(&k); // forgotten
                     } else {
                         self.last_choice.insert(k, t.to_string());
+                    }
+                } else if k.contains(',') {
+                    // a word: syllables joined by commas (older versions skip these lines)
+                    let Ok(key) = k.split(',').map(|x| x.parse::<u16>()).collect::<Result<Vec<u16>, _>>() else { continue };
+                    n += 1;
+                    if t.is_empty() {
+                        self.last_words.remove(&key);
+                    } else {
+                        self.last_words.insert(key, t.to_string());
                     }
                 }
             }
@@ -1087,7 +1190,11 @@ impl Engine {
                 _ => counts.push((k, 1)),
             }
         }
-        counts.iter().map(|((a, b, c), n)| format!("{a}\t{b}\t{c}\t{n}\n")).collect()
+        // Forgotten words first ("<TAB><TAB><TAB>word": drop what was read before for it), then
+        // what was learned after.
+        let mut out: String = self.user_forgotten.drain(..).map(|w| format!("\t\t\t{w}\n")).collect();
+        out.extend(counts.iter().map(|((a, b, c), n)| format!("{a}\t{b}\t{c}\t{n}\n")));
+        out
     }
 
     /// The whole user file, compacted: one line per word sequence with its count, sorted.
@@ -1111,14 +1218,32 @@ impl Engine {
     pub fn load_user<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
         let mut lines = 0;
         let mut counts: HashMap<(String, String, String), u32> = HashMap::new();
+        let mut forgotten: Vec<String> = Vec::new();
         for line in r.lines() {
             let line = line?;
             let mut it = line.trim_end_matches('\r').split('\t');
             let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) else { continue };
+            if a.is_empty() && b.is_empty() && c.is_empty() {
+                // a forgotten word: what was read before about it no longer counts
+                if let Some(w) = it.next().map(str::trim).filter(|w| !w.is_empty()) {
+                    lines += 1;
+                    counts.retain(|k, _| k.0 != w && k.1 != w && k.2 != w);
+                    forgotten.push(w.to_string());
+                }
+                continue;
+            }
             let n: u32 = it.next().and_then(|n| n.trim().parse().ok()).unwrap_or(1).max(1);
             lines += 1;
             let e = counts.entry((a.to_string(), b.to_string(), c.to_string())).or_default();
             *e = e.saturating_add(n);
+        }
+        // Forgotten after what was loaded before (e.g. read again while another program forgot it).
+        if !forgotten.is_empty() {
+            let before = self.user_counts.len();
+            self.user_counts.retain(|k, _| !forgotten.iter().any(|w| k.0 == *w || k.1 == *w || k.2 == *w));
+            if self.user_counts.len() != before {
+                self.rebuild_overlay();
+            }
         }
         let mut all: Vec<_> = counts.into_iter().collect();
         if all.len() > MAX_USER_TRIGRAMS {
@@ -1136,4 +1261,9 @@ impl Engine {
         }
         Ok(lines)
     }
+}
+
+/// A word's toneless syllables as stored in last_choice.tsv: numbers joined by commas.
+fn word_key(k: &[u16]) -> String {
+    k.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
 }

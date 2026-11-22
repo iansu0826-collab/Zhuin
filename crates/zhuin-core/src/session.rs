@@ -187,6 +187,7 @@ struct PunctMenu {
 enum CandAction {
     Use,
     Pin,
+    Unpin,
     Forget,
     Copy,
 }
@@ -196,6 +197,7 @@ impl CandAction {
         match self {
             CandAction::Use => "選用",
             CandAction::Pin => "加入自訂詞彙（固定優先）",
+            CandAction::Unpin => "從自訂詞彙刪除",
             CandAction::Forget => "清除學習紀錄",
             CandAction::Copy => "複製",
         }
@@ -247,6 +249,8 @@ pub struct Session {
     clipboard: Option<String>,
     /// `word<TAB>reading` the user asked to add to the user word list.
     new_user_word: Option<String>,
+    /// A user word deleted from the candidate actions, for the caller to remove from user_words.tsv.
+    removed_user_word: Option<String>,
     /// Index of a closing bracket added automatically (typing it again steps over it).
     auto_close: Option<usize>,
     /// The last two words before the composition (from the document, or what was just
@@ -1128,7 +1132,9 @@ impl Session {
         let idx = ch.page * pp + row;
         let Some(c) = ch.cands.get(idx) else { return false };
         let mut actions = vec![CandAction::Use];
-        if self.pin_reading(ch.first_item, c).is_some() {
+        if eng.is_user_word(&c.text) {
+            actions.push(CandAction::Unpin);
+        } else if self.pin_reading(ch.first_item, c).is_some() {
             actions.push(CandAction::Pin);
         }
         actions.extend([CandAction::Forget, CandAction::Copy]);
@@ -1177,7 +1183,11 @@ impl Session {
                 self.select(eng, m.idx);
             }
             CandAction::Forget => {
-                eng.forget(&cand.text);
+                eng.forget(&cand.text); // only this word
+                self.choosing = Some(m.back);
+            }
+            CandAction::Unpin => {
+                self.removed_user_word = Some(cand.text.clone());
                 self.choosing = Some(m.back);
             }
             CandAction::Copy => {
@@ -1216,6 +1226,9 @@ impl Session {
         self.clipboard.take()
     }
     /// A `word<TAB>reading` line to add to the user word list (from the candidate actions); clears it.
+    pub fn take_removed_user_word(&mut self) -> Option<String> {
+        self.removed_user_word.take()
+    }
     pub fn take_new_user_word(&mut self) -> Option<String> {
         self.new_user_word.take()
     }
@@ -1914,6 +1927,18 @@ impl Session {
         self.finalize_pending_or_number();
         // A single character chosen from the list becomes the default for that syllable typed alone.
         for p in &self.pins {
+            // A word chosen from the list is used for that reading from now on, in any sentence.
+            if p.end >= p.start + 2 && p.text.chars().count() == p.end - p.start {
+                let syls: Option<Vec<Syllable>> = (p.start..p.end)
+                    .map(|i| match self.items.get(i) {
+                        Some(Item::Syl(k)) => Some(item_syllable(k)),
+                        _ => None,
+                    })
+                    .collect();
+                if let Some(syls) = syls {
+                    eng.record_last_word(&syls, &p.text);
+                }
+            }
             if p.end == p.start + 1 && p.text.chars().count() == 1 && p.text.chars().all(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)) {
                 if let Some(Item::Syl(k)) = self.items.get(p.start) {
                     eng.record_last_choice(item_syllable(k), &p.text);
