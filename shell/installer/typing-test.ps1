@@ -368,6 +368,17 @@ public static class S {
   }
 }
 "@
+# The symbol menu opened with nothing composed goes under the caret (not the screen corner).
+[void][T]::Focus($wh)
+[T]::Type('`')
+Start-Sleep -Milliseconds 800
+$menu = @([S]::Candidates() | Where-Object { $_ -match "^$($wp.Id) visible=True" })
+$menu | ForEach-Object { Write-Host "INFO  symbol menu: $_" }
+$inWindow = $false
+if ($menu.Count -ge 1 -and $menu[0] -match 'rect=(-?\d+),(-?\d+),') { $inWindow = ([int]$Matches[1] -gt 50) -and ([int]$Matches[2] -gt 50) }
+Check 'the symbol menu opens under the caret' $inWindow
+[T]::Tap(0x1B); [T]::Tap(0x1B)
+
 function SearchText {
   try {
     $el = [System.Windows.Automation.AutomationElement]::FocusedElement

@@ -189,7 +189,7 @@ Open; [D]::Type($sentence); [D]::Tap(0x0D); Start-Sleep -Milliseconds 500
 [D]::Chord([uint16[]](0x11, 0x12), 0x52); Shot '04-reconvert'
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 5. Symbol menu (`): categories, then the engineering symbols as a grid.
-Open; [D]::Type('`'); Shot '05-symbols'
+Open; [D]::Type('su3cl3`'); Shot '05-symbols'
 [D]::Type('4'); Shot '06-symbols-grid'   # 4: engineering symbols
 [D]::Tap(0x1B); [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 6. Brackets and punctuation list (Ctrl+[).

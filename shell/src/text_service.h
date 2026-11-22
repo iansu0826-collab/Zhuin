@@ -145,6 +145,9 @@ class TextService : public ITfTextInputProcessorEx,
   // Moves the caret with arrow key presses (Left / Right), as the user would: programs that
   // ignore an input method's caret placement after a commit (Chromium, terminals) follow them.
   static void PressArrows(WORD vk, int times);
+  // A list opened with nothing composed (symbol menu, Ctrl+[, associated phrases): the candidate
+  // window goes under the caret.
+  void AnchorAtCaret(ITfContext* ctx);
   bool asyncEdit_ = false;  // edit sessions requested outside key events must be asynchronous
   RECT anchor_ = {};
   HWND viewWnd_ = nullptr;  // the document's window (owner of the candidate window in immersive mode)

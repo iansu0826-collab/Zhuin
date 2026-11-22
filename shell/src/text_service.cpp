@@ -680,6 +680,25 @@ void TextService::PressArrows(WORD vk, int times) {
   SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
 }
 
+void TextService::AnchorAtCaret(ITfContext* ctx) {
+  Run(ctx, [&](TfEditCookie ec) -> HRESULT {
+    TF_SELECTION sel = {};
+    ULONG got = 0;
+    if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
+    ITfContextView* view = nullptr;
+    if (SUCCEEDED(ctx->GetActiveView(&view)) && view) {
+      RECT rc = {};
+      BOOL clipped = FALSE;
+      if (SUCCEEDED(view->GetTextExt(ec, sel.range, &rc, &clipped)) && (rc.left || rc.top || rc.right || rc.bottom)) anchor_ = rc;
+      HWND w = nullptr;
+      if (SUCCEEDED(view->GetWnd(&w))) viewWnd_ = w;
+      view->Release();
+    }
+    sel.range->Release();
+    return S_OK;
+  });
+}
+
 bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
   bool ok = false;
   auto* session = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
@@ -871,6 +890,7 @@ void TextService::ApplyResult(ITfContext* ctx) {
     std::wstring empty;
     Run(ctx, [this, ctx, empty](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &empty); });
   }
+  if (!composing && engine_.Choosing()) AnchorAtCaret(ctx);
   UpdateCandidates();
 }
 
