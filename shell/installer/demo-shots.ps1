@@ -125,7 +125,6 @@ Start-Process $Settings -ArgumentList '/default' -Wait | Out-Null
 # A WPF text box (full TSF: reconversion works) in a renamed PowerShell host (Zhuin starts
 # powershell.exe in English, as terminals).
 $helper = Join-Path $env:TEMP 'zhuin-demo.ps1'
-$flag = Join-Path $env:TEMP 'zhuin-demo-clear.flag'
 @"
 Add-Type -AssemblyName PresentationFramework
 `$w = New-Object System.Windows.Window
@@ -135,25 +134,28 @@ Add-Type -AssemblyName PresentationFramework
 `$tb.FontSize = 26; `$tb.AcceptsReturn = `$true; `$tb.BorderThickness = 0; `$tb.Padding = '8'
 `$tb.FontFamily = 'Microsoft JhengHei UI'
 `$w.Content = `$tb
-# The script asks for an empty text box by creating a flag file.
-`$t = New-Object System.Windows.Threading.DispatcherTimer
-`$t.Interval = [TimeSpan]::FromMilliseconds(100)
-`$t.Add_Tick({ if (Test-Path '$flag') { `$tb.Clear(); Remove-Item '$flag' -ErrorAction SilentlyContinue } })
-`$t.Start()
 `$w.Add_ContentRendered({ `$tb.Focus() | Out-Null })
 `$w.ShowDialog() | Out-Null
 "@ | Set-Content $helper -Encoding ASCII
 $host2 = Join-Path $env:TEMP 'zhuindemo.exe'
 Copy-Item "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" $host2 -Force
-$wp = Start-Process $host2 -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$helper`"" -PassThru
+$wp = $null
 $wh = [IntPtr]::Zero
-for ($i = 0; $i -lt 300 -and $wh -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 200; $wh = [D]::FindWindow([NullString]::Value, 'Zhuin') }
-if ($wh -eq [IntPtr]::Zero) { throw 'no window' }
-Start-Sleep -Seconds 2
-[void][D]::Focus($wh)
-for ($i = 0; $i -lt 5 -and -not ([D]::Layout($wh)).EndsWith('0404'); $i++) { [D]::RequestChinese($wh); Start-Sleep -Seconds 1 }
-Write-Host "keyboard layout: $([D]::Layout($wh))"
-Start-Sleep -Seconds 6   # the model loads in the background
+# A fresh window (and text box) for each scene.
+function Open {
+  if ($script:wp) { Stop-Process -Id $script:wp.Id -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500 }
+  $script:wp = Start-Process $host2 -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$helper`"" -PassThru
+  $script:wh = [IntPtr]::Zero
+  for ($i = 0; $i -lt 300 -and $script:wh -eq [IntPtr]::Zero; $i++) {
+    Start-Sleep -Milliseconds 200
+    $script:wh = [D]::FindWindow([NullString]::Value, 'Zhuin')
+  }
+  if ($script:wh -eq [IntPtr]::Zero) { throw 'no window' }
+  Start-Sleep -Seconds 2
+  [void][D]::Focus($script:wh)
+  for ($i = 0; $i -lt 5 -and -not ([D]::Layout($script:wh)).EndsWith('0404'); $i++) { [D]::RequestChinese($script:wh); Start-Sleep -Seconds 1 }
+  Start-Sleep -Seconds 4   # the model loads in the background
+}
 
 # The window (a large white one, so the IME's windows lie on it), down to just below the lowest
 # of the IME's windows.
@@ -167,13 +169,6 @@ function Shot($name) {
   [D]::Shot($path, $r.L + 8, $r.T, $r.Rt - 8, $b)
   Write-Host "screenshot $name.png"
 }
-function Clear {
-  [D]::Tap(0x1B); [D]::Tap(0x1B)   # no composition or list left
-  Start-Sleep -Milliseconds 300
-  Set-Content $flag 'x'
-  for ($i = 0; $i -lt 30 -and (Test-Path $flag); $i++) { Start-Sleep -Milliseconds 100 }
-  Start-Sleep -Milliseconds 300
-}
 function FirstCandidate {
   $p = [D]::Popups([uint32]$wp.Id) | Sort-Object { ($_.Rt - $_.L) * ($_.B - $_.T) } -Descending | Select-Object -First 1
   return $p
@@ -182,44 +177,44 @@ function FirstCandidate {
 $sentence = 'rup wu0 wu0 fu4cp3cl3'   # jin tian tian qi hen hao
 
 # 1. A whole sentence converted as it is typed (underlined while composing).
-Clear; [D]::Type($sentence); Shot '01-sentence'
+Open; [D]::Type($sentence); Shot '01-sentence'
 # 2. Correcting a word: caret on it, Down opens its candidates.
 [D]::Tap(0x24); [D]::Tap(0x28); Shot '02-candidates'
 # 3. Right-click on a candidate: its actions.
 $p = FirstCandidate
 if ($p) { [D]::RightClick($p.L + 40, $p.T + 60); [D]::MoveMouse(1000, 740); Shot '03-candidate-actions' }
-[D]::Tap(0x1B); [D]::Tap(0x1B); [D]::Tap(0x0D); [D]::Tap(0x0D)
-# 4. Reconversion: the committed text back into the composition (Ctrl+Alt+R).
-[D]::Tap(0x25)   # Left: caret after hao, before the line break
+[D]::Tap(0x1B); [D]::Tap(0x1B)
+# 4. Reconversion: committed text back into the composition (Ctrl+Alt+R), its first word's list.
+Open; [D]::Type($sentence); [D]::Tap(0x0D); Start-Sleep -Milliseconds 500
 [D]::Chord([uint16[]](0x11, 0x12), 0x52); Shot '04-reconvert'
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 5. Symbol menu (`): categories, then the engineering symbols as a grid.
-Clear; [D]::Type('`'); Shot '05-symbols'
+Open; [D]::Type('`'); Shot '05-symbols'
 [D]::Type('4'); Shot '06-symbols-grid'   # 4: engineering symbols
 [D]::Tap(0x1B); [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 6. Brackets and punctuation list (Ctrl+[).
-Clear; [D]::Chord([uint16[]](0x11), 0xDB); Shot '07-brackets'
+Open; [D]::Chord([uint16[]](0x11), 0xDB); Shot '07-brackets'
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 7. Bracket pairs: ( gives a pair with the caret inside.
-Clear; [D]::Type('('); [D]::Type('su3cl3'); Shot '08-bracket-pair'
+Open; [D]::Type('('); [D]::Type('su3cl3'); Shot '08-bracket-pair'
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 8. Numbers: Down on a number offers Chinese numerals.
-Clear; [D]::Type('12345'); [D]::Tap(0x28); Shot '09-numbers'
+Open; [D]::Type('12345'); [D]::Tap(0x28); Shot '09-numbers'
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 9. Mixed English: letters that spell no Bopomofo stay English.
-Clear; [D]::Type('release2jo4187'); Shot '10-mixed-english'   # release + dui ba
+Open; [D]::Type('release2jo4187'); Shot '10-mixed-english'   # release + dui ba
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 10. Bopomofo as typed (Up).
-Clear; [D]::Type('su3cl3'); [D]::Tap(0x26); Shot '11-bopomofo'
+Open; [D]::Type('su3cl3'); [D]::Tap(0x26); Shot '11-bopomofo'
 # 11. Enlarged glyph under the mouse.
-Clear; [D]::Type('ej/4qup3'); [D]::Tap(0x28)
+Open; [D]::Type('ej/4qup3'); [D]::Tap(0x28)
 $p = FirstCandidate
 if ($p) { [D]::MoveMouse($p.L + 40, $p.T + 60); Shot '12-zoom'; [D]::MoveMouse(1000, 740) }
 # 12. A word chosen once is used in other sentences: gong pin corrected, then gei wo gong pin.
 [D]::Type('2'); [D]::Tap(0x0D)   # the second candidate, committed
-Clear; [D]::Type('eo3ji3ej/4qup3'); Shot '13-learned'
+Open; [D]::Type('eo3ji3ej/4qup3'); Shot '13-learned'
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 
-Stop-Process -Id $wp.Id -Force -ErrorAction SilentlyContinue
+Stop-Process -Id $script:wp.Id -Force -ErrorAction SilentlyContinue
 
 Get-ChildItem $Out | Select-Object Name, Length
