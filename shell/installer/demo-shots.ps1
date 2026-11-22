@@ -125,6 +125,7 @@ Start-Process $Settings -ArgumentList '/default' -Wait | Out-Null
 # A WPF text box (full TSF: reconversion works) in a renamed PowerShell host (Zhuin starts
 # powershell.exe in English, as terminals).
 $helper = Join-Path $env:TEMP 'zhuin-demo.ps1'
+$flag = Join-Path $env:TEMP 'zhuin-demo-clear.flag'
 @"
 Add-Type -AssemblyName PresentationFramework
 `$w = New-Object System.Windows.Window
@@ -134,6 +135,11 @@ Add-Type -AssemblyName PresentationFramework
 `$tb.FontSize = 26; `$tb.AcceptsReturn = `$true; `$tb.BorderThickness = 0; `$tb.Padding = '8'
 `$tb.FontFamily = 'Microsoft JhengHei UI'
 `$w.Content = `$tb
+# The script asks for an empty text box by creating a flag file.
+`$t = New-Object System.Windows.Threading.DispatcherTimer
+`$t.Interval = [TimeSpan]::FromMilliseconds(100)
+`$t.Add_Tick({ if (Test-Path '$flag') { `$tb.Clear(); Remove-Item '$flag' -ErrorAction SilentlyContinue } })
+`$t.Start()
 `$w.Add_ContentRendered({ `$tb.Focus() | Out-Null })
 `$w.ShowDialog() | Out-Null
 "@ | Set-Content $helper -Encoding ASCII
@@ -162,8 +168,10 @@ function Shot($name) {
   Write-Host "screenshot $name.png"
 }
 function Clear {
-  [D]::Tap(0x1B); [D]::Tap(0x1B)
-  [D]::Chord([uint16[]](0x11), 0x41); [D]::Tap(0x08); [D]::Tap(0x08)
+  [D]::Tap(0x1B); [D]::Tap(0x1B)   # no composition or list left
+  Start-Sleep -Milliseconds 300
+  Set-Content $flag 'x'
+  for ($i = 0; $i -lt 30 -and (Test-Path $flag); $i++) { Start-Sleep -Milliseconds 100 }
   Start-Sleep -Milliseconds 300
 }
 function FirstCandidate {
