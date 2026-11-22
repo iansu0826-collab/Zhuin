@@ -17,11 +17,11 @@ jobs:
       - name: Traditional Chinese fonts (Microsoft JhengHei)
         shell: pwsh
         continue-on-error: true
+        timeout-minutes: 8
         run: |
-          Get-ChildItem C:\Windows\Fonts -Filter 'msjh*' | Select-Object Name
-          $cap = Get-WindowsCapability -Online | Where-Object Name -like 'Language.Fonts.Hant*'
-          $cap | Select-Object Name, State
-          $cap | Where-Object State -ne 'Installed' | Add-WindowsCapability -Online
+          $have = Get-ChildItem C:\Windows\Fonts -Filter 'msjh*'
+          Get-ChildItem C:\Windows\Fonts | Where-Object Name -match 'msjh|mingli|msyh|simsun|kaiu|yugoth' | Select-Object Name
+          if (-not $have) { Add-WindowsCapability -Online -Name 'Language.Fonts.Hant~~~und-HANT~0.0.1.0' }
           Get-ChildItem C:\Windows\Fonts -Filter 'msjh*' | Select-Object Name
       - name: Install the latest release
         shell: pwsh
