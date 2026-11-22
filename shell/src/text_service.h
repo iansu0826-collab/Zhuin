@@ -88,7 +88,9 @@ class TextService : public ITfTextInputProcessorEx,
 
   void ApplyResult(ITfContext* ctx);   // render session state: commit text, preedit, candidates
   void UpdateCandidates();
-  void AbortAndReset();                // focus lost / deactivate: commit what is there
+  // Focus lost / deactivate / mode switch: commit what is there. keepInside: a commit that ends
+  // inside a bracket pair leaves the caret there (not when the focus moved away).
+  void AbortAndReset(bool keepInside = false);
   void CheckReload();                  // settings / user words changed on disk?
   void InsertText(ITfContext* ctx, const std::wstring& text);
   void OnPick(int row);                // mouse click on a candidate / symbol row
@@ -107,8 +109,7 @@ class TextService : public ITfTextInputProcessorEx,
 
   HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);
   HRESULT SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret);
-  // caretBack: the caret that many UTF-16 units before the end of the text (inside a bracket pair).
-  HRESULT EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText, int caretBack = 0);
+  HRESULT EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText);
 
   ITfThreadMgr* threadMgr_ = nullptr;
   TfClientId clientId_ = TF_CLIENTID_NULL;
@@ -141,9 +142,9 @@ class TextService : public ITfTextInputProcessorEx,
   static bool Transitory(ITfContext* ctx);
   bool InsertPair(ITfContext* ctx, wchar_t open);  // "()" with the caret between
   bool StepOver(ITfContext* ctx, wchar_t close);   // the next character is `close`: move past it
-  // After a commit that ended inside a bracket pair: if the caret is still right after the
-  // closing bracket `close` (some programs put it at the end), move it `back` units back.
-  void KeepCaretInside(ITfContext* ctx, int back, wchar_t close);
+  // Moves the caret with arrow key presses (Left / Right), as the user would: programs that
+  // ignore an input method's caret placement after a commit (Chromium, terminals) follow them.
+  static void PressArrows(WORD vk, int times);
   bool asyncEdit_ = false;  // edit sessions requested outside key events must be asynchronous
   RECT anchor_ = {};
   HWND viewWnd_ = nullptr;  // the document's window (owner of the candidate window in immersive mode)

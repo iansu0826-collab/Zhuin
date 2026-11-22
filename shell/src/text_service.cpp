@@ -3,6 +3,7 @@
 #include <inputscope.h>
 #include <shellapi.h>
 #include <new>
+#include <vector>
 
 namespace {
 
@@ -43,6 +44,8 @@ void SafeRelease(T*& p) {
 }
 
 bool KeyDown(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
+
+const ULONG_PTR kInjectedArrow = 0x5A48494E;  // "ZHIN": our own arrow presses (see PressArrows)
 
 // English mode auto-pairing: the closing partner of an opening bracket or double quote (also
 // full width), or 0.
@@ -394,7 +397,9 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, B
   if (!eaten) return E_INVALIDARG;
   transitory_ = Transitory(ctx);
   // The caret moved away from the pairs inserted before: closing keys type as usual again.
-  if ((wp >= VK_PRIOR && wp <= VK_DOWN) || wp == VK_RETURN || wp == VK_TAB || wp == VK_ESCAPE) autoClosed_ = 0;
+  if (((wp >= VK_PRIOR && wp <= VK_DOWN) || wp == VK_RETURN || wp == VK_TAB || wp == VK_ESCAPE) &&
+      GetMessageExtraInfo() != static_cast<LPARAM>(kInjectedArrow))
+    autoClosed_ = 0;
   // Keys pass straight through a password field, so OnKeyDown would never see that the focus
   // moved on to an ordinary field of the same document: look again here.
   if (field_ == Field::Secure) field_ = CheckField(ctx);
@@ -517,7 +522,7 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
 void TextService::ToggleChinese() { SetChinese(!chinese_, true); }
 
 void TextService::SetChinese(bool on, bool remember) {
-  if (engine_.Composing()) AbortAndReset();
+  if (engine_.Composing()) AbortAndReset(true);
   if (engine_.Choosing()) {  // associated phrases
     engine_.Reset();
     HideCandidates();
@@ -600,19 +605,20 @@ bool TextService::InsertPair(ITfContext* ctx, wchar_t open) {
     HRESULT hr = insert->InsertTextAtSelection(ec, 0, pair, 2, &range);
     insert->Release();
     if (FAILED(hr) || !range) return FAILED(hr) ? hr : E_FAIL;
-    // The caret between the two.
-    range->Collapse(ec, TF_ANCHOR_START);
-    LONG moved = 0;
-    range->ShiftEnd(ec, 1, &moved, nullptr);
+    // The caret after the two (then Left puts it between: see PressArrows).
     range->Collapse(ec, TF_ANCHOR_END);
     TF_SELECTION sel = {};
     sel.range = range;
     sel.style.ase = TF_AE_NONE;
-    ok = moved == 1 && SUCCEEDED(ctx->SetSelection(ec, 1, &sel));
+    ctx->SetSelection(ec, 1, &sel);
+    ok = true;
     range->Release();
     return S_OK;
   });
-  if (ok) ++autoClosed_;
+  if (ok) {
+    PressArrows(VK_LEFT, 1);
+    ++autoClosed_;
+  }
   return ok;
 }
 
@@ -628,45 +634,42 @@ bool TextService::StepOver(ITfContext* ctx, wchar_t close) {
     LONG moved = 0;
     wchar_t next = 0;
     ULONG n = 0;
-    if (empty && SUCCEEDED(r->ShiftEnd(ec, 1, &moved, nullptr)) && moved == 1 && SUCCEEDED(r->GetText(ec, 0, &next, 1, &n)) &&
-        n == 1 && next == close) {
-      r->Collapse(ec, TF_ANCHOR_END);
-      sel.style.ase = TF_AE_NONE;
-      ok = SUCCEEDED(ctx->SetSelection(ec, 1, &sel));
-    }
+    ok = empty && SUCCEEDED(r->ShiftEnd(ec, 1, &moved, nullptr)) && moved == 1 && SUCCEEDED(r->GetText(ec, 0, &next, 1, &n)) &&
+         n == 1 && next == close;
     r->Release();
     return S_OK;
   });
-  if (ok && autoClosed_ > 0) --autoClosed_;
+  if (ok) {
+    PressArrows(VK_RIGHT, 1);
+    if (autoClosed_ > 0) --autoClosed_;
+  }
   return ok;
 }
 
-void TextService::KeepCaretInside(ITfContext* ctx, int back, wchar_t close) {
-  Run(ctx, [&](TfEditCookie ec) -> HRESULT {
-    TF_SELECTION sel = {};
-    ULONG got = 0;
-    if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
-    ITfRange* r = sel.range;
-    BOOL empty = FALSE;
-    r->IsEmpty(ec, &empty);
-    ITfRange* probe = nullptr;
-    if (empty && SUCCEEDED(r->Clone(&probe)) && probe) {
-      LONG moved = 0;
-      wchar_t prev = 0;
-      ULONG n = 0;
-      // Still right after the closing bracket: put it back inside.
-      if (SUCCEEDED(probe->ShiftStart(ec, -1, &moved, nullptr)) && moved == -1 && SUCCEEDED(probe->GetText(ec, 0, &prev, 1, &n)) &&
-          n == 1 && prev == close) {
-        r->ShiftStart(ec, -back, &moved, nullptr);
-        r->Collapse(ec, TF_ANCHOR_START);
-        sel.style.ase = TF_AE_NONE;
-        ctx->SetSelection(ec, 1, &sel);
-      }
-      probe->Release();
-    }
-    r->Release();
-    return S_OK;
-  });
+void TextService::PressArrows(WORD vk, int times) {
+  if (times <= 0) return;
+  // A Shift still held (the bracket was typed with Shift) would turn the arrow into a selection:
+  // released around the presses and pressed again after.
+  const bool lshift = (GetAsyncKeyState(VK_LSHIFT) & 0x8000) != 0, rshift = (GetAsyncKeyState(VK_RSHIFT) & 0x8000) != 0;
+  std::vector<INPUT> in;
+  auto key = [&](WORD k, bool up, bool extended) {
+    INPUT i = {};
+    i.type = INPUT_KEYBOARD;
+    i.ki.wVk = k;
+    i.ki.wScan = static_cast<WORD>(MapVirtualKeyW(k, MAPVK_VK_TO_VSC));
+    i.ki.dwFlags = (up ? KEYEVENTF_KEYUP : 0) | (extended ? KEYEVENTF_EXTENDEDKEY : 0);
+    i.ki.dwExtraInfo = kInjectedArrow;
+    in.push_back(i);
+  };
+  if (lshift) key(VK_LSHIFT, true, false);
+  if (rshift) key(VK_RSHIFT, true, true);
+  for (int t = 0; t < times; ++t) {
+    key(vk, false, true);
+    key(vk, true, true);
+  }
+  if (lshift) key(VK_LSHIFT, false, false);
+  if (rshift) key(VK_RSHIFT, false, true);
+  SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
 }
 
 bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
@@ -848,8 +851,8 @@ void TextService::ApplyResult(ITfContext* ctx) {
     const bool stepped = move > 0 && !composition_ && commit.size() == 1 && StepOver(ctx, commit[0]);
     const int back = move < 0 ? -move : 0;
     if (!stepped) {
-      Run(ctx, [this, ctx, commit, back](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &commit, back); });
-      if (back > 0) KeepCaretInside(ctx, back, commit.back());
+      Run(ctx, [this, ctx, commit](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &commit); });
+      if (back > 0) PressArrows(VK_LEFT, back);  // ended inside a bracket pair: back between them
     }
   }
   if (composing) {
@@ -968,7 +971,7 @@ void TextService::OnCandidateMenu(int row) {
   if (engine_.CandidateMenu(static_cast<unsigned>(row))) UpdateCandidates();
 }
 
-void TextService::AbortAndReset() {
+void TextService::AbortAndReset(bool keepInside) {
   // Focus moved or the IME is going away: keep what the user typed.
   engine_.Flush();
   int move = 0;
@@ -978,8 +981,8 @@ void TextService::AbortAndReset() {
   if (composition_ && composingCtx_) {
     ITfContext* ctx = composingCtx_;
     ctx->AddRef();
-    Run(ctx, [this, ctx, text, back](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &text, back); });
-    if (back > 0 && !text.empty()) KeepCaretInside(ctx, back, text.back());
+    Run(ctx, [this, ctx, text](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &text); });
+    if (keepInside && back > 0) PressArrows(VK_LEFT, back);
     ctx->Release();
   }
   SafeRelease(composition_);
@@ -1090,17 +1093,12 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
 }
 
 // Replaces the composition text with *finalText (if given), clears the underline and ends the composition.
-HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText, int caretBack) {
-  // The caret at the end of `range`, or caretBack characters before it.
+HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText) {
+  // The caret at the end of `range`.
   auto caretAt = [&](ITfRange* range) {
     ITfRange* end = nullptr;
     if (FAILED(range->Clone(&end)) || !end) return;
     end->Collapse(ec, TF_ANCHOR_END);
-    if (caretBack > 0) {
-      LONG moved = 0;
-      end->ShiftStart(ec, -caretBack, &moved, nullptr);
-      end->Collapse(ec, TF_ANCHOR_START);
-    }
     TF_SELECTION sel = {};
     sel.range = end;
     sel.style.ase = TF_AE_NONE;
@@ -1115,7 +1113,6 @@ HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const 
       if (SUCCEEDED(ctx->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(&insert)))) {
         ITfRange* range = nullptr;
         insert->InsertTextAtSelection(ec, 0, finalText->c_str(), static_cast<LONG>(finalText->size()), &range);
-        if (range && caretBack > 0) caretAt(range);
         SafeRelease(range);
         insert->Release();
       }
@@ -1131,15 +1128,10 @@ HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const 
       prop->Clear(ec, range);
       prop->Release();
     }
-    // Move the caret after the committed text (or inside its bracket pair); again once the
-    // composition has ended: Chromium puts the caret at the end of the composition then.
-    caretAt(range);
-    composition_->EndComposition(ec);
-    if (caretBack > 0) caretAt(range);
+    caretAt(range);  // after the committed text
     range->Release();
-  } else {
-    composition_->EndComposition(ec);
   }
+  composition_->EndComposition(ec);
   SafeRelease(composition_);
   SafeRelease(composingCtx_);
   return S_OK;
