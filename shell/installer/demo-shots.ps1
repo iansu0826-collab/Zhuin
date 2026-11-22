@@ -128,7 +128,7 @@ $helper = Join-Path $env:TEMP 'zhuin-demo.ps1'
 @"
 Add-Type -AssemblyName PresentationFramework
 `$w = New-Object System.Windows.Window
-`$w.Title = 'Zhuin'; `$w.Width = 640; `$w.Height = 130; `$w.Left = 60; `$w.Top = 60
+`$w.Title = 'Zhuin'; `$w.Width = 660; `$w.Height = 560; `$w.Left = 40; `$w.Top = 30
 `$w.WindowStartupLocation = 'Manual'; `$w.ResizeMode = 'NoResize'
 `$tb = New-Object System.Windows.Controls.TextBox
 `$tb.FontSize = 26; `$tb.AcceptsReturn = `$true; `$tb.BorderThickness = 0; `$tb.Padding = '8'
@@ -149,17 +149,23 @@ for ($i = 0; $i -lt 5 -and -not ([D]::Layout($wh)).EndsWith('0404'); $i++) { [D]
 Write-Host "keyboard layout: $([D]::Layout($wh))"
 Start-Sleep -Seconds 6   # the model loads in the background
 
-# The text box and the IME's windows, with a margin.
+# The window (a large white one, so the IME's windows lie on it), down to just below the lowest
+# of the IME's windows.
 function Shot($name) {
   Start-Sleep -Milliseconds 900
   $r = [D]::Rect($wh)
-  $l = $r.L; $t = $r.T; $rt = $r.Rt; $b = $r.B
-  foreach ($p in [D]::Popups([uint32]$wp.Id)) { $l = [Math]::Min($l, $p.L); $t = [Math]::Min($t, $p.T); $rt = [Math]::Max($rt, $p.Rt); $b = [Math]::Max($b, $p.B) }
+  $b = $r.T + 150
+  foreach ($p in [D]::Popups([uint32]$wp.Id)) { $b = [Math]::Max($b, $p.B + 14) }
+  $b = [Math]::Min($b, $r.B - 8)
   $path = Join-Path $Out "$name.png"
-  [D]::Shot($path, $l - 12, $t - 12, $rt + 12, $b + 12)
+  [D]::Shot($path, $r.L + 8, $r.T, $r.Rt - 8, $b)
   Write-Host "screenshot $name.png"
 }
-function Clear { [D]::Tap(0x1B); [D]::Tap(0x1B); [D]::Chord([uint16[]](0x11), 0x41); [D]::Tap(0x2E); Start-Sleep -Milliseconds 300 }
+function Clear {
+  [D]::Tap(0x1B); [D]::Tap(0x1B)
+  [D]::Chord([uint16[]](0x11), 0x41); [D]::Tap(0x08); [D]::Tap(0x08)
+  Start-Sleep -Milliseconds 300
+}
 function FirstCandidate {
   $p = [D]::Popups([uint32]$wp.Id) | Sort-Object { ($_.Rt - $_.L) * ($_.B - $_.T) } -Descending | Select-Object -First 1
   return $p
@@ -173,7 +179,7 @@ Clear; [D]::Type($sentence); Shot '01-sentence'
 [D]::Tap(0x24); [D]::Tap(0x28); Shot '02-candidates'
 # 3. Right-click on a candidate: its actions.
 $p = FirstCandidate
-if ($p) { [D]::RightClick($p.L + 40, $p.T + 60); Shot '03-candidate-actions' }
+if ($p) { [D]::RightClick($p.L + 40, $p.T + 60); [D]::MoveMouse(1000, 740); Shot '03-candidate-actions' }
 [D]::Tap(0x1B); [D]::Tap(0x1B); [D]::Tap(0x0D); [D]::Tap(0x0D)
 # 4. Reconversion: the committed text back into the composition (Ctrl+Alt+R).
 [D]::Tap(0x25)   # Left: caret after hao, before the line break
@@ -193,24 +199,19 @@ Clear; [D]::Type('('); [D]::Type('su3cl3'); Shot '08-bracket-pair'
 Clear; [D]::Type('12345'); [D]::Tap(0x28); Shot '09-numbers'
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 9. Mixed English: letters that spell no Bopomofo stay English.
-Clear; [D]::Type('iPhone'); [D]::Type('ji3 cl3 o4 '); Shot '10-mixed-english'
+Clear; [D]::Type('release2jo4187'); Shot '10-mixed-english'   # release + dui ba
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 # 10. Bopomofo as typed (Up).
 Clear; [D]::Type('su3cl3'); [D]::Tap(0x26); Shot '11-bopomofo'
 # 11. Enlarged glyph under the mouse.
 Clear; [D]::Type('ej/4qup3'); [D]::Tap(0x28)
 $p = FirstCandidate
-if ($p) { [D]::MoveMouse($p.L + 40, $p.T + 60); Shot '12-zoom'; [D]::MoveMouse(900, 700) }
+if ($p) { [D]::MoveMouse($p.L + 40, $p.T + 60); Shot '12-zoom'; [D]::MoveMouse(1000, 740) }
+# 12. A word chosen once is used in other sentences: gong pin corrected, then gei wo gong pin.
+[D]::Type('2'); [D]::Tap(0x0D)   # the second candidate, committed
+Clear; [D]::Type('eo3ji3ej/4qup3'); Shot '13-learned'
 [D]::Tap(0x1B); [D]::Tap(0x1B)
 
 Stop-Process -Id $wp.Id -Force -ErrorAction SilentlyContinue
 
-# 12. Start search (Win+S): the candidate list over the search panel.
-[D]::Chord([uint16[]](0x5B), 0x53)
-Start-Sleep -Seconds 5
-[D]::Type('vm03y4'); Start-Sleep -Seconds 2; [D]::Tap(0x28); Start-Sleep -Seconds 1
-$screen = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-[D]::Shot((Join-Path $Out '13-start-search.png'), 0, [int]($screen.Height * 0.45), [int]($screen.Width * 0.6), $screen.Height)
-Write-Host 'screenshot 13-start-search.png'
-[D]::Tap(0x1B); [D]::Tap(0x1B); [D]::Tap(0x1B)
 Get-ChildItem $Out | Select-Object Name, Length
