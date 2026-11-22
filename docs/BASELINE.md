@@ -236,3 +236,45 @@ jieba 斷詞（HMM 關閉）會把不認得的詞切成單字。在 4.7 GB 斷�
 
 ## 重現
 見 `docs/DATA.md`。
+
+
+## v14／v15 實驗：樂詞網學術名詞、電影字幕口語語料（未採用）
+
+新增三個測試集（`data/build`，不提交）：
+- **學術**（3,000 句）：維基與口語 held-out 中含樂詞網 4 字以上名詞的子句。
+- **字幕對話**（2,999 句）：OpenSubtitles zh_TW 的 held-out（每 100 句取 1 句，不參與訓練）。
+- **真實聊天**（1,548 句）：一份 LINE 群組聊天紀錄（只在本機，不提交）。
+
+讀音：pypinyin 直接讀繁體字錯很多（長途 ㄓㄤˇ、電子 ㄗ˙、骨質 ㄓˋ），新測試集改為「轉簡體後用 pypinyin＋jieba 斷詞後的詞庫讀音＋台灣讀音修正」（`tools/reread_testset.py`）。
+
+每百字選字次數（越低越好）：
+
+| 測試集 | v13（交付版） | v14 樂詞網名詞（含複合詞） | v14b 只加詞庫沒有的名詞 | v15 v13＋字幕 ×3 |
+|---|---|---|---|---|
+| 維基（test.tsv） | 3.41 | 3.42 | 3.41 | 3.39 |
+| 口語網頁（test_cc.tsv） | 3.15 | 3.20 | 3.17 | 3.23 |
+| 單詞 | 3.67 | 3.67 | 3.67 | 3.67 |
+| 口語回歸 | 0.00 | 0.00 | 0.00 | 0.00 |
+| **學術** | **1.28** | 1.41 | 1.31 | 1.28 |
+| **字幕對話** | **2.63** | 2.63 | 2.61 | 2.17 |
+| **真實聊天** | **3.15** | 3.17 | 3.14 | 3.25 |
+
+- **樂詞網**：158 個學術名詞檔約 99 萬個中文名詞（去掉物種名錄、外國人名地名、化學結構式），其中 96 萬個詞庫沒有；在語料中出現 20 次以上、過濾掉片語（自己的、過程中、很高）與大陸用語寫法（關于、聯系）後剩 6.9 萬個。
+  - v14 把它們都加入詞庫，語料中相鄰的詞（政治 人物、發電 系統）合併計算（`train --join`）：合併會「搶走」組成詞的次數（系統→ 係統／繫統、關係→ 關系），學術反而 1.28 → 1.41。
+  - v14b 只加組不成現有詞的 3.6 萬個（塵蟎、羰基鐵），只在連續單字中合併：各測試集持平。v13 在學術測試集的 402 句錯誤中，只有 14 句與新名詞有關；其餘是同音字與異體寫法（計劃／計畫、台／臺、他／她）。
+- **OpenSubtitles zh_TW**（OPUS，v2018＋v2024，去重、去簡體字、去字幕組資訊後 210 萬行、約 2,000 萬字）以 3 倍權重加入：字幕測試 2.63 → 2.17，但真實聊天 3.15 → 3.25、口語網頁 3.15 → 3.23 變差。字幕多為翻譯腔（大陸用語轉繁體），不等於台灣的聊天口語。
+- 結論：兩者都沒有在一般與聊天文字上明顯改善，不發佈。真實聊天的錯誤主要是：同音字（再／在、的／得）、他／她／你／妳、人名、課程縮寫（工數、機統）、語氣詞 欸（語料讀音多為 ㄞ）。
+
+```bash
+# 樂詞網（terms.naer.edu.tw 下載專區 → 學術名詞）解壓到 data/raw/naer/x/
+python3 tools/naer_terms.py data/raw/naer/x > data/raw/naer/terms_all.tsv
+target/release/zhuin count-words --words terms_new.tsv --corpus data/build/corpus_all_seg.txt > terms_counts.tsv
+python3 tools/filter_terms.py data/build/lexicon_v10.tsv terms_counts.tsv 20 > terms_keep.tsv
+python3 tools/term_readings.py data/build/lexicon_v10.tsv terms_keep.tsv > terms_read.tsv   # 再經 taiwan_readings.py
+# 字幕：OPUS-OpenSubtitles mono zh_TW / zh_tw
+python3 tools/prepare_subtitles.py zh_TW_2024.txt.gz zh_tw_2018.txt.gz subs_train.txt subs_heldout.txt
+python3 tools/make_academic_testset.py data/raw/naer/terms_all.tsv data/build/test_all.tsv data/build/test_cc_all.tsv > test_academic.tsv
+python3 tools/reread_testset.py data/build/lexicon_v10.tsv test_academic.tsv data/raw/dict.txt.big > test_academic_r.tsv
+```
+
+訓練時的記憶體：原始三連詞次數改為 64 個分片、鍵壓縮成 63 位元，尖峰約 11 GB（加入更多詞或語料時不會再被系統終止）；同一份語料的結果與之前相同。
