@@ -46,6 +46,7 @@ void SafeRelease(T*& p) {
 bool KeyDown(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
 
 const ULONG_PTR kInjectedArrow = 0x5A48494E;  // "ZHIN": our own arrow presses (see PressArrows)
+bool Injected() { return GetMessageExtraInfo() == static_cast<LPARAM>(kInjectedArrow); }
 
 // English mode auto-pairing: the closing partner of an opening bracket or double quote (also
 // full width), or 0.
@@ -395,11 +396,14 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
 
 STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
+  if (Injected()) {  // our own arrow presses (and the Shift put back around them): the program's
+    *eaten = FALSE;
+    shiftAlone_ = false;
+    return S_OK;
+  }
   transitory_ = Transitory(ctx);
   // The caret moved away from the pairs inserted before: closing keys type as usual again.
-  if (((wp >= VK_PRIOR && wp <= VK_DOWN) || wp == VK_RETURN || wp == VK_TAB || wp == VK_ESCAPE) &&
-      GetMessageExtraInfo() != static_cast<LPARAM>(kInjectedArrow))
-    autoClosed_ = 0;
+  if ((wp >= VK_PRIOR && wp <= VK_DOWN) || wp == VK_RETURN || wp == VK_TAB || wp == VK_ESCAPE) autoClosed_ = 0;
   // Keys pass straight through a password field, so OnKeyDown would never see that the focus
   // moved on to an ordinary field of the same document: look again here.
   if (field_ == Field::Secure) field_ = CheckField(ctx);
@@ -415,6 +419,10 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, B
 STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
   *eaten = FALSE;
+  if (Injected()) {
+    shiftAlone_ = false;
+    return S_OK;
+  }
   shiftAlone_ = (wp == VK_SHIFT);
   if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU) return S_OK;
 
