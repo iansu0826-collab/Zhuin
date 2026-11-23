@@ -382,7 +382,7 @@ if ($UpgradeMsi) {
   $mods = @((Get-Process -Id $wp.Id).Modules | Where-Object { $_.ModuleName -eq 'zhuin_ffi.dll' } | ForEach-Object { $_.FileName })
   $mods | ForEach-Object { Write-Host "INFO  zhuin_ffi.dll loaded: $_" }
   Check 'the open program uses the new version''s engine' (@($mods | Where-Object { $_ -like "$newDir\*" }).Count -ge 1)
-  Check 'typing still works after the switch' ($t6.Contains($Expect + "`r`n" + $Expect) -or $t6.Contains($Expect + "`n" + $Expect) -or $t6.EndsWith($Expect + "`r`n") -or $t6.EndsWith($Expect + "`n"))
+  Check 'typing still works after the switch' ($t6.Contains($Expect + $Expect))   # (Enter only commits)
 }
 
 Write-Host '--- Start search (Win+S): the user word, and the candidate list'
