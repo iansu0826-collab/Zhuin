@@ -196,6 +196,9 @@ fn main() -> std::io::Result<()> {
             if let Some(m) = flag(rest, "--lone-mix").and_then(|s| s.parse().ok()) {
                 engine.opts.lone_mix = m;
             }
+            if let Some(w) = flag(rest, "--words") {
+                engine.load_user_words(BufReader::new(File::open(&w)?))?;
+            }
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
             let cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
             // --learn: as a user correcting and committing each sentence in order (learning on);
