@@ -229,7 +229,7 @@ bool AskPrograms(const std::wstring& text, const std::vector<std::wstring>& manu
     all += L"\n\n另外請自行重新開啟：";
     for (size_t i = 0; i < manualNames.size() && i < 6; ++i) all += (i ? L"、" : L"") + manualNames[i];
   }
-  const int width = 300, textH = 90 + (manualNames.empty() ? 0 : 16), rowH = 12;
+  const int width = 300, textH = 62 + (manualNames.empty() ? 0 : 18), rowH = 13;
   const int n = static_cast<int>(std::min<size_t>(choices.size(), 16));
   const int height = 8 + textH + n * rowH + 30;
   const int items = 1 + n + 2;
@@ -387,13 +387,20 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
     }
     report += std::wstring(kind) + L"\t" + p.strAppName + L"\t" + path + L"\r\n";
     const bool dup = std::any_of(choices.begin(), choices.end(), [&](const Choice& c) { return c.process.dwProcessId == p.Process.dwProcessId; });
+    // A name to show: Restart Manager's (the file description), else the file name.
+    std::wstring shown = p.strAppName;
+    if (shown.empty()) {
+      shown = exe;
+      const size_t dot = shown.find_last_of(L'.');
+      if (dot != std::wstring::npos) shown.resize(dot);
+    }
     if (wcscmp(kind, L"restart") == 0 && !dup) {
-      choices.push_back({p.strAppName, path, p.Process, true});
+      choices.push_back({shown, path, p.Process, true});
     } else if (wcscmp(kind, L"manual") == 0 && !dup) {
       // A program we can start again (its file is known): offered, not ticked; else named.
       if (!path.empty() && (p.ApplicationType == RmMainWindow || p.ApplicationType == RmOtherWindow))
-        choices.push_back({p.strAppName, path, p.Process, false});
-      else add(manualNames, p.strAppName);
+        choices.push_back({shown, path, p.Process, false});
+      else add(manualNames, shown);
     }
   }
   if (!dryRun.empty()) {  // CI: write the decisions instead of asking
