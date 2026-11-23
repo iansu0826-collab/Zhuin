@@ -163,6 +163,9 @@ Add-Type -Name K -Namespace W -MemberDefinition '[System.Runtime.InteropServices
 $hostExe = Join-Path $env:RUNNER_TEMP 'zhuinholder.exe'
 Copy-Item "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" $hostExe -Force
 $hold2 = Start-Process $hostExe -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$holder2`"" -PassThru
+Start-Sleep -Seconds 6
+$m2 = @(try { (Get-Process -Id $hold2.Id).Modules | Where-Object { $_.ModuleName -like 'zhuin*' } | ForEach-Object { $_.FileName } } catch { "error: $_" })
+Write-Host "INFO  holder with a window: running=$(-not $hold2.HasExited) modules: $($m2 -join ', ')"
 Start-Sleep -Seconds 4
 $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$NextMsi`"" -PassThru
 $null = $p.Handle
