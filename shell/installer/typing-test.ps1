@@ -378,6 +378,7 @@ if ($UpgradeMsi) {
   [T]::Type($Keys)
   [T]::Tap(0x0D)
   $t6 = WpfText
+  Write-Host "INFO  text after the switch: '$($t6.Substring([Math]::Max(0, $t6.Length - 40)))'"
   $mods = @((Get-Process -Id $wp.Id).Modules | Where-Object { $_.ModuleName -eq 'zhuin_ffi.dll' } | ForEach-Object { $_.FileName })
   $mods | ForEach-Object { Write-Host "INFO  zhuin_ffi.dll loaded: $_" }
   Check 'the open program uses the new version''s engine' (@($mods | Where-Object { $_ -like "$newDir\*" }).Count -ge 1)
