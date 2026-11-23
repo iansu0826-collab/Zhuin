@@ -391,7 +391,8 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
       choices.push_back({p.strAppName, path, p.Process, true});
     } else if (wcscmp(kind, L"manual") == 0 && !dup) {
       // A program we can start again (its file is known): offered, not ticked; else named.
-      if (!path.empty() && p.ApplicationType == RmMainWindow) choices.push_back({p.strAppName, path, p.Process, false});
+      if (!path.empty() && (p.ApplicationType == RmMainWindow || p.ApplicationType == RmOtherWindow))
+        choices.push_back({p.strAppName, path, p.Process, false});
       else add(manualNames, p.strAppName);
     }
   }

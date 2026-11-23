@@ -175,7 +175,7 @@ Check 'upgrade finished page' ($null -ne $w)
 if ($w) { Write-Host "      $($w.Item2)"; Shot '6-upgrade-finished'; Press $w $ENTER }
 $box = WaitBox 'Zhuin' 30
 Check 'the list of programs still using the old version' ($null -ne $box)
-if ($box) { Check 'the program with a window is offered with a check box' ($box.Item2 -match 'zhuinholder|Holder') }
+if ($box) { Check 'programs with a window are offered with check boxes' ($box.Item2 -match '\(&R\)') }
 if ($box) {
   Write-Host "      $($box.Item2)"
   Shot '7-upgrade-programs'
