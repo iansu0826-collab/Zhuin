@@ -150,6 +150,19 @@ Add-Type -Name K -Namespace W -MemberDefinition '[System.Runtime.InteropServices
 Start-Sleep -Seconds 600
 "@ | Set-Content $holder
 $hold = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "`"$holder`"" -PassThru
+# And a program with a window holding it (offered in the list with a check box).
+$holder2 = Join-Path $env:RUNNER_TEMP 'zhuin-ui-holder2.ps1'
+@"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -Name K -Namespace W -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string p);'
+[W.K]::LoadLibraryW('$dest\x64\zhuin_ffi.dll') | Out-Null
+`$f = New-Object System.Windows.Forms.Form
+`$f.Text = 'Holder'; `$f.Width = 300; `$f.Height = 120
+[void]`$f.ShowDialog()
+"@ | Set-Content $holder2
+$hostExe = Join-Path $env:RUNNER_TEMP 'zhuinholder.exe'
+Copy-Item "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" $hostExe -Force
+$hold2 = Start-Process $hostExe -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$holder2`"" -PassThru
 Start-Sleep -Seconds 4
 $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$NextMsi`"" -PassThru
 $null = $p.Handle
@@ -162,6 +175,7 @@ Check 'upgrade finished page' ($null -ne $w)
 if ($w) { Write-Host "      $($w.Item2)"; Shot '6-upgrade-finished'; Press $w $ENTER }
 $box = WaitBox 'Zhuin' 30
 Check 'the list of programs still using the old version' ($null -ne $box)
+if ($box) { Check 'the program with a window is offered with a check box' ($box.Item2 -match 'zhuinholder|Holder') }
 if ($box) {
   Write-Host "      $($box.Item2)"
   Shot '7-upgrade-programs'
@@ -173,6 +187,7 @@ Check "upgrade exit code ($($p.ExitCode))" ($p.ExitCode -eq 0)
 if ($explorerBefore) { Check 'File Explorer still running' ($null -ne (Get-Process explorer -ErrorAction SilentlyContinue)) }
 else { Write-Host 'INFO  no File Explorer on this machine' }
 Stop-Process -Id $hold.Id -Force -ErrorAction SilentlyContinue
+Stop-Process -Id $hold2.Id -Force -ErrorAction SilentlyContinue
 
 Write-Host '--- 3. installing the older version again: failure page'
 $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$Msi`"" -PassThru
