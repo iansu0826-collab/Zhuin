@@ -389,7 +389,8 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
     const bool dup = std::any_of(choices.begin(), choices.end(), [&](const Choice& c) { return c.process.dwProcessId == p.Process.dwProcessId; });
     // A name to show: Restart Manager's (the file description), else the file name.
     std::wstring shown = p.strAppName;
-    if (shown.empty()) {
+    shown.erase(std::remove_if(shown.begin(), shown.end(), [](wchar_t c) { return c < 0x20; }), shown.end());
+    if (shown.find_first_not_of(L" \t\u3000") == std::wstring::npos) {
       shown = exe;
       const size_t dot = shown.find_last_of(L'.');
       if (dot != std::wstring::npos) shown.resize(dot);
