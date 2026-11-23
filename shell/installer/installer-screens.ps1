@@ -150,19 +150,22 @@ Add-Type -Name K -Namespace W -MemberDefinition '[System.Runtime.InteropServices
 Start-Sleep -Seconds 600
 "@ | Set-Content $holder
 $hold = Start-Process pwsh -ArgumentList '-NoProfile', '-File', "`"$holder`"" -PassThru
-# And a program with a window holding it (offered in the list with a check box).
-$holder2 = Join-Path $env:RUNNER_TEMP 'zhuin-ui-holder2.ps1'
-@"
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -Name K -Namespace W -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] public static extern System.IntPtr LoadLibraryW(string p);'
-[W.K]::LoadLibraryW('$dest\x64\zhuin_ffi.dll') | Out-Null
-`$f = New-Object System.Windows.Forms.Form
-`$f.Text = 'Holder'; `$f.Width = 300; `$f.Height = 120
-[void]`$f.ShowDialog()
-"@ | Set-Content $holder2
-$hostExe = Join-Path $env:RUNNER_TEMP 'zhuinholder.exe'
-Copy-Item "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe" $hostExe -Force
-$hold2 = Start-Process $hostExe -ArgumentList '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-File', "`"$holder2`"" -PassThru
+# And a Windows program with a window holding it (offered in the list with a check box).
+$hostExe = Join-Path $env:RUNNER_TEMP 'ZhuinHolder.exe'
+Add-Type -OutputAssembly $hostExe -OutputType WindowsApplication -ReferencedAssemblies System.Windows.Forms -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+public static class P {
+  [DllImport("kernel32", CharSet = CharSet.Unicode)] static extern IntPtr LoadLibraryW(string p);
+  [STAThread] public static void Main(string[] a) {
+    LoadLibraryW(a[0]);
+    var f = new Form(); f.Text = "Holder"; f.Width = 300; f.Height = 120;
+    Application.Run(f);
+  }
+}
+"@
+$hold2 = Start-Process $hostExe -ArgumentList "`"$dest\x64\zhuin_ffi.dll`"" -PassThru
 Start-Sleep -Seconds 6
 $m2 = @(try { (Get-Process -Id $hold2.Id).Modules | Where-Object { $_.ModuleName -like 'zhuin*' } | ForEach-Object { $_.FileName } } catch { "error: $_" })
 Write-Host "INFO  holder with a window: running=$(-not $hold2.HasExited) modules: $($m2 -join ', ')"
