@@ -1527,7 +1527,7 @@ fn a_word_chosen_once_is_used_in_other_sentences_and_forget_is_per_word() {
                    選字\tㄒㄩㄢˇ ㄗˋ\t1\n選自\tㄒㄩㄢˇ ㄗˋ\t1\n他\tㄊㄚ\t1\n很\tㄏㄣˇ\t1\n好\tㄏㄠˇ\t1\n的\tㄉㄜ˙\t1\n";
     let mut corpus = String::new();
     for _ in 0..200 {
-        corpus.push_str("貢品\n他 的 貢品\n選自\n上 一下\n");
+        corpus.push_str("貢品\n他 的 貢品\n供品\n選自\n上 一下\n"); // 貢品 twice as common as 供品
     }
     for _ in 0..2000 {
         corpus.push_str("他 很 好\n給 我\n");

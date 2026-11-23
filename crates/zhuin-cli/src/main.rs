@@ -198,7 +198,17 @@ fn main() -> std::io::Result<()> {
             }
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
             let cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
-            let rep = evaluate(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"));
+            // --learn: as a user correcting and committing each sentence in order (learning on);
+            // --no-last-words: without using corrected words anywhere (0.12.2 behaviour).
+            let rep = if has(rest, "--learn") {
+                engine.use_last_words = !has(rest, "--no-last-words");
+                if let Some(v) = flag(rest, "--learned-loss").and_then(|s| s.parse().ok()) {
+                    engine.opts.learned_max_loss = v;
+                }
+                zhuin_core::eval::evaluate_learning(&mut engine, &cases, has(rest, "--verbose"))
+            } else {
+                evaluate(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"))
+            };
             println!("{}", rep);
         }
         "candidates" => {

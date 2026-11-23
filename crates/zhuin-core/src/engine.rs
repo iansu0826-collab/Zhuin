@@ -32,6 +32,9 @@ pub struct Options {
     pub lone_mix: f64,
     /// See [`USER_CONTEXT_MARGIN`].
     pub user_margin: f64,
+    /// A word chosen from the list before is used for its reading when the sentence scores at
+    /// most this much lower with it (log scale).
+    pub learned_max_loss: f64,
 }
 
 /// What comes before the cursor (see [`Engine::context_of`]): the last two words, and the
@@ -93,6 +96,7 @@ impl Default for Options {
             fuzzy: 0,
             lone_mix: 0.2,
             user_margin: USER_CONTEXT_MARGIN,
+            learned_max_loss: 2.0,
         }
     }
 }
@@ -228,6 +232,9 @@ pub struct Engine {
     /// Words whose sentence learning was forgotten since the user file was last appended to.
     user_forgotten: Vec<String>,
     learning: bool,
+    /// Use the words chosen from the list for their reading anywhere (see `record_last_word`);
+    /// off only for measurements.
+    pub use_last_words: bool,
     /// Toneless syllables that exist in the lexicon, and partial syllables (initial / initial+medial).
     valid_syl: HashSet<u16>,
     prefix_syl: HashSet<u16>,
@@ -269,6 +276,7 @@ impl Engine {
             unsaved_last_words: Vec::new(),
             user_forgotten: Vec::new(),
             learning: true,
+            use_last_words: true,
             valid_syl,
             prefix_syl,
         }
@@ -336,7 +344,7 @@ impl Engine {
         ctx: &Context,
     ) -> Vec<Candidate> {
         let out = self.decode(input, n_best, pins, &[], after_number, ctx);
-        if (self.user_entries.is_empty() && (self.last_words.is_empty() || !self.learning)) || out.is_empty() {
+        if (self.user_entries.is_empty() && (self.last_words.is_empty() || !self.learning || !self.use_last_words)) || out.is_empty() {
             return out;
         }
         // User words come first: wherever one matches the syllables it is used, unless the
@@ -346,12 +354,28 @@ impl Engine {
         let mut excludes: Vec<(usize, usize, u32)> = Vec::new();
         let mut best = out;
         let mut changed = false;
-        for (start, end, text) in self.user_spans(input) {
+        for (start, end, text, learned) in self.user_spans(input) {
             if pins.iter().any(|(ps, pe, _)| *ps < end && start < *pe) {
                 continue; // the user chose something there
             }
             let Some(wid) = self.lex.word_id(&text) else { continue };
             let top = &best[0];
+            if learned {
+                // A word chosen from the list before: used when it costs the sentence little
+                // (another homophone), not against what the rest of the sentence clearly says.
+                if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
+                    continue;
+                }
+                let mut with = pins.clone();
+                with.push((start, end, text.clone()));
+                let Some(forced) = self.decode(input, 1, &with, &excludes, after_number, ctx).into_iter().next() else { continue };
+                if top.score - forced.score < self.opts.learned_max_loss {
+                    pins = with;
+                    changed = true;
+                    best = vec![forced];
+                }
+                continue;
+            }
             if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
                 // Chosen: keep it unless the context asks for the best choice without it.
                 let mut ex = excludes.clone();
@@ -420,13 +444,13 @@ impl Engine {
 
     /// Where user words match the syllables exactly: (start, end, text), longest first, then
     /// left to right; at most a few.
-    fn user_spans(&self, input: &[Syllable]) -> Vec<(usize, usize, String)> {
+    fn user_spans(&self, input: &[Syllable]) -> Vec<(usize, usize, String, bool)> {
         let mut out = Vec::new();
         for s in 0..input.len() {
             for (len, eid, penalty) in self.matches_at(input, s) {
                 let e = self.lex.entry(eid);
                 if penalty == 0.0 && self.user_entries.contains(&e.source(eid)) && !self.hidden.contains(&e.word) {
-                    out.push((s, s + len, self.lex.word_str(e.word).to_string()));
+                    out.push((s, s + len, self.lex.word_str(e.word).to_string(), false));
                 }
             }
         }
@@ -434,7 +458,7 @@ impl Engine {
         out.dedup();
         out.truncate(MAX_USER_SPANS);
         // Then words the user chose from the list before (the latest choice for a reading).
-        if self.learning && !self.last_words.is_empty() {
+        if self.learning && self.use_last_words && !self.last_words.is_empty() {
             let mut learned = Vec::new();
             for s in 0..input.len() {
                 for (len, eid, penalty) in self.matches_at(input, s) {
@@ -445,8 +469,8 @@ impl Engine {
                     let e = self.lex.entry(eid);
                     let text = self.lex.word_str(e.word);
                     if self.last_words.get(&key).is_some_and(|t| t == text) && !self.hidden.contains(&e.word) {
-                        let span = (s, s + len, text.to_string());
-                        if !out.contains(&span) && !learned.contains(&span) {
+                        let span = (s, s + len, text.to_string(), true);
+                        if !out.iter().any(|o| o.0 == span.0 && o.1 == span.1 && o.2 == span.2) && !learned.contains(&span) {
                             learned.push(span);
                         }
                     }

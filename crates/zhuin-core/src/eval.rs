@@ -128,3 +128,62 @@ pub fn evaluate(engine: &Engine, cases: &[Case], n_best: usize, strip_tones: boo
     }
     rep
 }
+
+/// Like [`evaluate`], but as a user typing the cases in order: each wrongly converted word is
+/// corrected by choosing it from the list (a pick, and for 2+ characters the word chosen for its
+/// reading), and every sentence is committed (learned). Shows how learning changes the number of
+/// selections over time.
+pub fn evaluate_learning(engine: &mut Engine, cases: &[Case], verbose: bool) -> Report {
+    let mut rep = Report { n_best: 1, ..Default::default() };
+    for case in cases {
+        let gold: Vec<char> = case.text.chars().collect();
+        if gold.len() != case.reading.len() {
+            rep.skipped += 1;
+            continue;
+        }
+        let Some(top) = engine.convert(&case.reading, 1).into_iter().next() else {
+            rep.skipped += 1;
+            continue;
+        };
+        let mut out: Vec<Option<char>> = vec![None; gold.len()];
+        for seg in &top.segments {
+            let cs: Vec<char> = seg.text.chars().collect();
+            if cs.len() == seg.end - seg.start {
+                for (i, c) in cs.into_iter().enumerate() {
+                    out[seg.start + i] = Some(c);
+                }
+            }
+        }
+        let wrong: Vec<bool> = gold.iter().zip(&out).map(|(g, o)| *o != Some(*g)).collect();
+        let mut in_run = false;
+        for &w in &wrong {
+            if w && !in_run {
+                rep.selections += 1;
+            }
+            in_run = w;
+        }
+        rep.sentences += 1;
+        rep.chars += gold.len();
+        rep.correct_chars += wrong.iter().filter(|w| !**w).count();
+        if top.text == case.text {
+            rep.top1_sentences += 1;
+        } else if verbose {
+            println!("MISS  expected: {}\n      got     : {}", case.text, top.text);
+        }
+        // The user's corrections: the words of the sentence over wrong characters are chosen.
+        let ids = engine.lex.segment(&case.text);
+        let words: Vec<String> = ids.iter().map(|&id| engine.lex.word_str(id).to_string()).collect();
+        let mut pos = 0;
+        for w in &words {
+            let n = w.chars().count();
+            if pos + n <= gold.len() && wrong[pos..pos + n].iter().any(|&x| x) {
+                engine.record_pick(w);
+                engine.record_last_word(&case.reading[pos..pos + n], w);
+            }
+            pos += n;
+        }
+        let refs: Vec<&str> = words.iter().map(|s| s.as_str()).collect();
+        engine.learn(&refs);
+    }
+    rep
+}
