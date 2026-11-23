@@ -1620,3 +1620,43 @@ fn a_commit_inside_a_bracket_pair_keeps_the_caret_inside() {
     assert_eq!(s.take_commit(), "()");
     assert_eq!(s.take_caret_move(), -1);
 }
+
+#[test]
+fn shift_arrows_select_and_enter_adds_the_selection_as_a_user_word() {
+    let (mut e, mut s) = (engine(), Session::new());
+    // Off by default: Shift+Left only moves the cursor.
+    typ(&mut s, &mut e, "su3cl3");
+    s.handle_key(&mut e, Key::Left, true);
+    assert_eq!(s.selection_utf16(), None);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你好");
+    assert_eq!(s.take_new_user_word(), None);
+
+    s.set_options(Options { select_to_word: true, ..Options::default() });
+    typ(&mut s, &mut e, "su3cl3");
+    s.handle_key(&mut e, Key::Left, true);
+    assert_eq!(s.selection_utf16(), Some((1, 2)));
+    s.handle_key(&mut e, Key::Left, true);
+    assert_eq!(s.selection_utf16(), Some((0, 2)));
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你好");
+    assert_eq!(s.take_new_user_word().as_deref(), Some("你好\tㄋㄧˇ ㄏㄠˇ"));
+    assert_eq!(s.take_notice().as_deref(), Some("已加入自訂詞彙：你好"));
+    // A plain arrow ends the selection; nothing is added.
+    typ(&mut s, &mut e, "su3cl3");
+    s.handle_key(&mut e, Key::Left, true);
+    s.handle_key(&mut e, Key::Left, false);
+    assert_eq!(s.selection_utf16(), None);
+    s.handle_key(&mut e, Key::Enter, false);
+    s.take_commit();
+    assert_eq!(s.take_new_user_word(), None);
+    // Selections with English are not added.
+    typ(&mut s, &mut e, "hello su3");
+    assert!(s.preedit().starts_with("hello"), "{}", s.preedit());
+    s.handle_key(&mut e, Key::Home, false);
+    s.handle_key(&mut e, Key::Right, true);
+    assert!(s.selection_utf16().is_some());
+    s.handle_key(&mut e, Key::Enter, false);
+    s.take_commit();
+    assert_eq!(s.take_new_user_word(), None);
+}

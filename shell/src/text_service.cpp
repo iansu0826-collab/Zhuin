@@ -213,6 +213,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr,
                                  reinterpret_cast<void**>(&cat)))) {
     cat->RegisterGUID(c_guidDisplayAttr, &displayAttrAtom_);
+    cat->RegisterGUID(c_guidDisplayAttrSel, &displayAttrSelAtom_);
     cat->Release();
   }
 
@@ -885,13 +886,20 @@ void TextService::ApplyResult(ITfContext* ctx) {
   if (composing) {
     std::wstring pre = engine_.Preedit();
     unsigned caret = engine_.Cursor();
-    Run(ctx, [this, ctx, pre, caret](TfEditCookie ec) { return SetCompositionText(ec, ctx, pre, caret); });
+    std::pair<unsigned, unsigned> sel = engine_.Selection();
+    Run(ctx, [this, ctx, pre, caret, sel](TfEditCookie ec) { return SetCompositionText(ec, ctx, pre, caret, sel); });
   } else if (commit.empty() && composition_) {
     std::wstring empty;
     Run(ctx, [this, ctx, empty](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &empty); });
   }
   if (!composing && engine_.Choosing()) AnchorAtCaret(ctx);
   UpdateCandidates();
+  // Enter added the selection as a user word: say so for a moment where the list would be.
+  std::wstring notice = engine_.Notice();
+  if (!notice.empty() && !engine_.Choosing()) {
+    window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
+    window_.ShowNotice(anchor_, notice);
+  }
 }
 
 void TextService::UpdateCandidates() {
@@ -1049,7 +1057,8 @@ HRESULT TextService::Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> f
   return SUCCEEDED(hr) ? sessionHr : hr;
 }
 
-HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret) {
+HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret,
+                                        std::pair<unsigned, unsigned> sel) {
   HRESULT hr = S_OK;
   ITfRange* range = nullptr;
 
@@ -1087,6 +1096,18 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
       v.vt = VT_I4;
       v.lVal = static_cast<LONG>(displayAttrAtom_);
       prop->SetValue(ec, range, &v);
+      // The selection (Shift+arrows), highlighted.
+      ITfRange* part = nullptr;
+      if (sel.first < sel.second && sel.second <= text.size() && displayAttrSelAtom_ != TF_INVALID_GUIDATOM &&
+          SUCCEEDED(range->Clone(&part)) && part) {
+        LONG moved = 0;
+        part->Collapse(ec, TF_ANCHOR_START);
+        part->ShiftEnd(ec, static_cast<LONG>(sel.second), &moved, nullptr);
+        part->ShiftStart(ec, static_cast<LONG>(sel.first), &moved, nullptr);
+        v.lVal = static_cast<LONG>(displayAttrSelAtom_);
+        prop->SetValue(ec, part, &v);
+        part->Release();
+      }
       prop->Release();
     }
     // Caret inside the composition.

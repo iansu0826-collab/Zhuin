@@ -10,7 +10,7 @@ extern "C" {
 typedef struct ZhuinEngine ZhuinEngine;
 typedef struct ZhuinResult ZhuinResult;
 
-#define ZHUIN_ABI_VERSION 13
+#define ZHUIN_ABI_VERSION 14
 uint32_t zhuin_abi_version(void);
 
 /* Open <model_dir>/model.bin; user_file (optional, may be NULL) stores learned words.
@@ -84,6 +84,11 @@ const char* zhuin_session_commit(ZhuinSession*);
  * pair); > 0 = a closing bracket: step over the same character after the caret instead of
  * inserting it; 0 = caret after the text. Cleared by the call. */
 int32_t zhuin_session_caret_move(ZhuinSession*);
+/* Selection while composing (Shift+arrows, option "select_to_word") in the preedit, UTF-16
+ * units: 1 and start/end, or 0. */
+int32_t zhuin_session_selection(ZhuinSession*, uint32_t* start, uint32_t* end);
+/* A short message to show once ("已加入自訂詞彙：…"), "" if none; cleared by the call. */
+const char* zhuin_session_notice(ZhuinSession*);
 int32_t zhuin_session_composing(ZhuinSession*);
 const char* zhuin_session_preedit(ZhuinSession*);  /* valid until the next key */
 uint32_t zhuin_session_cursor(ZhuinSession*);      /* caret in the preedit, UTF-16 units */

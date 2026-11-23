@@ -435,6 +435,9 @@ void SettingsUI::BuildPages() {
   }
   words.push_back(header(L"學習紀錄"));
   words.push_back(toggle(L"根據選字調整候選順序", L"記住你選過的字詞，下次優先顯示", &ZhuinSettings::learn));
+  words.push_back(toggle(L"選取組字區的字加入自訂詞彙",
+                         L"打字時按 Shift＋← → 選取，按 Enter 送出並把選取的字（以打的注音）加入自訂詞彙",
+                         &ZhuinSettings::selectToWord));
   words.push_back(toggle(L"在開始搜尋與市集 App 使用自訂詞彙",
                          L"讓 Win＋S 搜尋等沙盒程式讀取自訂詞彙與設定（只能讀取；學習紀錄與快捷文字不分享）",
                          &ZhuinSettings::appWords));

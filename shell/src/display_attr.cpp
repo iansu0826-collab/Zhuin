@@ -5,6 +5,7 @@ namespace {
 
 class Info : public ITfDisplayAttributeInfo {
  public:
+  explicit Info(int kind) : kind_(kind) {}
   STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
     if (riid == IID_IUnknown || riid == IID_ITfDisplayAttributeInfo) {
@@ -23,12 +24,12 @@ class Info : public ITfDisplayAttributeInfo {
   }
   STDMETHODIMP GetGUID(GUID* pguid) override {
     if (!pguid) return E_INVALIDARG;
-    *pguid = c_guidDisplayAttr;
+    *pguid = kind_ == 1 ? c_guidDisplayAttrSel : c_guidDisplayAttr;
     return S_OK;
   }
   STDMETHODIMP GetDescription(BSTR* pbstr) override {
     if (!pbstr) return E_INVALIDARG;
-    *pbstr = SysAllocString(L"Zhuin composition");
+    *pbstr = SysAllocString(kind_ == 1 ? L"Zhuin selection" : L"Zhuin composition");
     return *pbstr ? S_OK : E_OUTOFMEMORY;
   }
   STDMETHODIMP GetAttributeInfo(TF_DISPLAYATTRIBUTE* pda) override {
@@ -39,6 +40,11 @@ class Info : public ITfDisplayAttributeInfo {
     pda->fBoldLine = FALSE;
     pda->crLine = {TF_CT_NONE, 0};
     pda->bAttr = TF_ATTR_INPUT;
+    if (kind_ == 1) {  // selected (Shift+arrows): highlighted like a text selection
+      pda->crText = {TF_CT_SYSCOLOR, COLOR_HIGHLIGHTTEXT};
+      pda->crBk = {TF_CT_SYSCOLOR, COLOR_HIGHLIGHT};
+      pda->bAttr = TF_ATTR_TARGET_CONVERTED;
+    }
     return S_OK;
   }
   STDMETHODIMP SetAttributeInfo(const TF_DISPLAYATTRIBUTE*) override { return E_NOTIMPL; }
@@ -46,6 +52,7 @@ class Info : public ITfDisplayAttributeInfo {
 
  private:
   LONG refs_ = 1;
+  int kind_ = 0;
 };
 
 class Enum : public IEnumTfDisplayAttributeInfo {
@@ -76,8 +83,8 @@ class Enum : public IEnumTfDisplayAttributeInfo {
   }
   STDMETHODIMP Next(ULONG count, ITfDisplayAttributeInfo** rgInfo, ULONG* fetched) override {
     ULONG n = 0;
-    while (n < count && index_ < 1) {
-      if (FAILED(CreateDisplayAttributeInfo(&rgInfo[n]))) break;
+    while (n < count && index_ < 2) {
+      if (FAILED(CreateDisplayAttributeInfo(&rgInfo[n], index_))) break;
       ++n;
       ++index_;
     }
@@ -86,7 +93,7 @@ class Enum : public IEnumTfDisplayAttributeInfo {
   }
   STDMETHODIMP Reset() override { index_ = 0; return S_OK; }
   STDMETHODIMP Skip(ULONG count) override {
-    index_ = index_ + count > 1 ? 1 : index_ + static_cast<int>(count);
+    index_ = index_ + static_cast<int>(count) > 2 ? 2 : index_ + static_cast<int>(count);
     return S_OK;
   }
 
@@ -97,8 +104,8 @@ class Enum : public IEnumTfDisplayAttributeInfo {
 
 }  // namespace
 
-HRESULT CreateDisplayAttributeInfo(ITfDisplayAttributeInfo** out) {
-  auto* i = new (std::nothrow) Info();
+HRESULT CreateDisplayAttributeInfo(ITfDisplayAttributeInfo** out, int kind) {
+  auto* i = new (std::nothrow) Info(kind);
   if (!i) return E_OUTOFMEMORY;
   *out = i;
   return S_OK;
@@ -130,6 +137,7 @@ STDMETHODIMP DisplayAttributeProvider::EnumDisplayAttributeInfo(IEnumTfDisplayAt
 STDMETHODIMP DisplayAttributeProvider::GetDisplayAttributeInfo(REFGUID guid, ITfDisplayAttributeInfo** ppInfo) {
   if (!ppInfo) return E_INVALIDARG;
   *ppInfo = nullptr;
-  if (guid != c_guidDisplayAttr) return E_INVALIDARG;
-  return CreateDisplayAttributeInfo(ppInfo);
+  if (guid == c_guidDisplayAttr) return CreateDisplayAttributeInfo(ppInfo, 0);
+  if (guid == c_guidDisplayAttrSel) return CreateDisplayAttributeInfo(ppInfo, 1);
+  return E_INVALIDARG;
 }

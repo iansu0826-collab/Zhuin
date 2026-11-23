@@ -185,7 +185,7 @@ pub unsafe extern "C" fn zhuin_reload_user_words(e: *mut ZhuinEngine) -> i32 {
 /// ABI version; bumped on incompatible changes.
 #[no_mangle]
 pub extern "C" fn zhuin_abi_version() -> u32 {
-    13
+    14
 }
 
 /// The text before the cursor in the document (UTF-8, a few characters are enough): the first
@@ -257,6 +257,7 @@ pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *c
         let mut o = s.session.options().clone();
         match name {
             "auto_pair" => o.auto_pair = on,
+            "select_to_word" => o.select_to_word = on,
             "simplified" => o.simplified = on,
             "numbers" => o.numbers = on,
             "assoc" => o.assoc = on,
@@ -330,9 +331,17 @@ pub struct ZhuinSession {
     /// Kind and flags of each candidate on the page (GROUP_* | FLAG_*).
     infos: Vec<u32>,
     reading: CString,
+    /// Set after Enter added a selection as a user word; handed out once (zhuin_session_notice).
+    notice: CString,
+    notice_out: CString,
 }
 
 impl ZhuinSession {
+    /// Hands out the notice (kept alive in `notice_out`) and clears it.
+    fn reading_notice_swap(&mut self) -> *const c_char {
+        self.notice_out = std::mem::take(&mut self.notice);
+        self.notice_out.as_ptr()
+    }
     fn sync(&mut self) {
         if let Some(line) = self.session.take_new_user_word() {
             // SAFETY: the engine outlives its sessions (see zhuin_session_new).
@@ -345,6 +354,9 @@ impl ZhuinSession {
             if let Some(eng) = unsafe { self.engine.as_mut() } {
                 remove_user_word(eng, &word);
             }
+        }
+        if let Some(n) = self.session.take_notice() {
+            self.notice = CString::new(n.replace('\0', "")).unwrap_or_default();
         }
         self.clipboard = CString::new(self.session.take_clipboard().unwrap_or_default().replace('\0', "")).unwrap_or_default();
         self.preedit = CString::new(self.session.preedit().replace('\0', "")).unwrap_or_default();
@@ -519,6 +531,8 @@ pub unsafe extern "C" fn zhuin_session_new(e: *mut ZhuinEngine) -> *mut ZhuinSes
             labels: Vec::new(),
             title: CString::default(),
             clipboard: CString::default(),
+            notice: CString::default(),
+            notice_out: CString::default(),
             infos: Vec::new(),
             reading: CString::default(),
         }))
@@ -923,6 +937,38 @@ pub unsafe extern "C" fn zhuin_session_commit(s: *mut ZhuinSession) -> *const c_
 #[no_mangle]
 pub unsafe extern "C" fn zhuin_session_caret_move(s: *mut ZhuinSession) -> i32 {
     guard(0, || sess(s).map_or(0, |s| s.session.take_caret_move()))
+}
+
+/// The selection (Shift+arrows while composing) in the preedit, UTF-16 units: returns 1 and
+/// sets `start` / `end`, or 0 when nothing is selected.
+///
+/// # Safety
+/// `s` must be valid; `start` / `end` valid pointers or NULL.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_selection(s: *mut ZhuinSession, start: *mut u32, end: *mut u32) -> i32 {
+    guard(0, || {
+        let Some((a, b)) = sess(s).and_then(|s| s.session.selection_utf16()) else { return 0 };
+        if !start.is_null() {
+            *start = a as u32;
+        }
+        if !end.is_null() {
+            *end = b as u32;
+        }
+        1
+    })
+}
+
+/// A short message to show once ("已加入自訂詞彙：…"), "" if none; cleared by the call. Valid
+/// until the next call to this function.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_notice(s: *mut ZhuinSession) -> *const c_char {
+    guard(std::ptr::null(), || {
+        let Some(s) = sess(s) else { return std::ptr::null() };
+        s.reading_notice_swap()
+    })
 }
 
 /// 1 while a composition is active.

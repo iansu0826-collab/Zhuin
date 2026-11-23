@@ -119,6 +119,7 @@ ZhuinSettings LoadSettings() {
   // "Associations" (not the old "Assoc", saved as 1 by earlier versions): off unless switched on again.
   s.assoc = GetInt(L"Associations", 0, path) != 0;
   s.autoPair = GetInt(L"AutoPair", 1, path) != 0;
+  s.selectToWord = GetInt(L"SelectToWord", 0, path) != 0;
   s.simplified = GetInt(L"Simplified", 0, path) != 0;
   s.appModes = GetInt(L"AppModes", 1, path) != 0;
   s.reloadLearning = GetInt(L"ReloadLearning", 0, path);
@@ -165,6 +166,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"FuzzyShS", s.fuzzyShS);
   putInt(L"Associations", s.assoc);
   putInt(L"AutoPair", s.autoPair);
+  putInt(L"SelectToWord", s.selectToWord);
   putInt(L"Simplified", s.simplified);
   putInt(L"AppModes", s.appModes);
   putInt(L"ReloadLearning", s.reloadLearning);

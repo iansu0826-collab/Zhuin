@@ -53,6 +53,8 @@ struct Api {
   ZHUIN_FN(zhuin_session_reset)
   ZHUIN_FN(zhuin_session_commit)
   ZHUIN_FN(zhuin_session_caret_move)
+  ZHUIN_FN(zhuin_session_selection)
+  ZHUIN_FN(zhuin_session_notice)
   ZHUIN_FN(zhuin_session_composing)
   ZHUIN_FN(zhuin_session_preedit)
   ZHUIN_FN(zhuin_session_cursor)
@@ -123,6 +125,8 @@ void LoadEngine() {
   ZHUIN_LOAD(zhuin_session_reset)
   ZHUIN_LOAD(zhuin_session_commit)
   ZHUIN_LOAD(zhuin_session_caret_move)
+  ZHUIN_LOAD(zhuin_session_selection)
+  ZHUIN_LOAD(zhuin_session_notice)
   ZHUIN_LOAD(zhuin_session_composing)
   ZHUIN_LOAD(zhuin_session_preedit)
   ZHUIN_LOAD(zhuin_session_cursor)
@@ -238,6 +242,8 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_session_set_assoc_(session_, s.assoc ? 1 : 0);
   g.zhuin_set_light_tone_lenient_(g_engine, s.lightTone ? 1 : 0);
   g.zhuin_session_set_option_(session_, "auto_pair", s.autoPair ? 1 : 0);
+  // Sandboxed programs (Start search) cannot write user_words.tsv.
+  g.zhuin_session_set_option_(session_, "select_to_word", s.selectToWord && !InAppContainer() ? 1 : 0);
   g.zhuin_session_set_option_(session_, "simplified", s.simplified ? 1 : 0);
   g.zhuin_session_set_option_(session_, "fuzzy_en_eng", s.fuzzyEnEng ? 1 : 0);
   g.zhuin_session_set_option_(session_, "fuzzy_zh_z", s.fuzzyZhZ ? 1 : 0);
@@ -359,6 +365,18 @@ std::wstring EngineHost::TakeCommit(int* caretMove) {
   int move = g.zhuin_session_caret_move_(session_);
   if (caretMove) *caretMove = move;
   return text;
+}
+std::pair<unsigned, unsigned> EngineHost::Selection() {
+  if (!session_) return {0, 0};
+  LOCKED;
+  uint32_t a = 0, b = 0;
+  if (!g.zhuin_session_selection_(session_, &a, &b)) return {0, 0};
+  return {a, b};
+}
+std::wstring EngineHost::Notice() {
+  if (!session_) return {};
+  LOCKED;
+  return FromUtf8(g.zhuin_session_notice_(session_));
 }
 bool EngineHost::Composing() {
   if (!session_) return false;

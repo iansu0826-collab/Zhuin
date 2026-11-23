@@ -555,7 +555,16 @@ void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
   UpdateZoom();
 }
 
+void CandidateWindow::ShowNotice(const RECT& anchor, const std::wstring& text) {
+  CandidateList list;
+  list.rows.push_back({L" ", text});
+  list.selected = -1;
+  Show(anchor, list);
+  if (hwnd_) SetTimer(hwnd_, kNoticeTimer, 1600, nullptr);
+}
+
 void CandidateWindow::Hide() {
+  if (hwnd_) KillTimer(hwnd_, kNoticeTimer);
   stickyWidth_ = 0;
   hover_ = -1;
   if (zoom_) ShowWindow(zoom_, SW_HIDE);
@@ -786,6 +795,12 @@ LRESULT CALLBACK CandidateWindow::ZoomProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 LRESULT CALLBACK CandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   auto* self = reinterpret_cast<CandidateWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
   switch (msg) {
+    case WM_TIMER:
+      if (wp == kNoticeTimer && self) {
+        self->Hide();  // the notice has been shown long enough
+        return 0;
+      }
+      break;
     case WM_PAINT:
       if (self) {
         self->PaintWindow();

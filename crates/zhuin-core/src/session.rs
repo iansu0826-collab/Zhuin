@@ -60,6 +60,9 @@ pub struct Options {
     pub assoc: bool,
     /// Typing an opening bracket also adds the closing one, with the cursor between them.
     pub auto_pair: bool,
+    /// Shift+Left / Shift+Right select characters while composing; Enter adds the selection to
+    /// the user words (its typed reading). Off by default.
+    pub select_to_word: bool,
     /// Show and type Simplified Chinese (converted from the Traditional result).
     pub simplified: bool,
 }
@@ -78,6 +81,7 @@ impl Default for Options {
             numbers: true,
             assoc: false, // off by default (switched on in the settings)
             auto_pair: true,
+            select_to_word: false,
             simplified: false,
         }
     }
@@ -165,6 +169,8 @@ struct View {
     text: String,
     cursor_u16: usize,
     runs: Vec<RunView>,
+    /// Display units in item order: (first item, end item, text as shown).
+    units: Vec<(usize, usize, String)>,
 }
 
 /// The list opened by Ctrl+[ / Ctrl+]: the default bracket is already in the buffer at `item`;
@@ -256,6 +262,11 @@ pub struct Session {
     /// A closing bracket committed after the caret (the composition ended inside the pair):
     /// typing it next steps over it.
     outside_close: Option<String>,
+    /// Shift+arrow selection while composing: the item where it started (the other end is the
+    /// cursor).
+    sel_anchor: Option<usize>,
+    /// "已加入自訂詞彙：…" after Enter added the selection (taken by the caller).
+    notice: Option<String>,
     /// A user word deleted from the candidate actions, for the caller to remove from user_words.tsv.
     removed_user_word: Option<String>,
     /// Index of a closing bracket added automatically (typing it again steps over it).
@@ -572,6 +583,9 @@ const CLOSE_BRACKETS: &[&str] = &["」", "』", "》", "〉", "）", "】", "〕
 const OTHER_PUNCT: &[&str] = &["，", "。", "、", "；", "：", "？", "！", "…", "—", "～", "·", "‧", "﹏"];
 
 /// Brackets that are closed automatically (when auto-pairing is on): (opening, closing).
+/// The longest selection Enter adds as a user word.
+pub const MAX_SELECTION_WORD: usize = 12;
+
 const PAIRS: &[(&str, &str)] = &[
     ("「", "」"), ("『", "』"), ("（", "）"), ("《", "》"), ("〈", "〉"), ("【", "】"), ("〔", "〕"), ("〖", "〗"),
     ("｛", "｝"), ("［", "］"), ("“", "”"), ("‘", "’"), ("﹁", "﹂"), ("﹃", "﹄"), ("(", ")"), ("[", "]"), ("{", "}"),
@@ -1240,6 +1254,70 @@ impl Session {
         self.clipboard.take()
     }
     /// A `word<TAB>reading` line to add to the user word list (from the candidate actions); clears it.
+    /// The selected items (Shift+arrows while composing), if any.
+    fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.sel_anchor?;
+        let (s, e) = (a.min(self.cursor), a.max(self.cursor));
+        (s < e && e <= self.items.len()).then_some((s, e))
+    }
+
+    /// The selection as a user word line ("word<TAB>reading"): Chinese characters only, one per
+    /// typed syllable, at most [`MAX_SELECTION_WORD`] of them.
+    fn selection_word(&self) -> Option<String> {
+        if !self.opts.select_to_word {
+            return None;
+        }
+        let (s, e) = self.selection()?;
+        if e - s > MAX_SELECTION_WORD {
+            return None;
+        }
+        let view = self.view.as_ref()?;
+        let mut text = String::new();
+        let mut syl = Vec::new();
+        for i in s..e {
+            let Some(Item::Syl(k)) = self.items.get(i) else { return None };
+            syl.push(item_syllable(k));
+            // the character shown for this syllable
+            let (us, ue, t) = view.units.iter().find(|(us, ue, _)| *us <= i && i < *ue)?;
+            let chars: Vec<char> = t.chars().collect();
+            if chars.len() != ue - us {
+                return None;
+            }
+            text.push(chars[i - us]);
+        }
+        let is_han = |ch: char| matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
+        if !text.chars().all(is_han) {
+            return None;
+        }
+        Some(format!("{}\t{}", text, crate::bopomofo::format_reading(&syl)))
+    }
+
+    /// The selection in the preedit, in UTF-16 units: (start, end).
+    pub fn selection_utf16(&self) -> Option<(usize, usize)> {
+        let (s, e) = self.selection()?;
+        let view = self.view.as_ref()?;
+        let at = |item: usize| -> usize {
+            let mut n = 0;
+            for (us, ue, t) in &view.units {
+                if *ue <= item {
+                    n += self.shown(t).encode_utf16().count();
+                } else if *us < item {
+                    let chars: Vec<char> = t.chars().collect();
+                    if chars.len() == ue - us {
+                        n += self.shown(&chars[..item - us].iter().collect::<String>()).encode_utf16().count();
+                    }
+                }
+            }
+            n
+        };
+        Some((at(s), at(e)))
+    }
+
+    /// "已加入自訂詞彙：…" once, after Enter added the selection.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
+    }
+
     pub fn take_removed_user_word(&mut self) -> Option<String> {
         self.removed_user_word.take()
     }
@@ -1342,6 +1420,10 @@ impl Session {
             self.outside_close = outside;
         }
         self.caret_move = 0;
+        let extends = shift && matches!(key, Key::Left | Key::Right) && self.opts.select_to_word;
+        if !extends && key != Key::Enter {
+            self.sel_anchor = None;
+        }
         let handled = self.handle_key_inner(eng, key, shift);
         if self.is_composing() {
             self.outside_close = None;
@@ -1578,6 +1660,11 @@ impl Session {
             }
             _ if !composing => false,
             Key::Enter => {
+                if let Some(line) = self.selection_word() {
+                    self.notice = Some(format!("已加入自訂詞彙：{}", line.split('\t').next().unwrap_or("")));
+                    self.new_user_word = Some(line);
+                }
+                self.sel_anchor = None;
                 self.commit_all(eng);
                 true
             }
@@ -1611,6 +1698,15 @@ impl Session {
                     self.items.remove(self.cursor);
                     self.pins_remove(self.cursor);
                 }
+                true
+            }
+            Key::Left | Key::Right if shift && self.opts.select_to_word => {
+                // Selecting: the anchor stays where the selection started.
+                self.finalize_pending();
+                if self.sel_anchor.is_none() {
+                    self.sel_anchor = Some(self.cursor);
+                }
+                self.cursor = if key == Key::Left { self.cursor.saturating_sub(1) } else { (self.cursor + 1).min(self.items.len()) };
                 true
             }
             Key::Left => {
@@ -2583,6 +2679,6 @@ impl Session {
         let (before, after) = (self.shown(&before), self.shown(&after));
         let pend = keys_to_bopomofo(&self.pending);
         let cursor_u16 = before.encode_utf16().count() + pend.encode_utf16().count();
-        View { text: format!("{before}{pend}{after}"), cursor_u16, runs }
+        View { text: format!("{before}{pend}{after}"), cursor_u16, runs, units }
     }
 }

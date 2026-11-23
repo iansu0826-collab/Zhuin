@@ -254,6 +254,27 @@ Check 'cancelling a reconversion keeps the text' ($t3 -eq $Expect)
 $t4 = WpfText
 Check 'after the cancel, Enter reaches the text box again' ($t4 -eq "$Expect`r`n" -or $t4 -eq "$Expect`n")
 
+# Setting 選取組字區的字加入自訂詞彙: Shift+Left twice selects ni hao while composing, Enter commits
+# and adds it to user_words.tsv with the typed reading.
+Write-Host '--- Shift+arrows select while composing; Enter adds the selection as a user word'
+$ini = Join-Path $userDir 'settings.ini'
+[void][T]::WritePrivateProfileString('Zhuin', 'SelectToWord', '1', $ini)
+Start-Sleep -Seconds 1
+$nh = [regex]::Unescape('\u4f60\u597d')
+[T]::Type('su3cl3')
+[T]::Chord([uint16[]](0x10), 0x25)
+[T]::Chord([uint16[]](0x10), 0x25)
+Start-Sleep -Milliseconds 500
+[T]::Tap(0x0D)
+Start-Sleep -Milliseconds 800
+$words = [IO.File]::ReadAllText((Join-Path $userDir 'user_words.tsv'), [Text.Encoding]::UTF8)
+Write-Host "INFO  user_words.tsv: $($words -replace "`r?`n", ' | ')"
+Check 'Enter added the selection to user_words.tsv' ($words -match ($nh + "\t" + [regex]::Unescape('\u310b\u3127\u02c7 \u310f\u3120\u02c7')))
+$t5 = WpfText
+Check 'the text was committed as usual' ($t5.EndsWith($nh))
+[void][T]::WritePrivateProfileString('Zhuin', 'SelectToWord', '0', $ini)
+[T]::Tap(0x0D)
+
 # Brackets and quotes come in pairs in every mode, the caret between them; a closing key typed
 # right before the added partner steps over it.
 Write-Host '--- Brackets and quotes in pairs (Chinese half width, English half and full width)'
