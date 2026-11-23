@@ -21,6 +21,9 @@ class EngineHost {
 
   bool Ensure();          // session (and, the first time in the process, the engine) on first use
   static void Preload();  // starts loading the engine in the background, so the first key is quick
+  // After an upgrade: opens the new version's engine in the background, and switches the
+  // process to it when nothing is being composed (call at a focus change). See engine_host.cpp.
+  static void CheckUpgrade();
 
   void ApplySettings(const ZhuinSettings& s);
   void SetFullWidth(bool on);  // remembered and applied when the engine loads
@@ -64,6 +67,7 @@ class EngineHost {
   Page GetPage();
 
  private:
+  static bool SwapEngineIfIdle();  // with the call lock held
   void Sync();  // before a call that may learn: this field's learning setting on the shared engine
   bool fullWidth_ = true;
   bool private_ = false;

@@ -159,6 +159,129 @@ int RetireOldVersions(std::wstring installDir, std::wstring keepDir) {
 
 // ---- Installer helper: after an upgrade, restart the programs that still use the old version
 
+struct Choice {
+  std::wstring name, path;
+  RM_UNIQUE_PROCESS process;
+  bool registered;  // registered with Windows to be restarted (RegisterApplicationRestart)
+};
+
+// The command line of another process of this user, "" if it cannot be read.
+std::wstring CommandLineOf(DWORD pid) {
+  using NtQIP = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+  auto q = reinterpret_cast<NtQIP>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess")));
+  HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (!q || !h) {
+    if (h) CloseHandle(h);
+    return {};
+  }
+  std::vector<BYTE> buf(8192);
+  ULONG len = 0;
+  LONG st = q(h, 60 /* ProcessCommandLineInformation */, buf.data(), static_cast<ULONG>(buf.size()), &len);
+  if (st != 0 && len > buf.size()) {
+    buf.resize(len);
+    st = q(h, 60, buf.data(), static_cast<ULONG>(buf.size()), &len);
+  }
+  CloseHandle(h);
+  if (st != 0) return {};
+  struct US { USHORT Length, MaximumLength; PWSTR Buffer; };
+  const US* us = reinterpret_cast<const US*>(buf.data());
+  return us->Buffer ? std::wstring(us->Buffer, us->Length / sizeof(wchar_t)) : std::wstring();
+}
+
+// Asks a program to close as with its X button (WM_CLOSE to its windows), waits for it, and
+// starts it again with the same command line. False if it did not close (or could not start).
+bool CloseAndRestart(DWORD pid, const std::wstring& path) {
+  std::wstring cmd = CommandLineOf(pid);
+  if (cmd.empty()) cmd = L"\"" + path + L"\"";
+  HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, pid);
+  if (!proc) return false;
+  EnumWindows([](HWND w, LPARAM l) -> BOOL {
+    DWORD owner = 0;
+    GetWindowThreadProcessId(w, &owner);
+    if (owner == static_cast<DWORD>(l) && IsWindowVisible(w) && !GetWindow(w, GW_OWNER)) PostMessageW(w, WM_CLOSE, 0, 0);
+    return TRUE;
+  }, static_cast<LPARAM>(pid));
+  const bool closed = WaitForSingleObject(proc, 20000) == WAIT_OBJECT_0;
+  CloseHandle(proc);
+  if (!closed) return false;
+  std::wstring dir = path.substr(0, path.find_last_of(L'\\'));
+  STARTUPINFOW si = {sizeof(si)};
+  PROCESS_INFORMATION pi = {};
+  std::vector<wchar_t> line(cmd.begin(), cmd.end());
+  line.push_back(0);
+  if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.empty() ? nullptr : dir.c_str(), &si, &pi)) return false;
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
+
+// The installer's question after an upgrade: a dialog with the explanation, one check box per
+// program (ticked as in `checked`) and 重新開啟勾選的程式 / 略過. False: skipped.
+bool AskPrograms(const std::wstring& text, const std::vector<std::wstring>& manualNames, const std::vector<Choice>& choices,
+                 std::vector<bool>& checked) {
+  // An in-memory dialog template (dialog units).
+  std::vector<WORD> t;
+  auto align = [&] { if (t.size() % 2) t.push_back(0); };
+  auto str = [&](const std::wstring& s) { for (wchar_t c : s) t.push_back(c); t.push_back(0); };
+  auto dword = [&](DWORD d) { t.push_back(LOWORD(d)); t.push_back(HIWORD(d)); };
+  std::wstring all = text;
+  if (!manualNames.empty()) {
+    all += L"\n\n另外請自行重新開啟：";
+    for (size_t i = 0; i < manualNames.size() && i < 6; ++i) all += (i ? L"、" : L"") + manualNames[i];
+  }
+  const int width = 300, textH = 90 + (manualNames.empty() ? 0 : 16), rowH = 12;
+  const int n = static_cast<int>(std::min<size_t>(choices.size(), 16));
+  const int height = 8 + textH + n * rowH + 30;
+  const int items = 1 + n + 2;
+  dword(WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME | DS_CENTER | DS_SETFONT | DS_SETFOREGROUND);
+  dword(0);
+  t.push_back(static_cast<WORD>(items));
+  t.push_back(0); t.push_back(0); t.push_back(width); t.push_back(static_cast<WORD>(height));
+  t.push_back(0); t.push_back(0);  // no menu, default class
+  str(L"Zhuin 安裝完成");
+  t.push_back(9);
+  str(L"Microsoft JhengHei UI");
+  auto item = [&](DWORD style, short x, short y, short cx, short cy, WORD id, WORD cls, const std::wstring& s) {
+    t.resize((t.size() + 1) & ~size_t(1));  // DWORD alignment (WORD units)
+    dword(style | WS_CHILD | WS_VISIBLE);
+    dword(0);
+    t.push_back(x); t.push_back(y); t.push_back(cx); t.push_back(cy); t.push_back(id);
+    t.push_back(0xFFFF); t.push_back(cls);
+    str(s);
+    t.push_back(0);
+  };
+  item(SS_LEFT, 8, 6, width - 16, static_cast<short>(textH), 0xFFFF, 0x0082, all);
+  for (int i = 0; i < n; ++i)
+    item(BS_AUTOCHECKBOX | WS_TABSTOP, 14, static_cast<short>(8 + textH + i * rowH), width - 28, 11, static_cast<WORD>(100 + i),
+         0x0080, choices[i].name + (choices[i].registered ? L"" : L"（會請它先關閉，再以原來的方式開啟）"));
+  item(BS_DEFPUSHBUTTON | WS_TABSTOP, width - 196, static_cast<short>(height - 22), 110, 15, IDOK, 0x0080, L"重新開啟勾選的程式(&R)");
+  item(BS_PUSHBUTTON | WS_TABSTOP, width - 80, static_cast<short>(height - 22), 72, 15, IDCANCEL, 0x0080, L"略過(&N)");
+  align();
+  struct Ctx { std::vector<bool>* checked; int n; };
+  Ctx ctx{&checked, n};
+  INT_PTR r = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), reinterpret_cast<LPCDLGTEMPLATEW>(t.data()), nullptr,
+                                      [](HWND d, UINT msg, WPARAM wp, LPARAM lp) -> INT_PTR {
+                                        auto* c = reinterpret_cast<Ctx*>(GetWindowLongPtrW(d, DWLP_USER));
+                                        if (msg == WM_INITDIALOG) {
+                                          SetWindowLongPtrW(d, DWLP_USER, lp);
+                                          c = reinterpret_cast<Ctx*>(lp);
+                                          for (int i = 0; i < c->n; ++i)
+                                            CheckDlgButton(d, 100 + i, (*c->checked)[i] ? BST_CHECKED : BST_UNCHECKED);
+                                          return TRUE;
+                                        }
+                                        if (msg == WM_COMMAND && (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL)) {
+                                          if (LOWORD(wp) == IDOK && c)
+                                            for (int i = 0; i < c->n; ++i) (*c->checked)[i] = IsDlgButtonChecked(d, 100 + i) == BST_CHECKED;
+                                          EndDialog(d, LOWORD(wp));
+                                          return TRUE;
+                                        }
+                                        return FALSE;
+                                      },
+                                      reinterpret_cast<LPARAM>(&ctx));
+  for (size_t i = static_cast<size_t>(n); i < checked.size(); ++i) checked[i] = false;  // not shown
+  return r == IDOK && std::any_of(checked.begin(), checked.end(), [](bool b) { return b; });
+}
+
 // Run from the installer's last page (as the user). Programs that loaded the old IME keep it
 // until they restart. Restart Manager lists them; those that support being restarted (they
 // registered with RegisterApplicationRestart: File Explorer, Office, most browsers ...) can be
@@ -235,8 +358,8 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
   };
   auto fileName = [](const std::wstring& path) { return path.substr(path.find_last_of(L'\\') + 1); };
 
-  std::vector<RM_UNIQUE_PROCESS> restartable;
-  std::vector<std::wstring> autoNames, manualNames;
+  std::vector<Choice> choices;  // offered to restart (ticked: registered with Windows to restart)
+  std::vector<std::wstring> manualNames;  // named only
   bool shell = false;
   std::wstring report;  // dry run: kind<TAB>name<TAB>path per program
   auto add = [](std::vector<std::wstring>& v, const std::wstring& n) {
@@ -263,11 +386,13 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
       kind = L"manual";
     }
     report += std::wstring(kind) + L"\t" + p.strAppName + L"\t" + path + L"\r\n";
-    if (wcscmp(kind, L"restart") == 0) {
-      restartable.push_back(p.Process);
-      add(autoNames, p.strAppName);
-    } else if (wcscmp(kind, L"manual") == 0) {
-      add(manualNames, p.strAppName);
+    const bool dup = std::any_of(choices.begin(), choices.end(), [&](const Choice& c) { return c.process.dwProcessId == p.Process.dwProcessId; });
+    if (wcscmp(kind, L"restart") == 0 && !dup) {
+      choices.push_back({p.strAppName, path, p.Process, true});
+    } else if (wcscmp(kind, L"manual") == 0 && !dup) {
+      // A program we can start again (its file is known): offered, not ticked; else named.
+      if (!path.empty() && p.ApplicationType == RmMainWindow) choices.push_back({p.strAppName, path, p.Process, false});
+      else add(manualNames, p.strAppName);
     }
   }
   if (!dryRun.empty()) {  // CI: write the decisions instead of asking
@@ -285,24 +410,24 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
     }
     return;
   }
-  if (autoNames.empty() && manualNames.empty() && !shell) return;
-  auto lines = [](const std::vector<std::wstring>& v) {
-    std::wstring s;
-    for (size_t i = 0; i < v.size() && i < 12; ++i) s += L"　• " + v[i] + L"\n";
-    if (v.size() > 12) s += L"　（還有 " + std::to_wstring(v.size() - 12) + L" 個）\n";
-    return s;
-  };
-  std::wstring text = L"新版 Zhuin 已安裝完成。安裝前就已開啟的程式還在使用舊版輸入法，重新開啟後才會使用新版。\n\n";
-  if (!manualNames.empty()) text += L"請自行關閉再開啟：\n" + lines(manualNames) + L"\n";
-  if (shell) text += L"Windows 的檔案總管、工作列、開始功能表與搜尋：下次登出再登入（或重新開機）後使用新版，不需要現在處理。\n\n";
-  if (autoNames.empty()) {
+  if (choices.empty() && manualNames.empty() && !shell) return;
+  std::wstring text = L"新版 Zhuin 已安裝完成。\n選字與語言模型的更新，開著的程式在下次切換視窗時就會自動改用，不需要重新開啟；"
+                      L"候選字視窗與按鍵功能的改動，要重新開啟程式才會生效。";
+  if (shell) text += L"\n檔案總管、工作列與開始功能表不會被關閉。";
+  std::vector<bool> checked;
+  for (const Choice& c : choices) checked.push_back(c.registered);
+  if (!choices.empty()) {
+    text += L"\n\n勾選要現在重新開啟的程式（有勾的會關閉再開啟；還沒儲存的文件，程式會先詢問）：";
+    if (!AskPrograms(text, manualNames, choices, checked)) return;
+  } else {
+    if (!manualNames.empty()) text += L"\n\n請自行關閉再開啟：\n" + [&] {
+      std::wstring s;
+      for (size_t i = 0; i < manualNames.size() && i < 12; ++i) s += L"　• " + manualNames[i] + L"\n";
+      return s;
+    }();
     MessageBoxW(nullptr, text.c_str(), L"Zhuin 安裝完成", MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
     return;
   }
-  text += L"可以自動重新開啟（這些程式支援 Windows 的自動重新啟動，通常會回到原來的畫面；"
-          L"還沒儲存的文件，程式會先詢問）：\n" + lines(autoNames) +
-          L"\n要現在自動重新開啟這些程式嗎？選「否」也沒關係，下次開啟時就會使用新版。";
-  if (MessageBoxW(nullptr, text.c_str(), L"Zhuin 安裝完成", MB_ICONQUESTION | MB_YESNO | MB_SETFOREGROUND) != IDYES) return;
   // Safety net: should the desktop disappear anyway, start it again.
   auto explorerRunning = [] {
     DWORD session = 0, mine = 0;
@@ -317,15 +442,29 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
     return found;
   };
   const bool hadExplorer = explorerRunning();
-  // A session with only those programs. RmShutdownOnlyRegistered: Restart Manager closes them
-  // only if all of them can be restarted, and asks them to close (no force).
-  if (RmStartSession(&session, 0, key) != ERROR_SUCCESS) return;
-  DWORD shut = ERROR_GEN_FAILURE;
-  if (RmRegisterResources(session, 0, nullptr, static_cast<UINT>(restartable.size()), restartable.data(), 0, nullptr) == ERROR_SUCCESS) {
-    shut = RmShutdown(session, RmShutdownOnlyRegistered, nullptr);
-    if (shut == ERROR_SUCCESS || shut == ERROR_FAIL_SHUTDOWN) RmRestart(session, 0, nullptr);
+  std::vector<std::wstring> failed;
+  // Programs registered with Windows to be restarted: Restart Manager closes them politely
+  // (they save their state) and starts them again.
+  std::vector<RM_UNIQUE_PROCESS> registered;
+  for (size_t i = 0; i < choices.size(); ++i)
+    if (checked[i] && choices[i].registered) registered.push_back(choices[i].process);
+  if (!registered.empty() && RmStartSession(&session, 0, key) == ERROR_SUCCESS) {
+    DWORD shut = ERROR_GEN_FAILURE;
+    if (RmRegisterResources(session, 0, nullptr, static_cast<UINT>(registered.size()), registered.data(), 0, nullptr) == ERROR_SUCCESS) {
+      shut = RmShutdown(session, RmShutdownOnlyRegistered, nullptr);
+      if (shut == ERROR_SUCCESS || shut == ERROR_FAIL_SHUTDOWN) RmRestart(session, 0, nullptr);
+    }
+    RmEndSession(session);
+    if (shut != ERROR_SUCCESS)
+      for (size_t i = 0; i < choices.size(); ++i)
+        if (checked[i] && choices[i].registered) failed.push_back(choices[i].name);
   }
-  RmEndSession(session);
+  // The others: asked to close as with the X button, then started again with the same command
+  // line (as this user). One that does not close (unsaved work, the user said Cancel) is left.
+  for (size_t i = 0; i < choices.size(); ++i) {
+    if (!checked[i] || choices[i].registered) continue;
+    if (!CloseAndRestart(choices[i].process.dwProcessId, choices[i].path)) failed.push_back(choices[i].name);
+  }
   Sleep(2000);
   if (hadExplorer && !explorerRunning()) {
     wchar_t exe[MAX_PATH * 2];
@@ -337,9 +476,11 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
       CloseHandle(pi.hProcess);
     }
   }
-  if (shut != ERROR_SUCCESS)
-    MessageBoxW(nullptr, L"有些程式沒有自動重新開啟（可能正在等你儲存文件，或不支援自動重新啟動），請自行關閉再開啟。", L"Zhuin 安裝完成",
-                MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
+  if (!failed.empty()) {
+    std::wstring msg = L"這些程式沒有重新開啟（可能還在等你儲存文件），請自行關閉再開啟：\n";
+    for (const std::wstring& n : failed) msg += L"　• " + n + L"\n";
+    MessageBoxW(nullptr, msg.c_str(), L"Zhuin 安裝完成", MB_ICONINFORMATION | MB_OK | MB_SETFOREGROUND);
+  }
 }
 
 // ---- About information

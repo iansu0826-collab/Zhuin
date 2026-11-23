@@ -277,6 +277,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
     engine_.SetPrivate(false);
     CheckReload();
     if (focus && chinese_) engine_.Preload();  // the first key then finds the model loaded
+    EngineHost::CheckUpgrade();  // a newer version was installed: its engine, without a restart
   }
   return S_OK;
 }
@@ -430,6 +431,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   CheckReload();
   transitory_ = Transitory(ctx);
   const bool fresh = !engine_.Composing() && !engine_.Choosing();
+  if (fresh) EngineHost::CheckUpgrade();  // switches to a newly installed engine between words
   if (fresh) {  // a new word: what kind of field is this?
     field_ = CheckField(ctx);
     engine_.SetPrivate(field_ == Field::Private);

@@ -13,7 +13,8 @@ param(
   [string] $Keys = 'rup wu0 wu0 fu4cp3cl3',
   [string] $Expect = ([regex]::Unescape('\u4eca\u5929\u5929\u6c23\u5f88\u597d')),  # jin tian tian qi hen hao (escaped: PS 5.1 reads ANSI)
   [string] $Shot = (Join-Path $env:RUNNER_TEMP 'typing-test.png'),
-  [string] $Out = ''   # folder for the Start search screenshots (search-*.png)
+  [string] $Out = '',  # folder for the Start search screenshots (search-*.png)
+  [string] $UpgradeMsi = ''  # a newer build: installed while the WPF window stays open (engine switch without restart)
 )
 $ErrorActionPreference = 'Stop'
 $fail = 0
@@ -354,6 +355,33 @@ if ($edgeOk) {
   [T]::Chord([uint16[]](0x10), 0x20)
   Stop-Process -Id $ep.Id -Force -ErrorAction SilentlyContinue
   Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+if ($UpgradeMsi) {
+  # Upgrade while the WPF window is open: its IME (the old DLL) switches to the new version's
+  # engine at the next focus change / word, without restarting the program.
+  Write-Host '--- upgrade while the WPF window is open: the new engine without a restart'
+  $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$((Resolve-Path $UpgradeMsi).Path)`"", '/qn', '/norestart' -Wait -PassThru
+  Check "upgrade exit code ($($p.ExitCode))" ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)
+  $newDir = Split-Path (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\CLSID\{6365A6CA-0250-43D3-9E36-62347A588B14}\InprocServer32').'(default)'
+  Write-Host "INFO  new version: $newDir"
+  $np2 = Start-Process notepad.exe -PassThru   # another window, then back: focus changes
+  $np2.WaitForInputIdle(10000) | Out-Null
+  Start-Sleep -Seconds 1
+  [void][T]::Focus($wh)
+  Stop-Process -Id $np2.Id -Force -ErrorAction SilentlyContinue
+  [void][T]::Focus($wh)
+  Start-Sleep -Seconds 6  # the new engine opens in the background
+  [T]::Type($Keys)
+  [T]::Tap(0x0D)
+  Start-Sleep -Seconds 1
+  [T]::Type($Keys)
+  [T]::Tap(0x0D)
+  $t6 = WpfText
+  $mods = @((Get-Process -Id $wp.Id).Modules | Where-Object { $_.ModuleName -eq 'zhuin_ffi.dll' } | ForEach-Object { $_.FileName })
+  $mods | ForEach-Object { Write-Host "INFO  zhuin_ffi.dll loaded: $_" }
+  Check 'the open program uses the new version''s engine' (@($mods | Where-Object { $_ -like "$newDir\*" }).Count -ge 1)
+  Check 'typing still works after the switch' ($t6.Contains($Expect + "`r`n" + $Expect) -or $t6.Contains($Expect + "`n" + $Expect) -or $t6.EndsWith($Expect + "`r`n") -or $t6.EndsWith($Expect + "`n"))
 }
 
 Write-Host '--- Start search (Win+S): the user word, and the candidate list'

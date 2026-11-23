@@ -1,6 +1,9 @@
 #include "engine_host.h"
 #include "globals.h"
 
+#include <algorithm>
+#include <atomic>
+#include <memory>
 #include <mutex>
 
 namespace {
@@ -98,11 +101,12 @@ std::mutex g_call;
 std::once_flag g_started;
 HANDLE g_ready = nullptr;
 
-// Loads the library and the model. Runs once, on the preload thread or at the first key.
-void LoadEngine() {
-  const std::wstring dir = ModuleDir();
+// Loads zhuin_ffi.dll of `dir` into `api` and opens its model. nullptr if anything is missing or
+// the library's ABI is not the one this DLL was built for.
+ZhuinEngine* OpenFrom(const std::wstring& dir, Api& api) {
   HMODULE lib = LoadLibraryW((dir + L"\\zhuin_ffi.dll").c_str());
-  if (!lib) return;
+  if (!lib) return nullptr;
+  Api& g = api;  // the loads below fill `api`
   bool ok = true;
 #define ZHUIN_LOAD(name) ok &= Load(lib, #name, g.name##_);
   ZHUIN_LOAD(zhuin_abi_version)
@@ -155,12 +159,46 @@ void LoadEngine() {
   ZHUIN_LOAD(zhuin_session_set_context)
   ZHUIN_LOAD(zhuin_session_reconvert)
 #undef ZHUIN_LOAD
-  if (!ok || g.zhuin_abi_version_() != ZHUIN_ABI_VERSION) return;
+  if (!ok || g.zhuin_abi_version_() != ZHUIN_ABI_VERSION) return nullptr;  // (the library stays loaded)
   // Model: <dll dir>\model, else the shared <dll dir>\..\model (x64/x86 side by side).
   std::wstring model = dir + L"\\model";
   if (GetFileAttributesW((model + L"\\model.bin").c_str()) == INVALID_FILE_ATTRIBUTES) model = dir + L"\\..\\model";
   const std::string user = ToUtf8(UserDataDir() + L"\\user.tsv");
-  g_engine = g.zhuin_open_(ToUtf8(model).c_str(), user.c_str());
+  return g.zhuin_open_(ToUtf8(model).c_str(), user.c_str());
+}
+
+// The folder of the IME DLL registered now (after an upgrade: the new version's), "" if unknown.
+std::wstring RegisteredDir() {
+  wchar_t key[128], path[MAX_PATH * 2] = {};
+  wchar_t clsid[64] = {};
+  StringFromGUID2(c_clsidZhuin, clsid, 64);
+  swprintf_s(key, L"CLSID\\%s\\InprocServer32", clsid);
+  DWORD size = sizeof(path);
+  if (RegGetValueW(HKEY_CLASSES_ROOT, key, nullptr, RRF_RT_REG_SZ, nullptr, path, &size) != ERROR_SUCCESS) return {};
+  std::wstring p(path);
+  const size_t slash = p.find_last_of(L'\\');
+  return slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
+}
+
+// The folder the running engine came from.
+std::wstring g_dir;
+
+// Loads the engine. Runs once, on the preload thread or at the first key: the newest installed
+// version's engine when its ABI is this DLL's (a program started before an upgrade), else the
+// one next to this DLL.
+void LoadEngine() {
+  const std::wstring mine = ModuleDir(), reg = RegisteredDir();
+  if (!reg.empty() && _wcsicmp(reg.c_str(), mine.c_str()) != 0) {
+    Api api;
+    if (ZhuinEngine* e = OpenFrom(reg, api)) {
+      g = api;
+      g_engine = e;
+      g_dir = reg;
+      return;
+    }
+  }
+  g_engine = OpenFrom(mine, g);
+  g_dir = mine;
 }
 
 DWORD WINAPI LoaderThread(LPVOID) {
@@ -195,14 +233,87 @@ ZhuinEngine* WaitEngine(DWORD ms) {
   return g_engine;
 }
 
+// ---- After an upgrade: the new version's engine, without restarting the program
+//
+// A program keeps the IME DLL it loaded (this one) until it ends, but this DLL can load the
+// engine (zhuin_ffi.dll and the model) of the newly installed version: when the registered
+// IME DLL is in another folder and that folder's engine has this DLL's ABI, it is opened in the
+// background; once no text service of the process is composing, every session is closed and
+// opened again on the new engine (and the old engine closed; its library stays loaded).
+
+std::vector<EngineHost*> g_hosts;    // text services with a session (under g_call)
+std::atomic<bool> g_checking{false};  // a new engine is being opened
+DWORD g_lastCheck = 0;
+std::wstring g_failedDir;            // a folder whose engine could not be used
+Api g_next;
+ZhuinEngine* g_nextEngine = nullptr;  // opened, waiting for an idle moment (under g_call)
+std::wstring g_nextDir;
+
+DWORD WINAPI UpgradeThread(LPVOID p) {
+  std::unique_ptr<std::wstring> dir(static_cast<std::wstring*>(p));
+  Api api;
+  ZhuinEngine* e = OpenFrom(*dir, api);
+  {
+    std::lock_guard<std::mutex> lock(g_call);
+    if (e) {
+      g_next = api;
+      g_nextEngine = e;
+      g_nextDir = *dir;
+    } else {
+      g_failedDir = *dir;
+    }
+  }
+  g_checking = false;
+  return 0;
+}
+
 }  // namespace
+
+// Called with g_call held: switches every session to the waiting new engine if none is composing.
+bool EngineHost::SwapEngineIfIdle() {
+  if (!g_nextEngine) return false;
+  for (EngineHost* h : g_hosts)
+    if (h->session_ && (g.zhuin_session_composing_(h->session_) || g.zhuin_session_choosing_(h->session_))) return false;
+  for (EngineHost* h : g_hosts) {
+    if (h->session_) g.zhuin_session_free_(h->session_);
+    h->session_ = nullptr;
+    h->tried_ = false;  // the next key opens a session on the new engine
+  }
+  g_hosts.clear();
+  if (g_engine) g.zhuin_close_(g_engine);
+  g = g_next;
+  g_engine = g_nextEngine;
+  g_dir = g_nextDir;
+  g_nextEngine = nullptr;
+  return true;
+}
+
+void EngineHost::CheckUpgrade() {
+  if (!g_engine && !g_nextEngine) return;  // not loaded yet: loading takes the newest version
+  {
+    std::lock_guard<std::mutex> lock(g_call);
+    if (g_nextEngine) {
+      SwapEngineIfIdle();
+      return;
+    }
+  }
+  const DWORD now = GetTickCount();
+  if (g_checking || now - g_lastCheck < 2000) return;
+  g_lastCheck = now;
+  const std::wstring dir = RegisteredDir();
+  if (dir.empty() || _wcsicmp(dir.c_str(), g_dir.c_str()) == 0 || _wcsicmp(dir.c_str(), g_failedDir.c_str()) == 0) return;
+  if (GetFileAttributesW((dir + L"\\zhuin_ffi.dll").c_str()) == INVALID_FILE_ATTRIBUTES) return;
+  g_checking = true;
+  HANDLE t = CreateThread(nullptr, 0, UpgradeThread, new std::wstring(dir), 0, nullptr);
+  if (t) CloseHandle(t);
+  else g_checking = false;
+}
 
 EngineHost::~EngineHost() {
   // Only this session goes; the engine stays for the process (it saves what it learns at once).
-  if (session_) {
-    std::lock_guard<std::mutex> lock(g_call);
-    g.zhuin_session_free_(session_);
-  }
+  std::lock_guard<std::mutex> lock(g_call);
+  g_hosts.erase(std::remove(g_hosts.begin(), g_hosts.end(), this), g_hosts.end());
+  if (session_) g.zhuin_session_free_(session_);
 }
 
 void EngineHost::Preload() { StartLoading(true); }
@@ -217,8 +328,10 @@ bool EngineHost::Ensure() {
   tried_ = true;
   {
     std::lock_guard<std::mutex> lock(g_call);
-    session_ = g.zhuin_session_new_(engine);
+    (void)engine;
+    session_ = g_engine ? g.zhuin_session_new_(g_engine) : nullptr;  // the current engine (it may have been upgraded)
     if (!session_) return false;
+    g_hosts.push_back(this);
     g.zhuin_session_set_full_width_(session_, fullWidth_ ? 1 : 0);
   }
   ApplySettings(LoadSettings());
