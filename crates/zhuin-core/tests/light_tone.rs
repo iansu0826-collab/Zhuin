@@ -51,3 +51,37 @@ fn builtin_word_list_parses() {
         assert_eq!(parse_reading(r).len(), w.chars().count(), "{l}");
     }
 }
+
+#[test]
+fn tai_instead_of_tai_shown_once_in_the_list() {
+    use zhuin_core::{Key, Session};
+    let tsv = "臺北\tㄊㄞˊ ㄅㄟˇ\t50\n台北\tㄊㄞˊ ㄅㄟˇ\t10\n臺\tㄊㄞˊ\t50\n台\tㄊㄞˊ\t20\n抬\tㄊㄞˊ\t5\n北\tㄅㄟˇ\t50\n";
+    let mut lex = Lexicon::new();
+    lex.load_tsv(Cursor::new(tsv)).unwrap();
+    lex.finalize();
+    let lm = Lm::from_lexicon(&lex);
+    let mut e = Engine::new(lex, lm);
+    let mut s = Session::new();
+    for c in "w961o3".chars() {
+        s.handle_key(&mut e, Key::Char(c), false); // ㄊㄞˊ ㄅㄟˇ
+    }
+    assert_eq!(s.preedit(), "台北");
+    s.handle_key(&mut e, Key::Down, false);
+    let list: Vec<String> = s.page_candidates().into_iter().map(|(_, t)| t).collect();
+    assert_eq!(list.iter().filter(|t| *t == "台北").count(), 1, "{list:?}");
+    assert!(!list.iter().any(|t| t.contains('臺')), "{list:?}");
+    s.handle_key(&mut e, Key::Esc, false);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "台北");
+    // switched off: the dictionary form
+    let mut o = s.options().clone();
+    o.tai = false;
+    s.set_options(o);
+    for c in "w961o3".chars() {
+        s.handle_key(&mut e, Key::Char(c), false);
+    }
+    assert_eq!(s.preedit(), "臺北");
+    // the lexicon finds either form
+    assert!(e.lexicon().word_id("台").is_some());
+    assert!(e.lexicon().word_id("臺北").is_some());
+}

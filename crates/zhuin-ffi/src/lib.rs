@@ -223,7 +223,7 @@ pub unsafe extern "C" fn zhuin_session_reconvert(s: *mut ZhuinSession, text: *co
     })
 }
 
-/// Switch an option by name: "auto_pair", "simplified", "numbers", "assoc", "emoji",
+/// Switch an option by name: "auto_pair", "simplified", "tai" (台 for 臺), "numbers", "assoc", "emoji",
 /// "mixed_english", and the fuzzy sounds "fuzzy_en_eng" (ㄣ/ㄥ), "fuzzy_zh_z" (ㄓ/ㄗ),
 /// "fuzzy_ch_c" (ㄔ/ㄘ), "fuzzy_sh_s" (ㄕ/ㄙ). Returns 1 if the name is known.
 ///
@@ -259,6 +259,7 @@ pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *c
             "auto_pair" => o.auto_pair = on,
             "select_to_word" => o.select_to_word = on,
             "simplified" => o.simplified = on,
+            "tai" => o.tai = on,
             "numbers" => o.numbers = on,
             "assoc" => o.assoc = on,
             "emoji" => o.emoji = on,

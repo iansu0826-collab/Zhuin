@@ -836,7 +836,7 @@ impl Engine {
             }
             let Some((word, reading)) = t.split_once('\t') else { continue };
             let reading = crate::bopomofo::parse_reading(reading.trim());
-            if reading.len() != word.chars().count() || self.lex.word_id(word).is_some_and(|id| id > UNK && self.lex.has_entries(id)) {
+            if reading.len() != word.chars().count() || self.lex.exact_word_id(word).is_some_and(|id| id > UNK && self.lex.has_entries(id)) {
                 continue;
             }
             self.lex.add(word, reading.clone(), 1.0);
@@ -848,7 +848,7 @@ impl Engine {
             for line in tsv.lines().filter(|l| !l.trim().starts_with('#')) {
                 if let Some((word, reading)) = line.trim().split_once('\t') {
                     let reading = crate::bopomofo::parse_reading(reading.trim());
-                    if let Some(eid) = self.lex.word_id(word).and_then(|id| self.lex.find_entry(id, &reading)) {
+                    if let Some(eid) = self.lex.exact_word_id(word).and_then(|id| self.lex.find_entry(id, &reading)) {
                         self.builtin_entries.insert(eid);
                     }
                 }

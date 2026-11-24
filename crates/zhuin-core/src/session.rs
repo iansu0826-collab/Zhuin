@@ -65,6 +65,9 @@ pub struct Options {
     pub select_to_word: bool,
     /// Show and type Simplified Chinese (converted from the Traditional result).
     pub simplified: bool,
+    /// Show and type 台 for 臺 (台灣, 舞台): how most people write it. The lexicon keeps the
+    /// dictionary form 臺; this is applied wherever text is shown or committed. On by default.
+    pub tai: bool,
 }
 
 impl Default for Options {
@@ -83,6 +86,7 @@ impl Default for Options {
             auto_pair: true,
             select_to_word: false,
             simplified: false,
+            tai: true,
         }
     }
 }
@@ -914,6 +918,8 @@ impl Session {
     fn shown(&self, text: &str) -> String {
         if self.opts.simplified {
             crate::t2s::to_simplified(text)
+        } else if self.opts.tai && text.contains('臺') {
+            text.replace('臺', "台")
         } else {
             text.to_string()
         }
@@ -2363,12 +2369,13 @@ impl Session {
         let mut seen = std::collections::HashSet::new();
         let mut cands: Vec<Cand> = user
             .into_iter()
-            .filter(|(back, len, text, _)| seen.insert((*back, *len, text.clone())))
+            .filter(|(back, len, text, _)| seen.insert((*back, *len, self.shown(text))))
             .map(|(back, len, text, _)| Cand { text, len, english: false, back })
             .collect();
         cands.extend(
             raw.into_iter()
-                .filter(|(len, text, _)| seen.insert((0, *len, text.clone())))
+                // 臺北 and 台北 are one candidate when both are shown as 台北
+                .filter(|(len, text, _)| seen.insert((0, *len, self.shown(text))))
                 .map(|(len, text, _)| Cand { text, len, english: false, back: 0 }),
         );
         if self.opts.mixed_english {

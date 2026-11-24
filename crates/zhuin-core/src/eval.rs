@@ -72,9 +72,16 @@ impl fmt::Display for Report {
 }
 
 pub fn evaluate(engine: &Engine, cases: &[Case], n_best: usize, strip_tones: bool, verbose: bool) -> Report {
+    evaluate_shown(engine, cases, n_best, strip_tones, verbose, &|t| t.to_string())
+}
+
+/// [`evaluate`] with the results and the expected text both passed through `shown` first, as a
+/// session shows them (`--tai`: 臺 as 台).
+pub fn evaluate_shown(engine: &Engine, cases: &[Case], n_best: usize, strip_tones: bool, verbose: bool, shown: &dyn Fn(&str) -> String) -> Report {
     let mut rep = Report { n_best, ..Default::default() };
     for case in cases {
-        let gold: Vec<char> = case.text.chars().collect();
+        let expected = shown(&case.text);
+        let gold: Vec<char> = expected.chars().collect();
         if gold.len() != case.reading.len() {
             rep.skipped += 1;
             continue;
@@ -84,7 +91,13 @@ pub fn evaluate(engine: &Engine, cases: &[Case], n_best: usize, strip_tones: boo
         } else {
             case.reading.clone()
         };
-        let cands = engine.convert(&input, n_best.max(1));
+        let mut cands = engine.convert(&input, n_best.max(1));
+        for c in cands.iter_mut() {
+            c.text = shown(&c.text);
+            for seg in c.segments.iter_mut() {
+                seg.text = shown(&seg.text);
+            }
+        }
         let Some(top) = cands.first() else {
             rep.skipped += 1;
             continue;
@@ -116,14 +129,14 @@ pub fn evaluate(engine: &Engine, cases: &[Case], n_best: usize, strip_tones: boo
         rep.sentences += 1;
         rep.chars += gold.len();
         rep.correct_chars += ok_chars;
-        if top.text == case.text {
+        if top.text == expected {
             rep.top1_sentences += 1;
         }
-        if cands.iter().any(|c| c.text == case.text) {
+        if cands.iter().any(|c| c.text == expected) {
             rep.topn_sentences += 1;
         }
-        if verbose && top.text != case.text {
-            println!("MISS  expected: {}\n      got     : {}", case.text, top.text);
+        if verbose && top.text != expected {
+            println!("MISS  expected: {}\n      got     : {}", expected, top.text);
         }
     }
     rep

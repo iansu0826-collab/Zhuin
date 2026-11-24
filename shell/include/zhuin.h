@@ -125,7 +125,7 @@ void zhuin_reset_learning(ZhuinEngine*, int32_t picks, int32_t sentences);
 /* Re-read user.tsv, picks.tsv and last_choice.tsv (after a settings import). */
 void zhuin_reload_learning(ZhuinEngine*);
 /* Switch a session option by name: "auto_pair" (brackets closed automatically, default 1),
-   "simplified" (Simplified Chinese output, default 0), "numbers", "assoc", "emoji",
+   "simplified" (Simplified Chinese output, default 0), "tai" (台 for 臺, default 1), "numbers", "assoc", "emoji",
    "mixed_english". Returns 1 if the name is known. */
 int32_t zhuin_session_set_option(ZhuinSession*, const char* name, int32_t on);
 /* Re-read quick_text.tsv (lines `code<TAB>text`; typing the code as English offers the text). */

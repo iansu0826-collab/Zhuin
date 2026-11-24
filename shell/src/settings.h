@@ -27,6 +27,7 @@ struct ZhuinSettings {
   bool fuzzyShS = false;                   // ㄕ / ㄙ
   bool assoc = false;                      // associated phrases after a commit (Shift + select key); off by default
   bool autoPair = true;                    // an opening bracket adds the closing one, cursor between
+  bool tai = true;                         // 台 instead of 臺 (台灣, 舞台)
   bool selectToWord = false;               // Shift+arrows select while composing; Enter adds the selection as a user word
   bool simplified = false;                 // output Simplified Chinese characters
   bool appModes = true;                    // remember Chinese / English per program (terminals start in English)

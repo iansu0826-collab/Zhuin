@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use zhuin_core::bopomofo::parse_reading;
-use zhuin_core::eval::{evaluate, load_cases};
+use zhuin_core::eval::load_cases;
 use zhuin_core::keyboard::keys_to_syllables;
 use zhuin_core::lexicon::Lexicon;
 use zhuin_core::{load_model, train};
@@ -16,7 +16,7 @@ USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
                 [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--join <words file>] [--list-only <rare chars file>] [--primary <char readings file>]
   zhuin count-words --words <file> --corpus <segmented text>...   (occurrences, single or adjacent tokens joined)
-  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--verbose]
+  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
 ";
@@ -213,7 +213,11 @@ fn main() -> std::io::Result<()> {
                 }
                 zhuin_core::eval::evaluate_learning(&mut engine, &cases, has(rest, "--verbose"))
             } else {
-                evaluate(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"))
+                // --tai: 臺 shown as 台, as the session does by default
+                let tai = |t: &str| t.replace('臺', "台");
+                let same = |t: &str| t.to_string();
+                let shown: &dyn Fn(&str) -> String = if has(rest, "--tai") { &tai } else { &same };
+                zhuin_core::eval::evaluate_shown(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"), shown)
             };
             println!("{}", rep);
         }

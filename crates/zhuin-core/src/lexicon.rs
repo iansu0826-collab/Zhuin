@@ -234,11 +234,32 @@ impl Lexicon {
         id
     }
 
-    pub fn word_id(&self, s: &str) -> Option<u32> {
+    /// The id of word `s` exactly as written (no 台／臺 fallback, see [`Lexicon::word_id`]).
+    pub fn exact_word_id(&self, s: &str) -> Option<u32> {
         if self.table.is_empty() {
             return None;
         }
         self.slot_of(s).1
+    }
+
+    /// The id of word `s`. A word written with 台 that the lexicon only has with 臺 (台灣 → 臺灣),
+    /// or the other way round (臺北 → 台北), finds that form: text people typed or committed
+    /// with either form (see `session::Options::tai`) still counts as the dictionary word.
+    pub fn word_id(&self, s: &str) -> Option<u32> {
+        if self.table.is_empty() {
+            return None;
+        }
+        let found = self.slot_of(s).1;
+        if found.is_some() {
+            return found;
+        }
+        if s.contains('台') {
+            self.slot_of(&s.replace('台', "臺")).1
+        } else if s.contains('臺') {
+            self.slot_of(&s.replace('臺', "台")).1
+        } else {
+            None
+        }
     }
     /// Entry ids of word `id` (real entries, not tone-sandhi aliases).
     pub fn word_entry_ids(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
