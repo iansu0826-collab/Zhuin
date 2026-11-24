@@ -340,6 +340,13 @@ if ($edgeOk) {
     $st = EdgeState; Write-Host "INFO  edge su3cl3 $k Enter -> $st"
     Check "Edge: su3cl3 $k Enter keeps the caret at the end" ($st.EndsWith('\n"|4'))
   }
+  # Ctrl+punctuation with nothing composed (inserted directly, no composition): the caret after
+  # each mark (Word left it before ， 。 、).
+  EdgeClear
+  [T]::Chord([uint16[]](0x11), 0xBC); EdgeCase "Ctrl+, alone" ('"' + [regex]::Unescape('\uff0c') + '"|1')
+  [T]::Chord([uint16[]](0x11), 0xBE); EdgeCase "Ctrl+. alone" ('"' + [regex]::Unescape('\uff0c\u3002') + '"|2')
+  [T]::Chord([uint16[]](0x11), 0xDE); EdgeCase "Ctrl+' alone" ('"' + [regex]::Unescape('\uff0c\u3002\u3001') + '"|3')
+  [T]::Chord([uint16[]](0x11, 0x10), 0xBF); EdgeCase "Ctrl+Shift+? alone" ('"' + [regex]::Unescape('\uff0c\u3002\u3001\uff1f') + '"|4')
   # The numeric keypad's + (a key the IME does not convert): after the committed text.
   EdgeClear; [T]::Type('su3cl3'); [T]::Tap(0x6B); [T]::Tap(0x0D); EdgeCase "su3cl3 keypad+ Enter" ('"' + $nh + '+\n"|4')
   # A bracket pair: the caret stays inside, also when the composition ends (Shift to English).

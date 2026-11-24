@@ -43,6 +43,11 @@ class Info : public ITfDisplayAttributeInfo {
     if (kind_ == 1) {  // selected (Shift+arrows): highlighted like a text selection
       pda->crText = {TF_CT_SYSCOLOR, COLOR_HIGHLIGHTTEXT};
       pda->crBk = {TF_CT_SYSCOLOR, COLOR_HIGHLIGHT};
+      // Programs that ignore the colours and draw only the line still show the difference:
+      // a thick solid line under the selection, dotted under the rest of the composition.
+      pda->lsStyle = TF_LS_SOLID;
+      pda->fBoldLine = TRUE;
+      pda->crLine = {TF_CT_SYSCOLOR, COLOR_HIGHLIGHT};
       pda->bAttr = TF_ATTR_TARGET_CONVERTED;
     }
     return S_OK;

@@ -901,7 +901,37 @@ void TextService::ApplyResult(ITfContext* ctx) {
   if (!notice.empty() && !engine_.Choosing()) {
     window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
     window_.ShowNotice(anchor_, notice);
+  } else if (composing && !engine_.Choosing()) {
+    // Shift+arrows selected part of the composition: name it where the list would be, for
+    // programs that do not draw the highlight (they ignore the IME's display attributes).
+    std::wstring hint = SelectionHint(engine_.Preedit(), engine_.Selection());
+    if (!hint.empty()) {
+      window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
+      window_.ShowNotice(anchor_, hint, false);
+    }
   }
+}
+
+std::wstring TextService::SelectionHint(const std::wstring& preedit, std::pair<unsigned, unsigned> sel) {
+  if (sel.first >= sel.second || sel.second > preedit.size()) return {};
+  const std::wstring text = preedit.substr(sel.first, sel.second - sel.first);
+  // As the engine checks on Enter: Chinese characters only, at most 12 of them.
+  unsigned count = 0;
+  bool han = true;
+  for (size_t i = 0; i < text.size(); ++i) {
+    unsigned cp = text[i];
+    if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < text.size()) {
+      cp = 0x10000 + ((cp - 0xD800) << 10) + (text[i + 1] - 0xDC00);
+      ++i;
+    }
+    ++count;
+    if (!((cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
+          (cp >= 0x20000 && cp <= 0x3134F)))
+      han = false;
+  }
+  if (!han) return L"選取：" + text + L"（只有中文字能加入自訂詞彙）";
+  if (count > 12) return L"選取：" + text + L"（最多 12 個字）";
+  return L"選取：" + text + L"　Enter 加入自訂詞彙";
 }
 
 void TextService::UpdateCandidates() {
@@ -1163,7 +1193,9 @@ HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const 
       ITfInsertAtSelection* insert = nullptr;
       if (SUCCEEDED(ctx->QueryInterface(IID_ITfInsertAtSelection, reinterpret_cast<void**>(&insert)))) {
         ITfRange* range = nullptr;
-        insert->InsertTextAtSelection(ec, 0, finalText->c_str(), static_cast<LONG>(finalText->size()), &range);
+        if (SUCCEEDED(insert->InsertTextAtSelection(ec, 0, finalText->c_str(), static_cast<LONG>(finalText->size()), &range)) &&
+            range)
+          caretAt(range);  // Word leaves the caret before the inserted text (，。、 typed alone)
         SafeRelease(range);
         insert->Release();
       }

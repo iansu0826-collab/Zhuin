@@ -88,6 +88,8 @@ class TextService : public ITfTextInputProcessorEx,
 
   void ApplyResult(ITfContext* ctx);   // render session state: commit text, preedit, candidates
   void UpdateCandidates();
+  // "選取：…　Enter 加入自訂詞彙" for a Shift+arrows selection in the composition; "" if none.
+  static std::wstring SelectionHint(const std::wstring& preedit, std::pair<unsigned, unsigned> sel);
   // Focus lost / deactivate / mode switch: commit what is there. keepInside: a commit that ends
   // inside a bracket pair leaves the caret there (not when the focus moved away).
   void AbortAndReset(bool keepInside = false);

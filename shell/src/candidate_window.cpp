@@ -555,12 +555,15 @@ void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
   UpdateZoom();
 }
 
-void CandidateWindow::ShowNotice(const RECT& anchor, const std::wstring& text) {
+void CandidateWindow::ShowNotice(const RECT& anchor, const std::wstring& text, bool timed) {
   CandidateList list;
   list.rows.push_back({L" ", text});
   list.selected = -1;
   Show(anchor, list);
-  if (hwnd_) SetTimer(hwnd_, kNoticeTimer, 1600, nullptr);
+  if (hwnd_) {
+    if (timed) SetTimer(hwnd_, kNoticeTimer, 1600, nullptr);
+    else KillTimer(hwnd_, kNoticeTimer);
+  }
 }
 
 void CandidateWindow::Hide() {
