@@ -824,6 +824,67 @@ fn chinese_typed_straight_after_an_english_word() {
 }
 
 #[test]
+fn keys_of_a_syllable_typed_out_of_order_are_put_back_in_order() {
+    let (mut e, mut s) = (engine(), Session::new());
+    // ㄧㄋˇ ㄏㄠˇ for ㄋㄧˇ ㄏㄠˇ: "us" looks English until the tone key
+    typ(&mut s, &mut e, "us");
+    assert_eq!(s.preedit(), "us");
+    typ(&mut s, &mut e, "3cl3");
+    assert_eq!(s.preedit(), "你好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你好");
+    // the second syllable (ㄠㄏˇ), and one straight after an English word
+    typ(&mut s, &mut e, "su3lc3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你好");
+    typ(&mut s, &mut e, "hellous3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "hello你");
+    // Space after English ends the word: not read as a first-tone syllable
+    typ(&mut s, &mut e, "us ");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "us ");
+    // a capital is English on purpose
+    typ(&mut s, &mut e, "su3");
+    s.handle_key(&mut e, Key::Char('u'), true);
+    typ(&mut s, &mut e, "s3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你Us3");
+}
+
+#[test]
+fn adjacent_key_typos_find_the_word() {
+    let (mut e, mut s) = (engine(), Session::new());
+    // ㄎㄧˇ ㄏㄠˇ: d (ㄎ) is next to s (ㄋ); ㄎㄧ is no syllable
+    typ(&mut s, &mut e, "du3cl3");
+    assert!(!s.preedit().contains("你"), "{}", s.preedit()); // off by default
+    s.reset();
+    e.opts.typo = true;
+    typ(&mut s, &mut e, "du");
+    assert_eq!(s.preedit(), "ㄎㄧ"); // stays Bopomofo while typing, not English
+    typ(&mut s, &mut e, "3cl3");
+    assert_eq!(s.preedit(), "你好");
+    s.reset();
+    // correctly typed input is unchanged, and English still ends with Space
+    typ(&mut s, &mut e, "su3cl3");
+    assert_eq!(s.preedit(), "你好");
+    s.reset();
+    typ(&mut s, &mut e, "du ");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "du ");
+}
+
+#[test]
+fn out_of_order_keys_with_mixed_english_off() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { mixed_english: false, ..Options::default() });
+    typ(&mut s, &mut e, "us3cl3");
+    assert_eq!(s.preedit(), "你好");
+    s.handle_key(&mut e, Key::Up, false); // the Bopomofo itself, in order
+    assert_eq!(s.take_commit(), "ㄋㄧˇㄏㄠˇ");
+}
+
+#[test]
 fn number_keys_type_digits_when_they_cannot_be_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     let commit = |s: &mut Session, e: &mut Engine, keys: &str| {

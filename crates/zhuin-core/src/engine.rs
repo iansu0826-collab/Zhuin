@@ -27,6 +27,13 @@ pub struct Options {
     pub light_tone_lenient: bool,
     /// Fuzzy sounds (bit mask, see `FUZZY_*`): a syllable also matches its counterpart, at a cost.
     pub fuzzy: u8,
+    /// Adjacent-key typos: one symbol of a syllable typed with a neighbouring key of the same kind
+    /// (ㄎ for ㄋ: d is next to s) also matches, once per word, at a cost.
+    pub typo: bool,
+    /// Cost (ln) of a typo when the typed syllable is a real one (ㄌㄧˇ: maybe meant).
+    pub typo_penalty: f64,
+    /// Cost (ln) of a typo when the typed syllable does not exist (ㄎㄧˇ: surely a typo).
+    pub typo_penalty_invalid: f64,
     /// A lone syllable with no text before it: weight of the start-of-sentence distribution
     /// (the rest is the general unigram), see [`Lm::log_prob_lone`].
     pub lone_mix: f64,
@@ -81,6 +88,35 @@ pub const FUZZY_SH_S: u8 = 8;
 const FUZZY_PENALTY: f64 = -1.5;
 /// Most fuzzy spellings tried for one span.
 const MAX_FUZZY_KEYS: usize = 64;
+/// Most spellings tried for one span with adjacent-key typos on.
+const MAX_TYPO_KEYS: usize = 512;
+/// Default [`Options::typo_penalty`] and [`Options::typo_penalty_invalid`], tuned on the forum
+/// test sets with typos injected (`zhuin eval --inject-typos`): a typo into a real syllable must
+/// make the sentence far likelier to win (at -9 correct input loses 0.03 selections per 100
+/// characters); into no syllable it only competes with raw Bopomofo, so any cost below that works.
+pub const TYPO_PENALTY: f64 = -9.0;
+pub const TYPO_PENALTY_INVALID: f64 = -2.0;
+
+/// Other values of syllable part `slot` (0 initial, 1 medial, 2 final; 1-based value, 0 = none)
+/// typed by a key next to the one for `v` that types the same part.
+fn neighbour_parts(slot: usize, v: u8) -> Vec<u8> {
+    use crate::bopomofo::{FINALS, INITIALS, MEDIALS};
+    use crate::keyboard::{adjacent_keys, dachen_key};
+    let table: &[char] = match slot {
+        0 => &INITIALS,
+        1 => &MEDIALS,
+        _ => &FINALS,
+    };
+    let Some(&sym) = (v as usize).checked_sub(1).and_then(|i| table.get(i)) else { return Vec::new() };
+    const KEYS: &str = "1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-";
+    let Some(key) = KEYS.chars().find(|&k| dachen_key(k) == Some(sym)) else { return Vec::new() };
+    adjacent_keys(key)
+        .into_iter()
+        .filter_map(|k| dachen_key(k))
+        .filter_map(|b| table.iter().position(|&x| x == b))
+        .map(|i| i as u8 + 1)
+        .collect()
+}
 
 impl Default for Options {
     fn default() -> Self {
@@ -94,6 +130,9 @@ impl Default for Options {
             short_len: 2,
             light_tone_lenient: true,
             fuzzy: 0,
+            typo: false,
+            typo_penalty: TYPO_PENALTY,
+            typo_penalty_invalid: TYPO_PENALTY_INVALID,
             lone_mix: 0.2,
             user_margin: USER_CONTEXT_MARGIN,
             learned_max_loss: 2.0,
@@ -108,6 +147,8 @@ pub struct Segment {
     pub text: String,
     /// True when no lexicon word matched and raw Bopomofo is shown.
     pub unk: bool,
+    /// A word matched through an adjacent-key typo of a real syllable (ㄌㄧˇ read as ㄋㄧˇ).
+    pub typo: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +169,8 @@ struct Node {
     /// A user word of several characters: its characters (as words). Its language-model score is
     /// at least that of those characters in sequence (see [`Engine::user_lm`]).
     chain: Option<Vec<u32>>,
+    /// Matched through an adjacent-key typo of a real syllable.
+    typo: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -342,7 +385,13 @@ impl Engine {
             .filter(|g| self.rerank_keep.contains(&g.text) || self.user_word_texts.contains(&g.text) || self.last_words.values().any(|w| *w == g.text))
             .map(|g| (g.start, g.end, g.text.clone()))
             .collect();
-        let ok = |c: &Candidate| keep.iter().all(|(a, b, t)| c.segments.iter().any(|g| g.start == *a && g.end == *b && g.text == *t));
+        // A typo read into a real syllable (ㄌㄧˇ as ㄋㄧˇ) is the n-gram model's call: the reranker
+        // may not bring one in (it would undo correctly typed words), only keep one already first.
+        let top_typo = cands[0].segments.iter().any(|g| g.typo);
+        let ok = |c: &Candidate| {
+            (top_typo || !c.segments.iter().any(|g| g.typo))
+                && keep.iter().all(|(a, b, t)| c.segments.iter().any(|g| g.start == *a && g.end == *b && g.text == *t))
+        };
         let mut allowed = Vec::with_capacity(cands.len());
         let mut rest = Vec::new();
         for (i, c) in cands.drain(..).enumerate() {
@@ -372,7 +421,7 @@ impl Engine {
         let gamma = if n <= self.opts.short_len { self.opts.prior_gamma_short } else { self.opts.prior_gamma };
         let mut nodes = Vec::new();
         for s in 0..n {
-            for (len, eid, penalty) in self.matches_at(input, s) {
+            for (len, eid, penalty, typo) in self.matches_at_ex(input, s) {
                 let e = self.lex.entry(eid);
                 if !self.hidden.contains(&e.word) {
                     let (prior, chain) = self.user_prior_chain(eid, e.word);
@@ -384,6 +433,7 @@ impl Engine {
                         text: None,
                         custom: false,
                         chain,
+                        typo,
                     });
                 }
             }
@@ -396,6 +446,7 @@ impl Engine {
                 text: Some(input[s].to_string()),
                 custom: false,
                 chain: None,
+                typo: false,
             });
         }
         nodes
@@ -608,7 +659,7 @@ impl Engine {
             for (ps, pe, pt) in pins {
                 let have = nodes.iter().any(|nd| nd.start == *ps && nd.end == *pe);
                 if !have && *pe <= n && ps < pe {
-                    nodes.push(Node { start: *ps, end: *pe, word: UNK, emit: 0.0, text: Some(pt.clone()), custom: true, chain: None });
+                    nodes.push(Node { start: *ps, end: *pe, word: UNK, emit: 0.0, text: Some(pt.clone()), custom: true, chain: None, typo: false });
                 }
             }
         }
@@ -677,7 +728,7 @@ impl Engine {
             while hyps[cur as usize].node != NO_NODE {
                 let nd = &nodes[hyps[cur as usize].node as usize];
                 let text = nd.text.clone().unwrap_or_else(|| self.lex.word_str(nd.word).to_string());
-                segs.push(Segment { start: nd.start, end: nd.end, text, unk: nd.text.is_some() && !nd.custom });
+                segs.push(Segment { start: nd.start, end: nd.end, text, unk: nd.text.is_some() && !nd.custom, typo: nd.typo });
                 cur = hyps[cur as usize].prev;
             }
             segs.reverse();
@@ -813,25 +864,70 @@ impl Engine {
         out
     }
 
+    /// The syllable with one symbol typed by a neighbouring key of the same kind (initial for
+    /// initial, medial for medial, final for final): ㄎㄧ for ㄋㄧ (d is next to s).
+    pub fn typo_alts(&self, syl: Syllable) -> Vec<Syllable> {
+        let (i, m, f, t) = (syl.initial(), syl.medial(), syl.final_(), syl.tone());
+        let mut out = Vec::new();
+        for a in neighbour_parts(0, i) {
+            out.push(Syllable::from_parts(a, m, f, t));
+        }
+        for a in neighbour_parts(1, m) {
+            out.push(Syllable::from_parts(i, a, f, t));
+        }
+        for a in neighbour_parts(2, f) {
+            out.push(Syllable::from_parts(i, m, a, t));
+        }
+        out
+    }
+
+    /// With adjacent-key typos on: is `syl` (tone ignored) one key away from a syllable that is,
+    /// or can still grow into, a real one?
+    pub fn typo_fixable(&self, syl: Syllable) -> bool {
+        self.opts.typo && self.typo_alts(syl).into_iter().any(|a| self.is_valid_syllable(a) || self.is_syllable_prefix(a))
+    }
+
     /// Lexicon entries matching the input from syllable `s`, as `(length, entry, penalty)`:
-    /// the typed tones checked against each entry, and fuzzy spellings tried when switched on.
+    /// the typed tones checked against each entry, fuzzy spellings tried when switched on, and
+    /// with adjacent-key typos on, one syllable per word typed with a neighbouring key.
     fn matches_at(&self, input: &[Syllable], s: usize) -> Vec<(usize, u32, f64)> {
+        self.matches_at_ex(input, s).into_iter().map(|(l, e, p, _)| (l, e, p)).collect()
+    }
+
+    /// [`Engine::matches_at`], also telling whether a typo of a real syllable was used.
+    fn matches_at_ex(&self, input: &[Syllable], s: usize) -> Vec<(usize, u32, f64, bool)> {
         let mut out = Vec::new();
         let max = self.lex.max_len().min(input.len().saturating_sub(s));
-        // Toneless spellings of the span so far, with how many syllables were swapped.
-        let mut keys: Vec<(Vec<u16>, u32)> = vec![(Vec::new(), 0)];
+        let cap = if self.opts.typo { MAX_TYPO_KEYS } else { MAX_FUZZY_KEYS };
+        // Toneless spellings of the span so far, with their cost (fuzzy sounds, a typo) and
+        // whether a typo was used.
+        let mut keys: Vec<(Vec<u16>, f64, bool, bool)> = vec![(Vec::new(), 0.0, false, false)];
         for len in 1..=max {
-            let alts = self.fuzzy_alts(input[s + len - 1]);
+            let typed = input[s + len - 1];
+            let real = self.is_valid_syllable(typed);
+            let mut alts: Vec<(Syllable, f64, bool)> = self
+                .fuzzy_alts(typed)
+                .into_iter()
+                .enumerate()
+                .map(|(i, a)| (a, if i > 0 { FUZZY_PENALTY } else { 0.0 }, false))
+                .collect();
+            if self.opts.typo {
+                let cost = if real { self.opts.typo_penalty } else { self.opts.typo_penalty_invalid };
+                alts.extend(self.typo_alts(typed).into_iter().map(|a| (a, cost, true)));
+            }
             let mut next = Vec::with_capacity(keys.len() * alts.len());
-            for (k, n) in &keys {
-                for (i, a) in alts.iter().enumerate() {
-                    if next.len() >= MAX_FUZZY_KEYS {
-                        break;
+            'grow: for (k, cost, typo, real_typo) in &keys {
+                for (a, c, t) in &alts {
+                    if *t && *typo {
+                        continue; // one typo per word
+                    }
+                    if next.len() >= cap {
+                        break 'grow;
                     }
                     let mut k2 = k.clone();
                     k2.push(a.toneless().raw());
                     if self.lex.has_prefix(&k2) {
-                        next.push((k2, n + u32::from(i > 0)));
+                        next.push((k2, cost + c, *typo || *t, *real_typo || (*t && real)));
                     }
                 }
             }
@@ -839,13 +935,13 @@ impl Engine {
                 break; // no word continues any spelling of this span
             }
             keys = next;
-            for (key, swapped) in &keys {
+            for (key, cost, _, real_typo) in &keys {
                 for eid in self.lex.lookup(key) {
                     if self.hidden_entries.contains(&self.lex.entry(eid).source(eid)) {
                         continue;
                     }
                     let e = self.lex.entry(eid);
-                    let mut penalty = *swapped as f64 * FUZZY_PENALTY;
+                    let mut penalty = *cost;
                     let ok = (0..len).all(|j| match self.tone_match_at(input, s, e, j, len) {
                         Some(p) => {
                             penalty += p;
@@ -854,7 +950,7 @@ impl Engine {
                         None => false,
                     });
                     if ok {
-                        out.push((len, eid, penalty));
+                        out.push((len, eid, penalty, *real_typo));
                     }
                 }
             }

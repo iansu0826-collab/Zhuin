@@ -366,6 +366,7 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_session_set_option_(session_, "fuzzy_zh_z", s.fuzzyZhZ ? 1 : 0);
   g.zhuin_session_set_option_(session_, "fuzzy_ch_c", s.fuzzyChC ? 1 : 0);
   g.zhuin_session_set_option_(session_, "fuzzy_sh_s", s.fuzzyShS ? 1 : 0);
+  g.zhuin_session_set_option_(session_, "typo_adjacent", s.typoAdjacent ? 1 : 0);
 }
 
 // The engine-wide reloads below are asked for by every text service that notices the change;

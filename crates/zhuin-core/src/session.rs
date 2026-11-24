@@ -12,7 +12,7 @@
 //! Keeping all of this in Rust (rather than in the Windows shell) makes the
 //! behaviour unit-testable on any platform.
 
-use crate::bopomofo::{parse_stream, Syllable};
+use crate::bopomofo::{parse_stream, Syllable, FINALS, INITIALS, MEDIALS};
 use crate::engine::{Engine, Segment};
 use crate::keyboard::{dachen_key, keys_to_bopomofo};
 use crate::lexicon::UNK;
@@ -355,7 +355,9 @@ fn looks_english(eng: &Engine, keys: &str, complete: bool) -> bool {
     let syl = parse_stream(&keys_to_bopomofo(keys), 0);
     match syl.as_slice() {
         [] => false,
-        [s] => !eng.is_valid_syllable(*s) && (complete || !eng.is_syllable_prefix(*s)),
+        // With adjacent-key typos on, a syllable one key away from a real one (ㄎㄧ for ㄋㄧ) stays
+        // Bopomofo while typing: its tone key decides (Space still ends an English word).
+        [s] => !eng.is_valid_syllable(*s) && (complete || !(eng.is_syllable_prefix(*s) || eng.typo_fixable(*s))),
         _ => true,
     }
 }
@@ -403,6 +405,71 @@ fn real_syllable(eng: &Engine, keys: &str) -> bool {
         let e = eng.lex.entry(id);
         !e.is_alias() && e.reading.first().map(|r| r.tone()) == Some(one.tone())
     })
+}
+
+/// Slot of a lowercase Bopomofo key in a syllable: 0 initial, 1 medial, 2 final.
+fn key_slot(c: char) -> Option<usize> {
+    if c.is_ascii_uppercase() {
+        return None; // a capital is typed on purpose: English
+    }
+    let b = dachen_key(c)?;
+    if INITIALS.contains(&b) {
+        Some(0)
+    } else if MEDIALS.contains(&b) {
+        Some(1)
+    } else if FINALS.contains(&b) {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+/// The keys of one syllable typed out of order, put back in order (us = ㄧㄋ -> su = ㄋㄧ).
+/// Each slot (initial, medial, final) holds at most one key, so the order is never in doubt.
+/// None when the keys are already in order, repeat a slot, or are not all Bopomofo letters
+/// (tone keys, digits only).
+fn reordered_syllable_keys(keys: &str) -> Option<String> {
+    if keys.chars().count() < 2 || is_digits(keys) {
+        return None;
+    }
+    let mut slots: [Option<char>; 3] = [None; 3];
+    let mut prev = 0;
+    let mut in_order = true;
+    for (n, c) in keys.chars().enumerate() {
+        let s = key_slot(c)?;
+        if slots[s].is_some() {
+            return None;
+        }
+        if n > 0 && s < prev {
+            in_order = false;
+        }
+        prev = s;
+        slots[s] = Some(c);
+    }
+    if in_order {
+        return None;
+    }
+    Some(slots.iter().flatten().collect())
+}
+
+/// The end of `word` typed as one syllable out of order before tone key `tone`: where those keys
+/// start and the syllable's keys in order with the tone (us + 3 -> su3 = ㄋㄧˇ). The longest
+/// such run wins; it may be the whole word.
+fn trailing_reordered_syllable(eng: &Engine, word: &str, tone: char) -> Option<(usize, String)> {
+    let mut best = None;
+    for (i, _) in word.char_indices().rev() {
+        let suffix = &word[i..];
+        if suffix.chars().count() > 3 {
+            break;
+        }
+        if let Some(keys) = reordered_syllable_keys(suffix) {
+            let keys = format!("{keys}{tone}");
+            if real_syllable(eng, &keys) {
+                best = Some((i, keys));
+            }
+        }
+    }
+    best
 }
 
 /// Only digits 0-9.
@@ -1777,6 +1844,9 @@ impl Session {
             self.to_english(test); // 13, 24: Bopomofo digits + a tone that make no syllable
             return;
         }
+        if is_terminator(c) && self.join_reordered(eng, c) {
+            return;
+        }
         if parse_stream(&keys_to_bopomofo(&test), 0).len() >= 2 {
             // `c` cannot extend the current syllable: it starts a new one.
             self.finalize_pending();
@@ -1787,6 +1857,28 @@ impl Session {
         if is_terminator(c) || (c == '7' && self.pending.len() > 1) {
             self.finalize_pending();
         }
+    }
+
+    /// Tone key `c` ending pending keys that are no syllable with that tone, right after a
+    /// syllable typed without a tone: if the two are the keys of one syllable typed out of order
+    /// (ㄧ + ㄋˇ for ㄋㄧˇ), make them that syllable. Happens with mixed English off (with it on,
+    /// such keys became an English word and are handled there).
+    fn join_reordered(&mut self, eng: &Engine, c: char) -> bool {
+        if self.pending.is_empty() || self.cursor == 0 || real_syllable(eng, &format!("{}{c}", self.pending)) {
+            return false;
+        }
+        let Some(Item::Syl(prev)) = self.items.get(self.cursor - 1) else { return false };
+        if prev.ends_with(|k| is_terminator(k) || k == '7') {
+            return false; // the syllable before has its tone
+        }
+        let Some(keys) = reordered_syllable_keys(&format!("{prev}{}", self.pending)) else { return false };
+        let keys = format!("{keys}{c}");
+        if !real_syllable(eng, &keys) {
+            return false;
+        }
+        self.items[self.cursor - 1] = Item::Syl(keys);
+        self.pending.clear();
+        true
     }
 
     /// Replace the pending keys with an English word being typed at the cursor.
@@ -1828,17 +1920,30 @@ impl Session {
                         || (self.opts.numbers && matches!(self.items.get(i), Some(Item::Eng(t)) if is_number_word(t)))) =>
             {
                 // Chinese typed straight after an English word: its syllable ends with a tone key.
+                // Failing that, the keys of one syllable typed out of order (一ㄋˇ for ㄋㄧˇ),
+                // which is what made them English in the first place.
                 let split = match self.items.get(i) {
-                    Some(Item::Eng(t)) => trailing_syllable_start(eng, t, c).map(|at| (at, t.clone())),
+                    Some(Item::Eng(t)) => trailing_syllable_start(eng, t, c)
+                        .map(|at| (at, t.clone(), format!("{}{}", &t[at..], c)))
+                        .or_else(|| {
+                            (self.opts.mixed_english && !is_number_word(t))
+                                .then(|| trailing_reordered_syllable(eng, t, c))
+                                .flatten()
+                                .map(|(at, keys)| (at, t.clone(), keys))
+                        }),
                     _ => None,
                 };
                 match split {
-                    Some((at, word)) => {
-                        self.items[i] = Item::Eng(word[..at].to_string());
+                    Some((at, word, keys)) => {
                         self.eng_item = None;
-                        self.pins_insert(self.cursor);
-                        self.items.insert(self.cursor, Item::Syl(format!("{}{}", &word[at..], c)));
-                        self.cursor += 1;
+                        if at == 0 {
+                            self.items[i] = Item::Syl(keys); // the whole word was the syllable
+                        } else {
+                            self.items[i] = Item::Eng(word[..at].to_string());
+                            self.pins_insert(self.cursor);
+                            self.items.insert(self.cursor, Item::Syl(keys));
+                            self.cursor += 1;
+                        }
                     }
                     None => {
                         if let Some(Item::Eng(t)) = self.items.get_mut(i) {

@@ -410,7 +410,10 @@ void SettingsUI::BuildPages() {
                      toggle(L"ㄣ／ㄥ", L"例如 ㄓㄣ 也找得到「蒸」、ㄒㄧㄥ 也找得到「新」", &ZhuinSettings::fuzzyEnEng),
                      toggle(L"ㄓ／ㄗ", L"例如 ㄗˋ 也找得到「至」", &ZhuinSettings::fuzzyZhZ),
                      toggle(L"ㄔ／ㄘ", L"例如 ㄘ 也找得到「吃」", &ZhuinSettings::fuzzyChC),
-                     toggle(L"ㄕ／ㄙ", L"例如 ㄙˋ 也找得到「是」", &ZhuinSettings::fuzzyShS)}});
+                     toggle(L"ㄕ／ㄙ", L"例如 ㄙˋ 也找得到「是」", &ZhuinSettings::fuzzyShS),
+                     header(L"打錯字"),
+                     toggle(L"按到相鄰的鍵", L"注音按到旁邊同一類的鍵也找得到，例如 ㄎㄧˇ ㄏㄠˇ（d 在 s 旁邊）也能打出「你好」；每個詞最多改一個鍵，打對的仍排前面",
+                            &ZhuinSettings::typoAdjacent)}});
 
   pages_.push_back({L"\xE8C1", L"標點與全形",
                     {toggle(L"使用中文標點", L"Ctrl＋符號鍵輸入中文標點（華碩智慧輸入法風格）", &ZhuinSettings::chinesePunct),

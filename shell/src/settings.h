@@ -25,6 +25,8 @@ struct ZhuinSettings {
   bool fuzzyZhZ = false;                   // ㄓ / ㄗ
   bool fuzzyChC = false;                   // ㄔ / ㄘ
   bool fuzzyShS = false;                   // ㄕ / ㄙ
+  // Adjacent-key typos: a symbol typed with the key next to it (ㄎ for ㄋ) still finds the word.
+  bool typoAdjacent = true;
   bool assoc = false;                      // associated phrases after a commit (Shift + select key); off by default
   bool autoPair = true;                    // an opening bracket adds the closing one, cursor between
   bool tai = true;                         // 台 instead of 臺 (台灣, 舞台)

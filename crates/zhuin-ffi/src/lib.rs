@@ -250,7 +250,8 @@ pub unsafe extern "C" fn zhuin_session_reconvert(s: *mut ZhuinSession, text: *co
 
 /// Switch an option by name: "auto_pair", "simplified", "tai" (台 for 臺), "numbers", "assoc", "emoji",
 /// "mixed_english", "rerank" (neural reranking of the preedit, see [`start_rerank`]), and the fuzzy sounds "fuzzy_en_eng" (ㄣ/ㄥ), "fuzzy_zh_z" (ㄓ/ㄗ),
-/// "fuzzy_ch_c" (ㄔ/ㄘ), "fuzzy_sh_s" (ㄕ/ㄙ). Returns 1 if the name is known.
+/// "fuzzy_ch_c" (ㄔ/ㄘ), "fuzzy_sh_s" (ㄕ/ㄙ), and "typo_adjacent" (adjacent-key typos: ㄎㄧˇ finds 你).
+/// Returns 1 if the name is known.
 ///
 /// # Safety
 /// `s` must be valid and `name` a NUL-terminated string.
@@ -274,6 +275,14 @@ pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *c
                 if on {
                     start_rerank(e);
                 }
+            }
+            s.sync();
+            return 1;
+        }
+        if name == "typo_adjacent" {
+            // SAFETY: the engine outlives its sessions (see zhuin_session_new).
+            if let Some(e) = unsafe { s.engine.as_mut() } {
+                e.engine.opts.typo = on;
             }
             s.sync();
             return 1;

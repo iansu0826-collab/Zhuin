@@ -116,6 +116,7 @@ ZhuinSettings LoadSettings() {
   s.fuzzyZhZ = GetInt(L"FuzzyZhZ", 0, path) != 0;
   s.fuzzyChC = GetInt(L"FuzzyChC", 0, path) != 0;
   s.fuzzyShS = GetInt(L"FuzzyShS", 0, path) != 0;
+  s.typoAdjacent = GetInt(L"TypoAdjacent", 1, path) != 0;
   // "Associations" (not the old "Assoc", saved as 1 by earlier versions): off unless switched on again.
   s.assoc = GetInt(L"Associations", 0, path) != 0;
   s.autoPair = GetInt(L"AutoPair", 1, path) != 0;
@@ -166,6 +167,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"FuzzyZhZ", s.fuzzyZhZ);
   putInt(L"FuzzyChC", s.fuzzyChC);
   putInt(L"FuzzyShS", s.fuzzyShS);
+  putInt(L"TypoAdjacent", s.typoAdjacent);
   putInt(L"Associations", s.assoc);
   putInt(L"AutoPair", s.autoPair);
   putInt(L"SelectToWord", s.selectToWord);

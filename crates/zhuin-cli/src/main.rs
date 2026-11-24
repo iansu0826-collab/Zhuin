@@ -16,7 +16,7 @@ USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
                 [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--join <words file>] [--list-only <rare chars file>] [--primary <char readings file>]
   zhuin count-words --words <file> --corpus <segmented text>...   (occurrences, single or adjacent tokens joined)
-  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N]] [--verbose]
+  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--typo [--typo-penalty P] [--typo-penalty-invalid P]] [--inject-typos R [--seed N]] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N]] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
 ";
@@ -226,7 +226,42 @@ fn main() -> std::io::Result<()> {
                 load_rerank(&engine, Path::new(&dir), flag(rest, "--rerank-weight"), flag(rest, "--rerank-nbest"));
             }
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
-            let cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
+            let mut cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
+            // --typo: adjacent-key typos matched (--typo-penalty, --typo-penalty-invalid: their costs)
+            if has(rest, "--typo") {
+                engine.opts.typo = true;
+            }
+            if let Some(v) = flag(rest, "--typo-penalty").and_then(|s| s.parse().ok()) {
+                engine.opts.typo_penalty = v;
+            }
+            if let Some(v) = flag(rest, "--typo-penalty-invalid").and_then(|s| s.parse().ok()) {
+                engine.opts.typo_penalty_invalid = v;
+            }
+            // --inject-typos R: each syllable typed with one neighbouring key (same kind) with
+            // probability R, as a fast typist would (--seed N), to measure typo correction.
+            if let Some(rate) = flag(rest, "--inject-typos").and_then(|s| s.parse::<f64>().ok()) {
+                let mut x: u64 = flag(rest, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
+                let mut rnd = move || {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (x >> 11) as f64 / (1u64 << 53) as f64
+                };
+                let (mut n, mut hit) = (0, 0);
+                for c in cases.iter_mut() {
+                    for syl in c.reading.iter_mut() {
+                        n += 1;
+                        if rnd() < rate {
+                            let alts = engine.typo_alts(*syl);
+                            if !alts.is_empty() {
+                                *syl = alts[(rnd() * alts.len() as f64) as usize % alts.len()];
+                                hit += 1;
+                            }
+                        }
+                    }
+                }
+                println!("typos injected          : {hit} of {n} syllables");
+            }
             // --learn: as a user correcting and committing each sentence in order (learning on);
             // --no-last-words: without using corrected words anywhere (0.12.2 behaviour).
             let rep = if has(rest, "--learn") {

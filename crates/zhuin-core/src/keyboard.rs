@@ -51,6 +51,31 @@ pub fn dachen_key(c: char) -> Option<char> {
     })
 }
 
+/// The four key rows of a standard keyboard; each row sits half a key to the right of the one
+/// above it.
+const ROWS: [&str; 4] = ["1234567890-", "qwertyuiop", "asdfghjkl;", "zxcvbnm,./"];
+
+/// Keys next to `k` on the keyboard (left, right, and the two touching it above and below).
+pub fn adjacent_keys(k: char) -> Vec<char> {
+    let k = k.to_ascii_lowercase();
+    let Some((r, c)) = ROWS.iter().enumerate().find_map(|(r, row)| row.find(k).map(|c| (r, c))) else {
+        return Vec::new();
+    };
+    let at = |r: usize, c: isize| -> Option<char> {
+        if c < 0 {
+            return None;
+        }
+        ROWS.get(r)?.chars().nth(c as usize)
+    };
+    let c = c as isize;
+    let mut out = vec![at(r, c - 1), at(r, c + 1)];
+    if r > 0 {
+        out.extend([at(r - 1, c), at(r - 1, c + 1)]);
+    }
+    out.extend([at(r + 1, c - 1), at(r + 1, c)]);
+    out.into_iter().flatten().collect()
+}
+
 /// Convert raw keystrokes (Dachen layout) to Bopomofo text.
 pub fn keys_to_bopomofo(keys: &str) -> String {
     keys.chars().filter_map(dachen_key).collect()
@@ -72,6 +97,15 @@ mod tests {
         // 你好: ㄋㄧˇ ㄏㄠˇ -> s u 3 c l 3
         let r = keys_to_syllables("su3cl3");
         assert_eq!(format_reading(&r), "ㄋㄧˇ ㄏㄠˇ");
+    }
+
+    #[test]
+    fn adjacent() {
+        let mut s = adjacent_keys('s');
+        s.sort();
+        assert_eq!(s, vec!['a', 'd', 'e', 'w', 'x', 'z']);
+        assert_eq!(adjacent_keys('1'), vec!['2', 'q']); // nothing left or above
+        assert!(adjacent_keys('/').contains(&';'));
     }
 
     #[test]
