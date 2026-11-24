@@ -251,6 +251,14 @@ pub struct Engine {
     /// Toneless syllables that exist in the lexicon, and partial syllables (initial / initial+medial).
     valid_syl: HashSet<u16>,
     prefix_syl: HashSet<u16>,
+    /// Neural reranker of the sentence shown while typing (prototype, see [`crate::rerank`]).
+    /// Set once, possibly from a loader thread after the engine is already in use.
+    pub rerank: std::sync::Arc<std::sync::OnceLock<crate::rerank::Rerank>>,
+    /// Use the reranker for the preedit (the setting; it may still be loading).
+    pub use_rerank: bool,
+    /// Built-in words (internet / game terms): the neural model often does not know them, so the
+    /// reranker never replaces one of them (nor a user word) that the n-gram result contains.
+    rerank_keep: HashSet<String>,
 }
 
 impl Engine {
@@ -294,7 +302,69 @@ impl Engine {
             use_last_words: true,
             valid_syl,
             prefix_syl,
+            rerank: Default::default(),
+            use_rerank: false,
+            rerank_keep: HashSet::new(),
         }
+    }
+
+    /// The most likely sentence, as [`Engine::convert_in_context`] gives it, then reranked by the
+    /// neural model when it is on ([`Engine::use_rerank`]) and loaded (only for two or more
+    /// syllables: a single syllable keeps the user's last choice and the common-character order).
+    pub fn convert_best_in_context(
+        &self,
+        input: &[Syllable],
+        pins: &[(usize, usize, String)],
+        after_number: bool,
+        ctx: &Context,
+    ) -> Option<Candidate> {
+        match self.rerank.get().filter(|_| self.use_rerank) {
+            Some(r) if input.len() >= 2 => {
+                let mut out = self.convert_in_context(input, r.nbest, pins, after_number, ctx);
+                self.rerank_candidates(&mut out);
+                out.into_iter().next()
+            }
+            _ => self.convert_in_context(input, 1, pins, after_number, ctx).into_iter().next(),
+        }
+    }
+
+    /// Rerank an n-best list with the neural model, if one is loaded. Only candidates that keep
+    /// every built-in word, user word and word chosen from the list in the first one compete;
+    /// the others move behind them.
+    pub fn rerank_candidates(&self, cands: &mut Vec<Candidate>) {
+        let Some(r) = self.rerank.get() else { return };
+        if cands.len() < 2 {
+            return;
+        }
+        let keep: Vec<(usize, usize, String)> = cands[0]
+            .segments
+            .iter()
+            .filter(|g| self.rerank_keep.contains(&g.text) || self.user_word_texts.contains(&g.text) || self.last_words.values().any(|w| *w == g.text))
+            .map(|g| (g.start, g.end, g.text.clone()))
+            .collect();
+        let ok = |c: &Candidate| keep.iter().all(|(a, b, t)| c.segments.iter().any(|g| g.start == *a && g.end == *b && g.text == *t));
+        let mut allowed = Vec::with_capacity(cands.len());
+        let mut rest = Vec::new();
+        for (i, c) in cands.drain(..).enumerate() {
+            if i == 0 || ok(&c) {
+                allowed.push(c);
+            } else {
+                rest.push(c);
+            }
+        }
+        let first = allowed[0].text.clone();
+        r.reorder(&mut allowed);
+        // 他／她／它 are told apart by meaning, not by what the model saw most (encyclopedia and
+        // news text, where 它 is common): a change of only those keeps the n-gram choice.
+        let pron = |t: &str| t.chars().map(|c| if c == '她' || c == '它' { '他' } else { c }).collect::<String>();
+        if allowed[0].text != first && pron(&allowed[0].text) == pron(&first) {
+            if let Some(i) = allowed.iter().position(|c| c.text == first) {
+                let c = allowed.remove(i);
+                allowed.insert(0, c);
+            }
+        }
+        allowed.extend(rest);
+        *cands = allowed;
     }
 
     fn build_nodes(&self, input: &[Syllable]) -> Vec<Node> {
@@ -842,6 +912,7 @@ impl Engine {
                 continue;
             }
             let Some((word, reading)) = t.split_once('\t') else { continue };
+            self.rerank_keep.insert(word.to_string());
             let reading = crate::bopomofo::parse_reading(reading.trim());
             if reading.len() != word.chars().count() || self.lex.exact_word_id(word).is_some_and(|id| id > UNK && self.lex.has_entries(id)) {
                 continue;

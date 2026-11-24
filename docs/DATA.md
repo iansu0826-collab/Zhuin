@@ -8,6 +8,9 @@
 | 維基百科繁中 dump | 語料（詞頻、bigram） | CC BY-SA 4.0，衍生模型需標示並以相同方式分享 |
 | 新聞語料 | 語料（偏新聞用語） | 依各來源條款；多數不可再散布全文，只發布統計後的 n-gram 較穩妥 |
 | libchewing 詞庫（可選） | 補充詞頻 | LGPL／GPL 系列；你已接受 GPL |
+| CKIP Lab `ckiplab/gpt2-base-chinese`（[ckip-transformers](https://github.com/ckiplab/ckip-transformers)） | 神經網路選字（0.13 起，`model/rerank/rerank.onnx`） | GPL-3.0：散布含此模型的安裝檔，Zhuin 整體以 GPL-3.0 釋出（`LICENSE`）。轉換方式見下方「神經網路選字模型」 |
+| ONNX Runtime 1.32（`onnxruntime.dll`，取自 PyPI 官方 wheel） | 執行 GPT2 | MIT |
+| Microsoft Visual C++ 執行階段 14.44（msvcp140、vcruntime140 等 4 個檔） | ONNX Runtime 需要 | Visual Studio 授權的可轉散發檔案（Redist 資料夾） |
 
 結果見 [BASELINE.md](BASELINE.md)。
 
@@ -145,3 +148,17 @@ target/release/zhuin train --lexicon data/build/lexicon_v10.tsv --corpus data/bu
 ```
 
 改程式後先執行 `cargo build --release` 再訓練（`cargo test` 不會重建 `target/release/zhuin`）。結果見 BASELINE.md 的 v10–v13。
+
+## 神經網路選字模型（`model/rerank/`）
+
+```bash
+# 需要 torch、transformers、onnx（PyTorch 匯出，不需要 onnxruntime）
+python tools/export_gpt2_onnx.py build/model-<版本>/rerank          # rerank.onnx（fp32，473 MB）＋ rerank_vocab.txt
+pip download onnxruntime==1.32.0 --no-deps --python-version 3.13 --platform win_amd64 --only-binary=:all: -d build/ort
+#   從 wheel 的 onnxruntime/capi/ 取出 onnxruntime.dll 放進同一個資料夾
+#   再放入 VS 的 VC/Redist/MSVC/<版本>/x64/Microsoft.VC143.CRT/ 中的
+#   msvcp140.dll、msvcp140_1.dll、vcruntime140.dll、vcruntime140_1.dll
+```
+
+`shell/installer/build-msi.ps1 -Model build/model-<版本>` 看到 `rerank\` 就一併打包。評測：`zhuin eval --rerank <資料夾>`（`cargo build -p zhuin-cli --features rerank`），離線調權重：`tools/rerank_gpt2.py`。
+

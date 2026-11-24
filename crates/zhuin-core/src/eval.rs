@@ -91,7 +91,11 @@ pub fn evaluate_shown(engine: &Engine, cases: &[Case], n_best: usize, strip_tone
         } else {
             case.reading.clone()
         };
-        let mut cands = engine.convert(&input, n_best.max(1));
+        let rerank = engine.rerank.get().filter(|_| input.len() >= 2);
+        let mut cands = engine.convert(&input, n_best.max(1).max(rerank.map_or(0, |r| r.nbest)));
+        if rerank.is_some() {
+            engine.rerank_candidates(&mut cands);
+        }
         for c in cands.iter_mut() {
             c.text = shown(&c.text);
             for seg in c.segments.iter_mut() {

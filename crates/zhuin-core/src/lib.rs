@@ -9,6 +9,7 @@ pub mod keyboard;
 pub mod lexicon;
 pub mod lm;
 pub mod model;
+pub mod rerank;
 pub mod session;
 pub mod t2s;
 pub mod train;

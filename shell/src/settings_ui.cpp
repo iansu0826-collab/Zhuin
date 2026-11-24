@@ -397,7 +397,9 @@ void SettingsUI::BuildPages() {
         info(L"操作提示", L"Tab 展開成表格　滾輪或 ‹ › 翻頁\n右鍵點候選字：選用、加入自訂詞彙、清除學習紀錄、複製")}});
 
   pages_.push_back({L"\xEA80", L"智慧輸入",
-                    {toggle(L"中英混打", L"拼不成注音的字母自動變成英文，例如 iPhone、hello", &ZhuinSettings::mixedEnglish),
+                    {toggle(L"神經網路選字", L"用語言模型 GPT2 檢查整句，選字更準（每 100 字約少選 1 成）；每個打字的程式約多用 500 MB 記憶體。只用於 64 位元程式，開始搜尋與市集 App 不使用",
+                            &ZhuinSettings::rerank),
+                     toggle(L"中英混打", L"拼不成注音的字母自動變成英文，例如 iPhone、hello", &ZhuinSettings::mixedEnglish),
                      toggle(L"數字鍵自動判斷", L"2025、單按 3、5＋Enter 等輸出數字", &ZhuinSettings::numbers),
                      toggle(L"輕聲字可用本調輸入", L"「這個」打成 ㄓㄜˋ ㄍㄜˋ 也能選對", &ZhuinSettings::lightTone),
                      toggle(L"聯想詞", L"送出後列出常接在後面的詞，用 Shift＋選字鍵選取（預設關閉）", &ZhuinSettings::assoc),

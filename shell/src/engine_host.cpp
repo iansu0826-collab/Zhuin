@@ -356,6 +356,9 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_set_light_tone_lenient_(g_engine, s.lightTone ? 1 : 0);
   g.zhuin_session_set_option_(session_, "auto_pair", s.autoPair ? 1 : 0);
   g.zhuin_session_set_option_(session_, "tai", s.tai ? 1 : 0);
+  // The neural model takes ~0.5 GB in each program that loads it: not in sandboxed programs
+  // (Start search, Windows Settings, Store apps), where short text is typed.
+  g.zhuin_session_set_option_(session_, "rerank", s.rerank && !InAppContainer() ? 1 : 0);
   // Sandboxed programs (Start search) cannot write user_words.tsv.
   g.zhuin_session_set_option_(session_, "select_to_word", s.selectToWord && !InAppContainer() ? 1 : 0);
   g.zhuin_session_set_option_(session_, "simplified", s.simplified ? 1 : 0);

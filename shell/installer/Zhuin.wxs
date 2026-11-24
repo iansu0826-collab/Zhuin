@@ -110,7 +110,9 @@
         <Directory Id="VERSIONDIR" Name="$(Version)">
           <Directory Id="X64DIR" Name="x64" />
           <Directory Id="X86DIR" Name="x86" />
-          <Directory Id="MODELDIR" Name="model" />
+          <Directory Id="MODELDIR" Name="model">
+            <Directory Id="RERANKDIR" Name="rerank" />
+          </Directory>
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -155,11 +157,28 @@
     </ComponentGroup>
     <?endif?>
 
+    <!-- Neural reranking (GPT2, CKIP gpt2-base-chinese, GPL-3.0) with ONNX Runtime and the Visual C++
+         runtime it needs, next to it (loaded from this folder: programs may lack the runtime). -->
+    <?ifdef RerankDir?>
+    <ComponentGroup Id="Rerank" Directory="RERANKDIR">
+      <Component Id="RerankModel"><File Id="RerankOnnx" Source="$(RerankDir)\rerank.onnx" /></Component>
+      <Component Id="RerankVocab"><File Id="RerankVocabTxt" Source="$(RerankDir)\rerank_vocab.txt" /></Component>
+      <Component Id="RerankOrt"><File Id="RerankOrtDll" Source="$(RerankDir)\onnxruntime.dll" /></Component>
+      <Component Id="RerankMsvcp"><File Id="RerankMsvcpDll" Source="$(RerankDir)\msvcp140.dll" /></Component>
+      <Component Id="RerankMsvcp1"><File Id="RerankMsvcp1Dll" Source="$(RerankDir)\msvcp140_1.dll" /></Component>
+      <Component Id="RerankVcrt"><File Id="RerankVcrtDll" Source="$(RerankDir)\vcruntime140.dll" /></Component>
+      <Component Id="RerankVcrt1"><File Id="RerankVcrt1Dll" Source="$(RerankDir)\vcruntime140_1.dll" /></Component>
+    </ComponentGroup>
+    <?endif?>
+
     <Feature Id="Main" Title="Zhuin 注音輸入法" Level="1" AllowAdvertise="no">
       <ComponentGroupRef Id="Bin64" />
       <ComponentGroupRef Id="Bin86" />
       <?ifdef ModelDir?>
       <ComponentGroupRef Id="Model" />
+      <?endif?>
+      <?ifdef RerankDir?>
+      <ComponentGroupRef Id="Rerank" />
       <?endif?>
     </Feature>
 

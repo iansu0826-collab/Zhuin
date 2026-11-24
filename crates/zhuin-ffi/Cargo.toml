@@ -10,3 +10,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 zhuin-core = { path = "../zhuin-core" }
+
+[features]
+# GPT2 reranking of the preedit, loaded from <model dir>/rerank/ when present (prototype)
+rerank = ["zhuin-core/rerank"]

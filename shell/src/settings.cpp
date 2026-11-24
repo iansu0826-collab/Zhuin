@@ -121,6 +121,7 @@ ZhuinSettings LoadSettings() {
   s.autoPair = GetInt(L"AutoPair", 1, path) != 0;
   s.selectToWord = GetInt(L"SelectToWord", 0, path) != 0;
   s.tai = GetInt(L"Tai", 1, path) != 0;
+  s.rerank = GetInt(L"Rerank", 1, path) != 0;
   s.simplified = GetInt(L"Simplified", 0, path) != 0;
   s.appModes = GetInt(L"AppModes", 1, path) != 0;
   s.reloadLearning = GetInt(L"ReloadLearning", 0, path);
@@ -169,6 +170,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"AutoPair", s.autoPair);
   putInt(L"SelectToWord", s.selectToWord);
   putInt(L"Tai", s.tai);
+  putInt(L"Rerank", s.rerank);
   putInt(L"Simplified", s.simplified);
   putInt(L"AppModes", s.appModes);
   putInt(L"ReloadLearning", s.reloadLearning);

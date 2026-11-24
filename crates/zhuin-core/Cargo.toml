@@ -6,3 +6,14 @@ description = "Zhuyin (Bopomofo) sentence-conversion engine"
 
 [dependencies]
 memmap2 = "0.9"
+# load-dynamic: onnxruntime.dll is loaded at run time from the reranker folder, so nothing is
+# linked (its dynamic CRT would clash with +crt-static) and builds without the model are unchanged.
+ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "api-31"] }
+
+[features]
+# GPT2 reranking of the n-best (ONNX Runtime); see src/rerank.rs
+rerank = ["dep:ort"]
+
+[[example]]
+name = "rerank_bench"
+required-features = ["rerank"]

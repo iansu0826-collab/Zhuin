@@ -2645,9 +2645,7 @@ impl Session {
                     && matches!(first.checked_sub(1).and_then(|j| self.items.get(j)), Some(Item::Eng(t)) if is_number_word(t.trim_end()));
                 let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
                 let best = eng
-                    .convert_in_context(&input, 1, &pins, after_number, &ctx)
-                    .into_iter()
-                    .next()
+                    .convert_best_in_context(&input, &pins, after_number, &ctx)
                     .map(|c| c.segments)
                     .unwrap_or_default();
                 runs.push(RunView { first, input, best });

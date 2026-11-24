@@ -9,3 +9,6 @@ path = "src/main.rs"
 
 [dependencies]
 zhuin-core = { path = "../zhuin-core" }
+
+[features]
+rerank = ["zhuin-core/rerank"]

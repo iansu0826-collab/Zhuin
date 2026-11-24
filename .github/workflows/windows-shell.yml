@@ -18,8 +18,8 @@ jobs:
         run: rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc
       - name: Build engine DLLs (zhuin_ffi.dll)
         run: |
-          cargo build --release -p zhuin-ffi --target x86_64-pc-windows-msvc
-          cargo build --release -p zhuin-ffi --target i686-pc-windows-msvc
+          cargo build --release -p zhuin-ffi --features rerank --target x86_64-pc-windows-msvc
+          cargo build --release -p zhuin-ffi --features rerank --target i686-pc-windows-msvc
       - name: Build TSF shell x64
         run: |
           cmake -S shell -B build/x64 -A x64

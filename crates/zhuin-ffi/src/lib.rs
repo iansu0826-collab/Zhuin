@@ -17,6 +17,11 @@ pub struct ZhuinEngine {
     engine: Engine,
     user_file: Option<PathBuf>,
     user_words: Option<PathBuf>,
+    #[cfg_attr(not(all(feature = "rerank", target_pointer_width = "64")), allow(dead_code))]
+    model_dir: PathBuf,
+    /// The reranker was asked for once in this process (see [`start_rerank`]).
+    #[cfg_attr(not(all(feature = "rerank", target_pointer_width = "64")), allow(dead_code))]
+    rerank_started: bool,
 }
 
 pub struct ZhuinResult {
@@ -36,6 +41,31 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
     }
 }
 
+/// GPT2 reranking of the preedit ("rerank" option): `<model dir>/rerank/` holds `rerank.onnx`,
+/// `rerank_vocab.txt` and `onnxruntime.dll` (tools/export_gpt2_onnx.py). Loaded on a background
+/// thread the first time the option is turned on in this process (about 0.8 s and 0.5 GB; typing
+/// goes on with the n-gram result until then). 64-bit only; `ZHUIN_RERANK=0` in the environment
+/// keeps it off.
+#[cfg(all(feature = "rerank", target_pointer_width = "64"))]
+fn start_rerank(e: &mut ZhuinEngine) {
+    if e.rerank_started {
+        return;
+    }
+    e.rerank_started = true;
+    let dir = e.model_dir.join("rerank");
+    if std::env::var_os("ZHUIN_RERANK").is_some_and(|v| v == "0") || !dir.join("rerank.onnx").is_file() {
+        return;
+    }
+    let slot = e.engine.rerank.clone();
+    let _ = std::thread::Builder::new().name("zhuin-rerank".into()).spawn(move || {
+        if let Ok(s) = zhuin_core::rerank::OnnxScorer::load(&dir, 4) {
+            let _ = slot.set(zhuin_core::rerank::Rerank::new(Box::new(s)));
+        }
+    });
+}
+#[cfg(not(all(feature = "rerank", target_pointer_width = "64")))]
+fn start_rerank(_: &mut ZhuinEngine) {}
+
 /// Open a model directory (containing `model.bin`). `user_file` may be NULL.
 /// Returns NULL on failure.
 ///
@@ -53,7 +83,7 @@ pub unsafe extern "C" fn zhuin_open(model_dir: *const c_char, user_file: *const 
             load_learning(&mut engine, p);
         }
         let user_words = user_file.as_ref().map(|p| p.with_file_name("user_words.tsv"));
-        let mut e = ZhuinEngine { engine, user_file, user_words };
+        let mut e = ZhuinEngine { engine, user_file, user_words, model_dir: PathBuf::from(dir), rerank_started: false };
         load_words(&mut e);
         Box::into_raw(Box::new(e))
     })
@@ -219,7 +249,7 @@ pub unsafe extern "C" fn zhuin_session_reconvert(s: *mut ZhuinSession, text: *co
 }
 
 /// Switch an option by name: "auto_pair", "simplified", "tai" (台 for 臺), "numbers", "assoc", "emoji",
-/// "mixed_english", and the fuzzy sounds "fuzzy_en_eng" (ㄣ/ㄥ), "fuzzy_zh_z" (ㄓ/ㄗ),
+/// "mixed_english", "rerank" (neural reranking of the preedit, see [`start_rerank`]), and the fuzzy sounds "fuzzy_en_eng" (ㄣ/ㄥ), "fuzzy_zh_z" (ㄓ/ㄗ),
 /// "fuzzy_ch_c" (ㄔ/ㄘ), "fuzzy_sh_s" (ㄕ/ㄙ). Returns 1 if the name is known.
 ///
 /// # Safety
@@ -237,6 +267,17 @@ pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *c
             "fuzzy_sh_s" => Some(zhuin_core::engine::FUZZY_SH_S),
             _ => None,
         };
+        if name == "rerank" {
+            // SAFETY: the engine outlives its sessions (see zhuin_session_new).
+            if let Some(e) = unsafe { s.engine.as_mut() } {
+                e.engine.use_rerank = on;
+                if on {
+                    start_rerank(e);
+                }
+            }
+            s.sync();
+            return 1;
+        }
         if let Some(bit) = fuzzy {
             // SAFETY: the engine outlives its sessions (see zhuin_session_new).
             if let Some(e) = unsafe { s.engine.as_mut() } {
