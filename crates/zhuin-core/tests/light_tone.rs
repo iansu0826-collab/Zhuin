@@ -85,3 +85,18 @@ fn tai_instead_of_tai_shown_once_in_the_list() {
     assert!(e.lexicon().word_id("台").is_some());
     assert!(e.lexicon().word_id("臺北").is_some());
 }
+
+#[test]
+fn user_word_edits_apply_on_reload() {
+    let mut e = engine(false);
+    let z = parse_reading("ㄊㄜˋ ㄕㄤˋ");
+    e.reload_user_words("特尚\tㄊㄜˋ ㄕㄤˋ\n").unwrap();
+    assert_eq!(e.convert(&z, 1)[0].text, "特尚");
+    // the reading changed: the old one no longer gives the word
+    e.reload_user_words("特尚\tㄊㄜˋ ㄕㄤ\n").unwrap();
+    assert_ne!(e.convert(&z, 1)[0].text, "特尚");
+    assert_eq!(e.convert(&parse_reading("ㄊㄜˋ ㄕㄤ"), 1)[0].text, "特尚");
+    // deleted
+    e.reload_user_words("").unwrap();
+    assert!(!e.is_user_word("特尚"));
+}

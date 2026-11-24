@@ -54,6 +54,10 @@ fn space_is_first_tone_then_opens_candidates() {
 #[test]
 fn idle_keys_are_not_handled() {
     let (mut e, mut s) = (engine(), Session::new());
+    let mut o = s.options().clone();
+    o.full_width = false;
+    s.set_options(o);
+    assert!(!s.would_handle(Key::Char(' '), false));
     assert!(!s.handle_key(&mut e, Key::Char(' '), false));
     assert!(!s.handle_key(&mut e, Key::Enter, false));
     assert!(!s.handle_key(&mut e, Key::Char('a'), true)); // Shift+A
@@ -1659,4 +1663,18 @@ fn shift_arrows_select_and_enter_adds_the_selection_as_a_user_word() {
     s.handle_key(&mut e, Key::Enter, false);
     s.take_commit();
     assert_eq!(s.take_new_user_word(), None);
+}
+
+#[test]
+fn idle_space_is_full_width_in_full_width_mode() {
+    let (mut e, mut s) = (engine(), Session::new());
+    assert!(s.options().full_width);
+    assert!(s.would_handle(Key::Char(' '), false));
+    assert!(!s.would_handle(Key::Char(' '), true)); // Shift+Space switches the width
+    assert!(s.handle_key(&mut e, Key::Char(' '), false));
+    assert_eq!(s.take_commit(), "\u{3000}");
+    assert!(!s.is_composing());
+    // while composing, Space is still the first tone
+    typ(&mut s, &mut e, "w8 ");
+    assert_eq!(s.preedit(), "他");
 }

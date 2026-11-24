@@ -830,9 +830,10 @@ void TextService::CheckReload() {
     ShareWithSandboxedApps(settings_.appWords);
   }
   unsigned long long wt = FileStamp(UserWordsPath());
-  if (wt != wordsStamp_) {
+  // Only marked as seen once loaded: a change while the model is still loading (or while the
+  // settings program rewrites the file) is picked up at the next key, not lost.
+  if (wt != wordsStamp_ && engine_.ReloadUserWords()) {
     wordsStamp_ = wt;
-    engine_.ReloadUserWords();
     // A rewritten list (a word added from the candidate menu) loses the sharing: set it again.
     ShareWithSandboxedApps(settings_.appWords);
   }

@@ -27,7 +27,8 @@ class EngineHost {
 
   void ApplySettings(const ZhuinSettings& s);
   void SetFullWidth(bool on);  // remembered and applied when the engine loads
-  void ReloadUserWords();
+  // False when not done (the model is still loading, or the file could not be read): try again.
+  bool ReloadUserWords();
   void ReloadQuickText();
   void ReloadLearning();      // the learning files were replaced (import)
   void SetPrivate(bool on);   // private field (IS_PRIVATE): learn nothing while it has the focus

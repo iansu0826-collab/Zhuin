@@ -286,6 +286,8 @@ function Tail($n) { $t = WpfText; Write-Host "INFO  text: '$t'"; if ($t.Length -
 Check 'Chinese half width: ( gives ()' ((Tail 2) -eq '()')
 [T]::Tap(0x23)                       # End: past )
 [T]::Chord([uint16[]](0x10), 0x20)   # back to full width
+[T]::Tap(0x20)                       # Space with nothing composed: the full-width space
+Check 'Chinese full width: Space gives U+3000' ((Tail 1) -eq ([regex]::Unescape('\u3000')))
 [T]::Tap(0x0D)
 [T]::Tap(0x10)                       # Shift alone: English
 Start-Sleep -Milliseconds 300

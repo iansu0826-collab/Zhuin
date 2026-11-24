@@ -228,6 +228,9 @@ pub struct Engine {
     user_entries: HashSet<u32>,
     /// Entries of built-in words the trained lexicon lacked (see [`Engine::add_builtin_words`]).
     builtin_entries: HashSet<u32>,
+    /// Readings of user-only words that were removed or changed in user_words.tsv: the lexicon
+    /// keeps their entries, so they are skipped instead.
+    hidden_entries: HashSet<u32>,
     /// Single characters the user defined, by syllable (typed alone, they come first).
     user_chars: HashMap<u16, String>,
     unsaved_picks: Vec<String>,
@@ -277,6 +280,7 @@ impl Engine {
             user_word_texts: HashSet::new(),
             user_entries: HashSet::new(),
             builtin_entries: HashSet::new(),
+            hidden_entries: HashSet::new(),
             user_chars: HashMap::new(),
             user_only: HashSet::new(),
             hidden: HashSet::new(),
@@ -767,6 +771,9 @@ impl Engine {
             keys = next;
             for (key, swapped) in &keys {
                 for eid in self.lex.lookup(key) {
+                    if self.hidden_entries.contains(&self.lex.entry(eid).source(eid)) {
+                        continue;
+                    }
                     let e = self.lex.entry(eid);
                     let mut penalty = *swapped as f64 * FUZZY_PENALTY;
                     let ok = (0..len).all(|j| match self.tone_match_at(input, s, e, j, len) {
@@ -935,6 +942,7 @@ impl Engine {
             self.hidden.remove(&id);
             if let Some(eid) = self.lex.find_entry(id, &reading) {
                 self.user_entries.insert(eid);
+                self.hidden_entries.remove(&eid);
             }
             if reading.len() == 1 {
                 self.user_chars.insert(reading[0].raw(), word.to_string());
@@ -957,12 +965,39 @@ impl Engine {
                 // a word the dictionary does not have disappears completely
                 if self.user_only.remove(&w) {
                     self.hidden.insert(id);
+                    // and each of its readings, so that a changed reading does not stay valid
+                    let eids: Vec<u32> = self.lex.word_entry_ids(id).collect();
+                    self.hidden_entries.extend(eids);
                 }
             }
             self.user_word_texts.remove(&w);
             // so that adding the word again loads it again
             self.user_words_seen.retain(|line| line.split('\t').next().map(str::trim) != Some(w.as_str()));
         }
+    }
+
+    /// Reload the user words from the full text of user_words.tsv: words no longer in it lose
+    /// their boost, and a word whose line changed (another reading or weight) is loaded again
+    /// with the new line, so every edit applies at once. Returns (added, rejected).
+    pub fn reload_user_words(&mut self, text: &str) -> io::Result<(usize, usize)> {
+        let lines: HashSet<&str> = text
+            .lines()
+            .map(|l| l.trim().trim_start_matches('\u{feff}'))
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect();
+        let changed: HashSet<String> = self
+            .user_words_seen
+            .iter()
+            .filter(|l| !lines.contains(l.as_str()))
+            .filter_map(|l| l.split('\t').next().map(|w| w.trim().to_string()))
+            .collect();
+        let keep: HashSet<String> = lines
+            .iter()
+            .filter_map(|l| l.split('\t').next().map(|w| w.trim().to_string()))
+            .filter(|w| !changed.contains(w))
+            .collect();
+        self.retain_user_words(&keep);
+        self.load_user_words(io::BufReader::new(text.as_bytes()))
     }
 
     /// Forget what was learned: `picks` = candidate pick counts and single-character defaults,

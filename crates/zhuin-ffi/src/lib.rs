@@ -160,16 +160,11 @@ pub unsafe extern "C" fn zhuin_keys_pending(keys: *const c_char) -> i32 {
 
 fn load_words(e: &mut ZhuinEngine) -> i32 {
     let Some(p) = &e.user_words else { return -1 };
-    let text = std::fs::read_to_string(p).unwrap_or_default();
-    // Words deleted from the file (e.g. in the settings program) stop being boosted.
-    let keep: std::collections::HashSet<String> = text
-        .lines()
-        .map(|l| l.trim().trim_start_matches('\u{feff}'))
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .filter_map(|l| l.split('\t').next().map(|w| w.trim().to_string()))
-        .collect();
-    e.engine.retain_user_words(&keep);
-    e.engine.load_user_words(BufReader::new(text.as_bytes())).map_or(-1, |(added, _)| added as i32)
+    // A file being rewritten (by the settings program) may be missing for a moment: keep the
+    // words as they are and try again at the next check (-1 tells the caller so).
+    let Ok(text) = std::fs::read_to_string(p) else { return -1 };
+    // Deleted words stop being boosted; changed lines (reading, weight) apply at once.
+    e.engine.reload_user_words(&text).map_or(-1, |(added, _)| added as i32)
 }
 
 /// (Re)load `user_words.tsv` (next to the user file). Lines that were already
@@ -1167,11 +1162,12 @@ mod tests {
             assert_eq!(zhuin_session_composing(s), 0);
             assert!(std::fs::read_to_string(&user).unwrap().contains("你"));
 
-            // Idle space is not consumed; Shift+, is Chinese punctuation.
-            assert_eq!(zhuin_session_would_handle(s, ' ' as u32, 0), 0);
+            // Idle space in full-width mode (default) is the full-width space; Shift+, is Chinese punctuation.
+            assert_eq!(zhuin_session_would_handle(s, ' ' as u32, 0), 1);
             assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 0), 1);
             assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 1), 0);
-            assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 0);
+            assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "\u{3000}");
             assert_eq!(zhuin_session_key(s, ',' as u32, 1), 1); // full width (default): Shift+, types ＜
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "＜");
             zhuin_session_set_full_width(s, 0);

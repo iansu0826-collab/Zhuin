@@ -388,10 +388,10 @@ void EngineHost::SetFullWidth(bool on) {
   g.zhuin_session_set_full_width_(session_, on ? 1 : 0);
 }
 
-void EngineHost::ReloadUserWords() {
-  if (!session_) return;
+bool EngineHost::ReloadUserWords() {
+  if (!session_) return false;
   std::lock_guard<std::mutex> lock(g_call);
-  g.zhuin_reload_user_words_(g_engine);
+  return g.zhuin_reload_user_words_(g_engine) >= 0;
 }
 
 void EngineHost::ResetLearning(bool picks, bool sentences) {

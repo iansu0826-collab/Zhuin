@@ -1349,7 +1349,7 @@ impl Session {
             return true;
         }
         match key {
-            Key::Char(' ') => false,
+            Key::Char(' ') => !shift && self.opts.full_width,
             Key::Char('`') if !shift => true, // opens the symbol menu
             Key::Char(c) => {
                 (!shift && dachen_key(c).is_some())
@@ -1595,6 +1595,12 @@ impl Session {
             Key::Char(' ') if shift => false,
             Key::Char(' ') => {
                 if !composing {
+                    // Full-width mode: Space types the full-width space (U+3000), like the
+                    // full-width punctuation; half-width leaves it to the application.
+                    if self.opts.full_width {
+                        self.commit.push_str("\u{3000}");
+                        return true;
+                    }
                     return false;
                 }
                 if self.pending.is_empty() {
