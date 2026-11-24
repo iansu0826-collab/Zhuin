@@ -1,6 +1,7 @@
 // How much longer context helps: context_eval <model dir> <post<TAB>reading<TAB>text file>
 // Clauses of a post in order. Modes: A alone; B the previous clause as context (across the
 // punctuation that now resets it); C = B + learning each committed clause (gold) within the post
+// (NOCTX=1: without the previous clause; NORESET=1: learning kept across posts, as the input method does)
 // (a document cache), forgotten at the next post. Prints sentence top1 and selections per 100 chars.
 use std::io::BufRead;
 use zhuin_core::bopomofo::parse_reading;
@@ -62,11 +63,17 @@ fn main() {
     e.reset_learning(false, true);
     prev_post.clear(); prev_text.clear();
     for (post, reading, text) in &rows {
-        if *post != prev_post { e.reset_learning(false, true); prev_text.clear(); prev_post = post.clone(); }
+        if *post != prev_post {
+            // NORESET=1: keep what was learned across posts, as the input method does (mode E)
+            if std::env::var("NORESET").is_err() { e.reset_learning(false, true); }
+            prev_text.clear();
+            prev_post = post.clone();
+        }
         if !reading.is_empty() {
             let syl = parse_reading(reading);
             if syl.len() == text.chars().count() {
-                let ctx = e.context_of(&prev_text);
+                // NOCTX=1: learning within the post without the previous clause as context (mode D)
+                let ctx = if std::env::var("NOCTX").is_ok() { Context::bos() } else { e.context_of(&prev_text) };
                 let mut c = e.convert_in_context(&syl, 1, &[], false, &ctx);
                 if let Some(top) = c.first_mut() {
                     for s in top.segments.iter_mut() { s.text = tai(&s.text); }
