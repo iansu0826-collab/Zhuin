@@ -179,6 +179,14 @@ const MEASURE_WORDS: &[&str] = &[
 /// against it (這首詩選自詩經 keeps 選自).
 pub const USER_WORD_BONUS: f64 = 3.0;
 
+/// Bonus (ln) for a built-in word added on top of the trained lexicon (see
+/// [`Engine::add_builtin_words`]): enough to beat other characters with the same syllables.
+pub const BUILTIN_WORD_BONUS: f64 = 2.0;
+
+/// Cost (ln) of typing a light-tone syllable of a word with the character's own tone (上面 as
+/// ㄕㄤˋ ㄇㄧㄢˋ): about what the light-tone key costs with Space, far less than another tone.
+pub const OWN_TONE_PENALTY: f64 = -0.3;
+
 /// A user word wins wherever it matches the syllables, unless the surrounding sentence (not the
 /// corpus frequency of the other word) makes the other choice more than e^3 ≈ 20 times as
 /// likely: 算式 for ㄙㄨㄢˋ ㄕˋ alone or in 這個算式, but 我算是學生, 這樣算是不錯.
@@ -218,6 +226,8 @@ pub struct Engine {
     /// Lexicon entries (word + reading) the user defined in user_words.tsv: they get
     /// [`USER_WORD_BONUS`] and no penalty for an uncommon reading.
     user_entries: HashSet<u32>,
+    /// Entries of built-in words the trained lexicon lacked (see [`Engine::add_builtin_words`]).
+    builtin_entries: HashSet<u32>,
     /// Single characters the user defined, by syllable (typed alone, they come first).
     user_chars: HashMap<u16, String>,
     unsaved_picks: Vec<String>,
@@ -266,6 +276,7 @@ impl Engine {
             picks: HashMap::new(),
             user_word_texts: HashSet::new(),
             user_entries: HashSet::new(),
+            builtin_entries: HashSet::new(),
             user_chars: HashMap::new(),
             user_only: HashSet::new(),
             hidden: HashSet::new(),
@@ -758,7 +769,7 @@ impl Engine {
                 for eid in self.lex.lookup(key) {
                     let e = self.lex.entry(eid);
                     let mut penalty = *swapped as f64 * FUZZY_PENALTY;
-                    let ok = (0..len).all(|j| match tone_match(input[s + j].tone(), e.reading[j].tone(), self.opts.light_tone_lenient, len == 1) {
+                    let ok = (0..len).all(|j| match self.tone_match_at(input, s, e, j, len) {
                         Some(p) => {
                             penalty += p;
                             true
@@ -774,12 +785,86 @@ impl Engine {
         out
     }
 
+    /// [`tone_match`] for syllable `j` of entry `e` matched at input position `s`, plus two ways
+    /// people type a light-tone syllable of a word that are as good as the light-tone key:
+    /// * the character's own tone (上面 typed ㄕㄤˋ ㄇㄧㄢˋ: 面 is ㄇㄧㄢˋ), costing
+    ///   [`OWN_TONE_PENALTY`] whether or not "light tones with any tone" is switched on;
+    /// * in a doubled character (試試看, 謝謝, 媽媽) the tone typed for the first one, free.
+    fn tone_match_at(&self, input: &[Syllable], s: usize, e: &crate::lexicon::Entry, j: usize, len: usize) -> Option<f64> {
+        let (typed, entry) = (input[s + j].tone(), e.reading[j].tone());
+        let base = tone_match(typed, entry, self.opts.light_tone_lenient, len == 1);
+        if entry != 5 || typed == 0 || typed == 5 || len == 1 || base == Some(0.0) {
+            return base;
+        }
+        let text = self.lex.word_str(e.word);
+        let Some(c) = text.chars().nth(j) else { return base };
+        let own = if j > 0 && text.chars().nth(j - 1) == Some(c) && input[s + j - 1].tone() == typed {
+            Some(0.0)
+        } else if self.has_own_reading(c, e.reading[j], typed) {
+            Some(OWN_TONE_PENALTY)
+        } else {
+            None
+        };
+        match (base, own) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// Does character `c` on its own read like `syl` with tone `tone`?
+    fn has_own_reading(&self, c: char, syl: Syllable, tone: u8) -> bool {
+        let mut buf = [0u8; 4];
+        let Some(id) = self.lex.word_id(c.encode_utf8(&mut buf)) else { return false };
+        let want = syl.toneless().raw();
+        self.lex.word_entry_ids(id).any(|eid| {
+            let r = &self.lex.entry(eid).reading;
+            r.len() == 1 && r[0].toneless().raw() == want && r[0].tone() == tone
+        })
+    }
+
+    /// Add built-in words the trained lexicon lacks (`word<TAB>reading` lines; `#` comments).
+    /// Like user words they score at least like their own characters in sequence (an unknown
+    /// word is not in the corpus statistics), with a smaller bonus ([`BUILTIN_WORD_BONUS`]), so
+    /// that a name such as 巴哈姆特 is not split into characters that join their neighbours. Words
+    /// the lexicon already has are skipped. Returns how many were added.
+    pub fn add_builtin_words(&mut self, tsv: &str) -> usize {
+        let mut added = 0;
+        for line in tsv.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let Some((word, reading)) = t.split_once('\t') else { continue };
+            let reading = crate::bopomofo::parse_reading(reading.trim());
+            if reading.len() != word.chars().count() || self.lex.word_id(word).is_some_and(|id| id > UNK && self.lex.has_entries(id)) {
+                continue;
+            }
+            self.lex.add(word, reading.clone(), 1.0);
+            added += 1;
+        }
+        if added > 0 {
+            self.lex.finalize();
+            // entry ids are final only after finalize
+            for line in tsv.lines().filter(|l| !l.trim().starts_with('#')) {
+                if let Some((word, reading)) = line.trim().split_once('\t') {
+                    let reading = crate::bopomofo::parse_reading(reading.trim());
+                    if let Some(eid) = self.lex.word_id(word).and_then(|id| self.lex.find_entry(id, &reading)) {
+                        self.builtin_entries.insert(eid);
+                    }
+                }
+            }
+        }
+        added
+    }
+
     /// Score adjustment for lexicon entry `eid` as a user entry: the bonus, and its reading
     /// probability replaced by 0 (a reading the user chose is not a rare reading).
     fn user_adjust(&self, eid: u32, lp_reading: f64) -> f64 {
         let e = self.lex.entry(eid);
         if self.user_entries.contains(&e.source(eid)) {
             USER_WORD_BONUS - lp_reading.min(0.0)
+        } else if self.builtin_entries.contains(&e.source(eid)) {
+            BUILTIN_WORD_BONUS - lp_reading.min(0.0)
         } else {
             0.0
         }
@@ -791,7 +876,8 @@ impl Engine {
     /// (選自), above all at the start of a sentence and in short input where the prior counts.
     fn user_prior_chain(&self, eid: u32, word: u32) -> (f64, Option<Vec<u32>>) {
         let own = self.lm.log_prior(word);
-        if !self.user_entries.contains(&self.lex.entry(eid).source(eid)) {
+        let src = self.lex.entry(eid).source(eid);
+        if !self.user_entries.contains(&src) && !self.builtin_entries.contains(&src) {
             return (own, None);
         }
         let text = self.lex.word_str(word);
@@ -823,6 +909,11 @@ impl Engine {
 
     /// The character the user defined for syllable `syl` (typed with this tone), if any: the
     /// default when that syllable is typed alone.
+    /// The lexicon (read-only).
+    pub fn lexicon(&self) -> &Lexicon {
+        &self.lex
+    }
+
     pub fn user_char(&self, syl: Syllable) -> Option<&str> {
         self.user_chars.get(&syl.raw()).map(|s| s.as_str())
     }

@@ -23,13 +23,18 @@ use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::Path;
 
+/// Internet, forum and game terms the trained lexicon lacks (see [`Engine::add_builtin_words`]).
+pub static BUILTIN_WORDS: &str = include_str!("../data/net_words.tsv");
+
 /// Memory-map `model.bin` from a model directory, or fall back to
 /// `lexicon.tsv` alone (unigram prior only).
 pub fn load_model(dir: &Path) -> io::Result<Engine> {
     let bin = dir.join("model.bin");
     if bin.exists() {
         let (lex, lm) = model::open_model(&bin)?;
-        return Ok(Engine::new(lex, lm));
+        let mut e = Engine::new(lex, lm);
+        e.add_builtin_words(BUILTIN_WORDS);
+        return Ok(e);
     }
     let mut lex = Lexicon::new();
     lex.load_tsv(BufReader::new(File::open(dir.join("lexicon.tsv"))?))?;
