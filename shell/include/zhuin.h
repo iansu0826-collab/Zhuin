@@ -87,6 +87,9 @@ int32_t zhuin_session_caret_move(ZhuinSession*);
 /* Selection while composing (Shift+arrows, option "select_to_word") in the preedit, UTF-16
  * units: 1 and start/end, or 0. */
 int32_t zhuin_session_selection(ZhuinSession*, uint32_t* start, uint32_t* end);
+/* The word at the cursor (the candidate list is open for it, or the cursor was moved onto it)
+ * in the preedit, UTF-16 units: 1 and start/end, or 0. Optional: added after ABI 14. */
+int32_t zhuin_session_cursor_word(ZhuinSession*, uint32_t* start, uint32_t* end);
 /* A short message to show once ("已加入自訂詞彙：…"), "" if none; cleared by the call. */
 const char* zhuin_session_notice(ZhuinSession*);
 int32_t zhuin_session_composing(ZhuinSession*);

@@ -617,6 +617,40 @@ fn emoji_for_the_word_at_the_cursor_on_the_first_page() {
 }
 
 #[test]
+fn emoji_can_take_no_select_key() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { emoji_unnumbered: true, ..Options::default() });
+    let list = open_list(&mut s, &mut e, "su3cl3");
+    let page = s.page_candidates();
+    let thumbs = page.iter().position(|(_, t)| t == "👍").expect("emoji on the first page");
+    assert_eq!(page[thumbs].0, ' '); // no key for the emoji
+    let words: Vec<&(char, String)> = page.iter().filter(|(k, _)| *k != ' ').collect();
+    for (i, (k, _)) in words.iter().enumerate() {
+        assert_eq!(*k, char::from(b'1' + i as u8)); // the words are numbered 1, 2, 3 ... in order
+    }
+    // The key after the last word picks nothing (it would have been the first emoji).
+    let next = char::from(b'1' + words.len() as u8);
+    let last_word = words.last().unwrap().1.clone();
+    s.handle_key(&mut e, Key::Char(next), false);
+    assert!(s.is_choosing(), "{list:?}");
+    s.handle_key(&mut e, Key::Char(char::from(b'0' + words.len() as u8)), false);
+    assert!(s.preedit().ends_with(&last_word), "{}", s.preedit());
+}
+
+#[test]
+fn cursor_word_spans_the_word_being_corrected() {
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "su3cl3wu0wu0"); // 你好天天 at the end: nothing to point at
+    assert_eq!(s.cursor_word_utf16(), None);
+    s.handle_key(&mut e, Key::Home, false);
+    let (a, b) = s.cursor_word_utf16().expect("a word at the start");
+    assert_eq!(a, 0);
+    assert!(b >= 1 && b <= s.preedit().encode_utf16().count(), "{} {:?}", s.preedit(), (a, b));
+    s.handle_key(&mut e, Key::Down, false); // the list is for the same word
+    assert_eq!(s.cursor_word_utf16(), Some((a, b)));
+}
+
+#[test]
 fn picked_emoji_move_up() {
     let (mut e, mut s) = (engine(), Session::new());
     let list = open_list(&mut s, &mut e, "cl3"); // 好 -> 👍 👌 ...

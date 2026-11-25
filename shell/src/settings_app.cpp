@@ -3,6 +3,7 @@
 // the IME picks it up with the next key. Command-line switches for the installer: /enable,
 // /disable, /default (keyboard list and default input method), without a window.
 #include <windows.h>
+#include <commdlg.h>
 #include <commctrl.h>
 #include <shellapi.h>
 #include <msi.h>
@@ -639,7 +640,8 @@ void ApplyBackdrop(HWND hwnd) {
   using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
   auto extend = reinterpret_cast<Extend>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmExtendFrameIntoClientArea")));
   auto setAttr = reinterpret_cast<SetAttr>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
-  bool want = g_ui->Settings().mica && WindowsBuild() >= 22621 && extend && setAttr;
+  // Mica tints with the Windows colours: not under a fixed palette (paper, deep sea, vivid).
+  bool want = g_ui->Settings().mica && !g_ui->UsesPreset() && WindowsBuild() >= 22621 && extend && setAttr;
   if (want) {
     const Margins all = {-1, -1, -1, -1};
     const int mainWindow = 2;  // DWMSBT_MAINWINDOW
@@ -699,9 +701,13 @@ void Save(HWND hwnd) {
     if (e) InvalidateRect(e, nullptr, TRUE);  // colours may have changed
 }
 
+constexpr UINT_PTR kAnimTimer = 7;
+
 void Redraw(HWND hwnd) {
   PlaceEdits();
   InvalidateRect(hwnd, nullptr, FALSE);
+  // While something moves (page change, a switch), draw again about 60 times a second.
+  if (g_ui->Animating()) SetTimer(hwnd, kAnimTimer, 15, nullptr);
 }
 
 std::wstring EditText(HWND e) {
@@ -782,6 +788,20 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
     case A::Choose:
       ShowChoice(hwnd);
       break;
+    case A::PickColor: {
+      // The Windows colour dialog, opened with the custom colour; the 16 custom swatches persist
+      // while the settings program is open.
+      static COLORREF custom[16] = {};
+      CHOOSECOLORW cc = {};
+      cc.lStructSize = sizeof(cc);
+      cc.hwndOwner = hwnd;
+      cc.rgbResult = g_ui->PickColorCurrent();
+      cc.lpCustColors = custom;
+      cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
+      if (ChooseColorW(&cc)) g_ui->SetPickedColor(cc.rgbResult);
+      Save(hwnd);  // the custom swatch was chosen either way
+      break;
+    }
     case A::AddKeyboard:
       if (AddToKeyboards())
         MessageBoxW(hwnd, L"已把「注音 (Zhuin)」加入中文（臺灣）的鍵盤清單，可以用 Win+Space 切換。", L"Zhuin", MB_ICONINFORMATION);
@@ -1015,6 +1035,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (g_ui->RefreshTextScale()) UpdateEditFont();
       Redraw(hwnd);
       return 0;
+    case WM_TIMER:
+      if (wp == kAnimTimer) {
+        InvalidateRect(hwnd, nullptr, FALSE);
+        if (!g_ui->Animating()) KillTimer(hwnd, kAnimTimer);
+        return 0;
+      }
+      break;
     case WM_MOUSEMOVE:
       if (!g_tracking) {
         TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
@@ -1028,8 +1055,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_LBUTTONDOWN:
       SetFocus(hwnd);  // leave the edit boxes
+      if (g_ui->MouseDown(Dip(static_cast<short>(LOWORD(lp))), Dip(static_cast<short>(HIWORD(lp))))) {
+        SetCapture(hwnd);  // a slider: keep following the mouse outside the window
+        Redraw(hwnd);
+      }
       return 0;
     case WM_LBUTTONUP: {
+      if (GetCapture() == hwnd) ReleaseCapture();
       const auto a = g_ui->Click(Dip(static_cast<short>(LOWORD(lp))), Dip(static_cast<short>(HIWORD(lp))));
       Perform(hwnd, a);
       Redraw(hwnd);

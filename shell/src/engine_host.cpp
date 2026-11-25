@@ -85,6 +85,7 @@ struct Api {
   ZHUIN_FN(zhuin_session_reload_quick_text)
   ZHUIN_FN(zhuin_session_set_context)
   ZHUIN_FN(zhuin_session_reconvert)
+  ZHUIN_FN(zhuin_session_cursor_word)  // optional: newer than ABI 14
 #undef ZHUIN_FN
 };
 Api g;
@@ -159,6 +160,7 @@ ZhuinEngine* OpenFrom(const std::wstring& dir, Api& api) {
   ZHUIN_LOAD(zhuin_session_set_context)
   ZHUIN_LOAD(zhuin_session_reconvert)
 #undef ZHUIN_LOAD
+  Load(lib, "zhuin_session_cursor_word", g.zhuin_session_cursor_word_);  // optional (an older engine lacks it)
   if (!ok || g.zhuin_abi_version_() != ZHUIN_ABI_VERSION) return nullptr;  // (the library stays loaded)
   // Model: <dll dir>\model, else the shared <dll dir>\..\model (x64/x86 side by side).
   std::wstring model = dir + L"\\model";
@@ -367,6 +369,7 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_session_set_option_(session_, "fuzzy_ch_c", s.fuzzyChC ? 1 : 0);
   g.zhuin_session_set_option_(session_, "fuzzy_sh_s", s.fuzzyShS ? 1 : 0);
   g.zhuin_session_set_option_(session_, "typo_adjacent", s.typoAdjacent ? 1 : 0);
+  g.zhuin_session_set_option_(session_, "emoji_unnumbered", s.emojiUnnumbered ? 1 : 0);
 }
 
 // The engine-wide reloads below are asked for by every text service that notices the change;
@@ -489,6 +492,13 @@ std::pair<unsigned, unsigned> EngineHost::Selection() {
   LOCKED;
   uint32_t a = 0, b = 0;
   if (!g.zhuin_session_selection_(session_, &a, &b)) return {0, 0};
+  return {a, b};
+}
+std::pair<unsigned, unsigned> EngineHost::CursorWord() {
+  if (!session_) return {0, 0};
+  LOCKED;
+  uint32_t a = 0, b = 0;
+  if (!g.zhuin_session_cursor_word_ || !g.zhuin_session_cursor_word_(session_, &a, &b)) return {0, 0};
   return {a, b};
 }
 std::wstring EngineHost::Notice() {

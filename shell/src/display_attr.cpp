@@ -1,4 +1,5 @@
 #include "display_attr.h"
+#include "candidate_window.h"
 #include <new>
 
 namespace {
@@ -24,27 +25,35 @@ class Info : public ITfDisplayAttributeInfo {
   }
   STDMETHODIMP GetGUID(GUID* pguid) override {
     if (!pguid) return E_INVALIDARG;
-    *pguid = kind_ == 1 ? c_guidDisplayAttrSel : c_guidDisplayAttr;
+    *pguid = kind_ == 1 ? c_guidDisplayAttrSel : kind_ == 2 ? c_guidDisplayAttrWord : c_guidDisplayAttr;
     return S_OK;
   }
   STDMETHODIMP GetDescription(BSTR* pbstr) override {
     if (!pbstr) return E_INVALIDARG;
-    *pbstr = SysAllocString(kind_ == 1 ? L"Zhuin selection" : L"Zhuin composition");
+    *pbstr = SysAllocString(kind_ == 1 ? L"Zhuin selection" : kind_ == 2 ? L"Zhuin word at the cursor" : L"Zhuin composition");
     return *pbstr ? S_OK : E_OUTOFMEMORY;
   }
   STDMETHODIMP GetAttributeInfo(TF_DISPLAYATTRIBUTE* pda) override {
     if (!pda) return E_INVALIDARG;
     pda->crText = {TF_CT_NONE, 0};
     pda->crBk = {TF_CT_NONE, 0};
-    pda->lsStyle = TF_LS_DOT;
+    // The composition: a thin solid line; the word being corrected (the cursor was moved onto
+    // it, or its candidate list is open): a thick line in the accent colour.
+    pda->lsStyle = TF_LS_SOLID;
     pda->fBoldLine = FALSE;
     pda->crLine = {TF_CT_NONE, 0};
     pda->bAttr = TF_ATTR_INPUT;
+    if (kind_ == 2) {
+      pda->fBoldLine = TRUE;
+      pda->crLine.type = TF_CT_COLORREF;
+      pda->crLine.cr = CandidateWindow::SystemAccent();
+      pda->bAttr = TF_ATTR_TARGET_CONVERTED;
+    }
     if (kind_ == 1) {  // selected (Shift+arrows): highlighted like a text selection
       pda->crText = {TF_CT_SYSCOLOR, COLOR_HIGHLIGHTTEXT};
       pda->crBk = {TF_CT_SYSCOLOR, COLOR_HIGHLIGHT};
       // Programs that ignore the colours and draw only the line still show the difference:
-      // a thick solid line under the selection, dotted under the rest of the composition.
+      // a thick solid line under the selection, thin under the rest of the composition.
       pda->lsStyle = TF_LS_SOLID;
       pda->fBoldLine = TRUE;
       pda->crLine = {TF_CT_SYSCOLOR, COLOR_HIGHLIGHT};
@@ -88,7 +97,7 @@ class Enum : public IEnumTfDisplayAttributeInfo {
   }
   STDMETHODIMP Next(ULONG count, ITfDisplayAttributeInfo** rgInfo, ULONG* fetched) override {
     ULONG n = 0;
-    while (n < count && index_ < 2) {
+    while (n < count && index_ < 3) {
       if (FAILED(CreateDisplayAttributeInfo(&rgInfo[n], index_))) break;
       ++n;
       ++index_;
@@ -98,7 +107,7 @@ class Enum : public IEnumTfDisplayAttributeInfo {
   }
   STDMETHODIMP Reset() override { index_ = 0; return S_OK; }
   STDMETHODIMP Skip(ULONG count) override {
-    index_ = index_ + static_cast<int>(count) > 2 ? 2 : index_ + static_cast<int>(count);
+    index_ = index_ + static_cast<int>(count) > 3 ? 3 : index_ + static_cast<int>(count);
     return S_OK;
   }
 
@@ -144,5 +153,6 @@ STDMETHODIMP DisplayAttributeProvider::GetDisplayAttributeInfo(REFGUID guid, ITf
   *ppInfo = nullptr;
   if (guid == c_guidDisplayAttr) return CreateDisplayAttributeInfo(ppInfo, 0);
   if (guid == c_guidDisplayAttrSel) return CreateDisplayAttributeInfo(ppInfo, 1);
+  if (guid == c_guidDisplayAttrWord) return CreateDisplayAttributeInfo(ppInfo, 2);
   return E_INVALIDARG;
 }

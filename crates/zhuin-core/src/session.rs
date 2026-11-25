@@ -68,6 +68,9 @@ pub struct Options {
     /// Show and type 台 for 臺 (台灣, 舞台): how most people write it. The lexicon keeps the
     /// dictionary form 臺; this is applied wherever text is shown or committed. On by default.
     pub tai: bool,
+    /// Emoji in the candidate list take no select key: the keys number the words only, and an
+    /// emoji is picked with the arrow keys or the mouse. Off by default (the shell turns it on).
+    pub emoji_unnumbered: bool,
 }
 
 impl Default for Options {
@@ -87,6 +90,7 @@ impl Default for Options {
             select_to_word: false,
             simplified: false,
             tai: true,
+            emoji_unnumbered: false,
         }
     }
 }
@@ -475,6 +479,14 @@ fn trailing_reordered_syllable(eng: &Engine, word: &str, tone: char) -> Option<(
 /// Only digits 0-9.
 fn is_digits(t: &str) -> bool {
     !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
+}
+
+/// An emoji candidate: neither English / numbers nor Chinese characters (as [`Session::page_info`]
+/// groups them).
+fn is_emoji_cand(c: &Cand) -> bool {
+    let t = c.text.trim_end();
+    let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
+    !c.english && !t.is_empty() && !t.chars().all(|c| c.is_ascii()) && !t.chars().all(han)
 }
 
 /// A number typed in Chinese mode (digits, with . or , inside: 3.14, 1,000).
@@ -1068,13 +1080,29 @@ impl Session {
                 .map(|(i, c)| (if i / cols == row { self.opts.select_keys[i % cols] } else { ' ' }, self.shown(&c.text)))
                 .collect();
         }
+        let mut key = 0;
         ch.cands
             .iter()
             .skip(ch.page * pp)
             .take(pp)
-            .enumerate()
-            .map(|(i, c)| (self.opts.select_keys[i], self.shown(&c.text)))
+            .map(|c| {
+                if self.opts.emoji_unnumbered && is_emoji_cand(c) {
+                    return (' ', self.shown(&c.text));
+                }
+                key += 1;
+                (self.opts.select_keys[key - 1], self.shown(&c.text))
+            })
             .collect()
+    }
+
+    /// Index on the current candidate page of the row picked with select key number `k`
+    /// (emoji skipped when they take no key).
+    fn keyed_row(&self, ch: &Choosing, pp: usize, k: usize) -> usize {
+        if !self.opts.emoji_unnumbered {
+            return k;
+        }
+        let page = ch.cands.iter().skip(ch.page * pp).take(pp);
+        page.enumerate().filter(|(_, c)| !is_emoji_cand(c)).nth(k).map_or(usize::MAX / 2, |(i, _)| i)
     }
     /// Highlighted row within the current page.
     pub fn selected(&self) -> usize {
@@ -1368,6 +1396,38 @@ impl Session {
     /// The selection in the preedit, in UTF-16 units: (start, end).
     pub fn selection_utf16(&self) -> Option<(usize, usize)> {
         let (s, e) = self.selection()?;
+        Some((self.item_utf16(s)?, self.item_utf16(e)?))
+    }
+
+    /// The word the candidate list is open for, or that ↓ would open it for when the cursor was
+    /// moved into the composition, in UTF-16 units of the preedit: (start, end). None while
+    /// typing at the end (nothing to point at) or with Bopomofo being typed.
+    pub fn cursor_word_utf16(&self) -> Option<(usize, usize)> {
+        let n = self.items.len();
+        if n == 0 || !self.pending.is_empty() {
+            return None;
+        }
+        let mut f = match &self.choosing {
+            Some(ch) => ch.first_item,
+            None if self.cursor < n && self.symbols.is_none() && self.punct_menu.is_none() && self.assoc.is_none() => self.cursor,
+            None => return None,
+        };
+        match self.items.get(f)? {
+            Item::Eng(_) => return Some((self.item_utf16(f)?, self.item_utf16(f + 1)?)),
+            Item::Punct(_) if f > 0 && matches!(self.items[f - 1], Item::Syl(_)) => f -= 1,
+            Item::Punct(_) => return None,
+            Item::Syl(_) => {}
+        }
+        let view = self.view.as_ref()?;
+        let run = view.runs.iter().find(|r| r.first <= f && f < r.first + r.input.len())?;
+        let local = f - run.first;
+        let seg = run.best.iter().find(|s| s.start <= local && local < s.end)?;
+        let (a, b) = (self.item_utf16(run.first + seg.start)?, self.item_utf16(run.first + seg.end)?);
+        (a < b).then_some((a, b))
+    }
+
+    /// Where item `item` starts in the preedit, in UTF-16 units.
+    fn item_utf16(&self, item: usize) -> Option<usize> {
         let view = self.view.as_ref()?;
         let at = |item: usize| -> usize {
             let mut n = 0;
@@ -1383,7 +1443,7 @@ impl Session {
             }
             n
         };
-        Some((at(s), at(e)))
+        Some(at(item))
     }
 
     /// "已加入自訂詞彙：…" once, after Enter added the selection.
@@ -2666,7 +2726,7 @@ impl Session {
         match key {
             Key::Char(c) if !shift && self.opts.select_keys.contains(&c) => {
                 let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
-                let idx = page * pp + k;
+                let idx = page * pp + self.keyed_row(self.choosing.as_ref().unwrap(), pp, k);
                 if idx < len {
                     self.select(eng, idx);
                 }

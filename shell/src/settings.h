@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <string>
 #include <vector>
+#include "candidate_window.h"
 
 // User settings, shared by the IME (reads) and the settings program (writes).
 // Stored in %APPDATA%\Zhuin\settings.ini.
@@ -41,13 +42,36 @@ struct ZhuinSettings {
   bool groups = true;                      // separators between words / characters / emoji / English
   bool markers = true;                     // marks on the user's own and learned words
   bool zoom = true;                        // enlarged glyph while the mouse is over a candidate
+  int density = 0;                         // row height: 0 standard, 1 compact, 2 roomy
+  int palette = 0;                         // colours: 0 Windows (light / dark per `theme`), 1 paper, 2 deep sea, 3 vivid
+  int accent = 0;                          // 0 the Windows / palette accent, 1-6 kAccentChoices, 7 accentCustom
+  COLORREF accentCustom = RGB(0, 103, 192);  // the colour picked with "自訂"
+  int accentShade = 0;                     // -50 (darker) .. 50 (lighter), percent toward black / white
+  bool acrylic = true;                     // translucent blurred background (Windows 11 22H2+)
+  int opacity = 80;                        // background opacity with acrylic, percent (30-100)
+  bool animations = true;                  // open / page / highlight animations (also off when Windows turns them off)
+  int candFont = 0;                        // candidate font: 0 Microsoft JhengHei, 1 PMingLiU, 2 DFKai-SB
+  int readFont = 0;                        // the reading's font, same choices
+  bool emojiUnnumbered = true;             // emoji take no select key (picked with the arrows or the mouse)
   // Settings window
   bool mica = true;                        // Mica backdrop (Windows 11 22H2+)
+  int uiPalette = 0;                       // settings window colours: 0 as the candidate window, 1 Windows, 2 paper, 3 deep sea, 4 vivid
+  int uiAccent = 0;                        // settings window accent: 0 as the candidate window, 1 Windows, 2-7 kAccentChoices[1-6], 8 uiAccentCustom
+  COLORREF uiAccentCustom = RGB(0, 103, 192);
+  int uiAccentShade = 0;                   // as accentShade (unused while uiAccent = 0)
   // Bumped by the settings program when it clears learning data; the IME then forgets it too.
   int resetPicks = 0, resetSentences = 0;
   // Bumped after importing user data: the IME re-reads its learning files.
   int reloadLearning = 0;
 };
+
+// An accent colour made lighter (shade > 0) or darker (shade < 0), shade in percent.
+COLORREF ShadeColor(COLORREF c, int shade);
+// The candidate window's look for these settings (also the settings program's preview).
+CandidateWindow::Style CandidateStyle(const ZhuinSettings& s);
+// Choices offered in the settings: candidate / reading fonts and accent colours.
+extern const wchar_t* const kFontChoices[3];      // DirectWrite family names
+extern const COLORREF kAccentChoices[7];          // [0] = CLR_INVALID (the Windows / palette accent)
 
 // One line of user_words.tsv.
 struct UserWord {

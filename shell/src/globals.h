@@ -10,6 +10,7 @@ extern const CLSID c_clsidZhuin;
 extern const GUID c_guidProfile;
 extern const GUID c_guidDisplayAttr;
 extern const GUID c_guidDisplayAttrSel;
+extern const GUID c_guidDisplayAttrWord;  // the word at the cursor
 extern const GUID c_guidLangBarItem;
 
 constexpr LANGID kLangId = 0x0404;  // zh-TW

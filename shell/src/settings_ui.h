@@ -12,9 +12,10 @@ struct IDWriteTextFormat;
 class CandidateWindow;
 
 // The settings program's interface, drawn with Direct2D in the style of Windows 11 Settings:
-// a navigation pane on the left and pages of cards (toggle switches, drop-downs, buttons) on
-// the right, with a live preview of the candidate window and the user's word list. Every change
-// is saved at once. Text follows the Windows "Text size" accessibility setting. The window
+// a navigation pane on the left and pages of grouped cards (toggle switches, drop-downs, sliders,
+// buttons) on the right, with a live preview of the candidate window and the user's word list.
+// Colours follow Windows or one of the candidate window's palettes and accents. Every change is
+// saved at once. Text follows the Windows "Text size" accessibility setting. The window
 // (settings_app.cpp) forwards input here and performs the actions it returns.
 class SettingsUI {
  public:
@@ -37,6 +38,7 @@ class SettingsUI {
     ImportData,
     ImportWords,
     GoWords,       // quick start: show the words page
+    PickColor,     // open the colour dialog: PickColorCurrent, then SetPickedColor
   };
   struct Rect {
     float left = 0, top = 0, right = 0, bottom = 0;
@@ -54,6 +56,7 @@ class SettingsUI {
   void SetLearningStats(size_t picks, size_t sentences);
   void SetMica(bool on) { mica_ = on; }  // the window has a Mica backdrop: draw a transparent background
   bool Dark() const;                     // the theme in use (title bar, Mica tint)
+  bool UsesPreset() const;               // a fixed palette (paper, deep sea, vivid): drawn opaque, no Mica
   bool RefreshTextScale();               // re-read Windows' text size; true if it changed
   void SetTextScale(float t);            // for previews
   float TextScale() const { return ts_; }
@@ -64,6 +67,15 @@ class SettingsUI {
 
   // Input, in DIPs. Each returns true when the view must be redrawn.
   bool MouseMove(float x, float y);
+  // Mouse button down: true when it starts dragging a slider (capture the mouse until Click).
+  bool MouseDown(float x, float y);
+  bool Dragging() const { return dragItem_ >= 0; }
+  // An animation is running (page change, navigation highlight, a switch): redraw again soon.
+  bool Animating() const;
+  // The custom accent colour the swatch row asked to change (Action::PickColor), and the result.
+  COLORREF PickColorCurrent() const;
+  void SetPickedColor(COLORREF c);
+  void SetAnimate(bool on) { animate_ = on; }  // off for still pictures (the preview tool)
   bool MouseLeave();
   bool Wheel(int delta);
   Action Click(float x, float y);
@@ -88,14 +100,21 @@ class SettingsUI {
   int PageCount() const;
 
  private:
-  enum class Kind { Header, Toggle, Choice, Button, Info, Preview, Form, Search, Help };
+  enum class Kind { Header, Toggle, Choice, Slider, Swatches, Button, Info, Preview, Form, Search, Help };
+  // Swatches: an accent colour per swatch, or one of these.
+  static constexpr int kSwatchWindows = -1, kSwatchSame = -2, kSwatchCustom = -3;
   struct Item {
     Kind kind;
     std::wstring title, desc;
     bool ZhuinSettings::*flag = nullptr;               // Toggle
     std::vector<std::wstring> options;                 // Choice
-    std::function<int(const ZhuinSettings&)> get;      // Choice
-    std::function<void(ZhuinSettings&, int)> set;      // Choice
+    std::function<int(const ZhuinSettings&)> get;      // Choice: the option; Slider: the value
+    std::function<void(ZhuinSettings&, int)> set;      // Choice, Slider
+    int min = 0, max = 100, step = 1;                  // Slider
+    std::wstring unit;                                 // Slider: after the value, e.g. "%"
+    std::vector<int> swatches;                         // Swatches: kAccentChoices index or kSwatch*
+    std::function<COLORREF(const ZhuinSettings&)> customGet;   // Swatches: the custom colour
+    std::function<void(ZhuinSettings&, COLORREF)> customSet;
     Action action = Action::None;                      // Button, Form
     std::wstring button;                               // Button / Form label
     std::wstring data;                                 // e.g. the word a "delete" button removes
@@ -108,6 +127,7 @@ class SettingsUI {
     const wchar_t* icon;  // Segoe Fluent Icons / Segoe MDL2 Assets code point
     std::wstring name;
     std::vector<Item> items;
+    std::wstring subtitle;  // a line under the page title
   };
   struct Palette;
 
@@ -124,6 +144,19 @@ class SettingsUI {
   float ContentHeight() const;
   void ClampScroll();
   void ScrollIntoView(int item);
+  static bool Grouped(const Item& it);  // drawn in a group with the cards next to it
+  bool SliderAt(int item, float x);    // set a slider's value from the mouse position; true if it changed
+  bool StepSlider(int item, int dir);  // keyboard: one step
+  int EffectivePalette() const;        // 0 Windows, 1.. kPresets of the candidate window
+  int EffectiveShade() const;          // the settings window accent's shade
+  COLORREF SwatchColor(const Item& it, int code) const;
+  std::wstring SwatchName(int code) const;
+  int SwatchAt(const Item& it, float x, float y) const;  // the swatch under the mouse, -1 none
+  Action PickSwatch(int item, int swatch);
+  // animations (times in ms, 0 = not running)
+  bool AnimationsOn() const;
+  float NavHighlightTop() const;       // where the current page's highlight is drawn now
+  COLORREF EffectiveAccent() const;    // CLR_INVALID: the Windows / palette accent
 
   ZhuinSettings s_;
   std::vector<PageDef> pages_;
@@ -136,6 +169,13 @@ class SettingsUI {
   int focus_ = 0;           // index into Focusables()
   bool keyboardFocus_ = false;
   int choiceItem_ = -1;     // item whose drop-down is open
+  int dragItem_ = -1;       // slider being dragged
+  int hoverSwatch_ = -1;    // swatch under the mouse (in hoverItem_)
+  int pickItem_ = -1;       // swatch row whose custom colour is being picked
+  double pageStart_ = 0, navStart_ = 0, toggleStart_ = 0;
+  float navFrom_ = 0;       // highlight top when the page changed
+  int toggleItem_ = -1;     // switch that is moving
+  bool animate_ = true;
   bool mica_ = false;
   std::wstring actionData_;
   std::wstring version_, model_, userDir_;

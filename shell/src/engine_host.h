@@ -51,6 +51,7 @@ class EngineHost {
   // caretMove: see zhuin_session_caret_move (inside a bracket pair, or step over a closing one).
   std::wstring TakeCommit(int* caretMove = nullptr);
   std::pair<unsigned, unsigned> Selection();  // in the preedit, UTF-16; {0, 0} = none
+  std::pair<unsigned, unsigned> CursorWord();  // the word at the cursor in the preedit, UTF-16; {0, 0} = none
   std::wstring Notice();                      // shown once after Enter added a user word
   bool Composing();
   std::wstring Preedit();

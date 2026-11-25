@@ -1,8 +1,8 @@
 #pragma once
 #include "globals.h"
 
-// Display attribute provider: draws the composition with a dotted underline, and a selection
-// inside it highlighted.
+// Display attribute provider: draws the composition underlined, the word at the cursor with a
+// thick accent line, and a selection inside it highlighted.
 class DisplayAttributeProvider : public ITfDisplayAttributeProvider {
  public:
   STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
@@ -16,5 +16,6 @@ class DisplayAttributeProvider : public ITfDisplayAttributeProvider {
   LONG refs_ = 1;
 };
 
-// kind 0: the composition (dotted underline); 1: the selection inside it (Shift+arrows).
+// kind 0: the composition (thin underline); 1: the selection inside it (Shift+arrows); 2: the
+// word at the cursor (thick underline in the accent colour).
 HRESULT CreateDisplayAttributeInfo(ITfDisplayAttributeInfo** out, int kind);

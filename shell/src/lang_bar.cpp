@@ -1,5 +1,8 @@
 #include "lang_bar.h"
+#include "candidate_window.h"
 #include <olectl.h>  // CONNECT_E_*
+#include <algorithm>
+#include <cmath>
 #include <cwchar>
 #include <new>
 #include <shellapi.h>
@@ -69,35 +72,87 @@ HWND MenuOwner() {
   return hwnd;
 }
 
-HICON MakeIcon(const wchar_t* ch, COLORREF bg) {
-  int cx = GetSystemMetrics(SM_CXSMICON), cy = GetSystemMetrics(SM_CYSMICON);
-  HDC screen = GetDC(nullptr);
-  HDC dc = CreateCompatibleDC(screen);
-  HBITMAP color = CreateCompatibleBitmap(screen, cx, cy);
-  HBITMAP mask = CreateBitmap(cx, cy, 1, 1, nullptr);
+// The taskbar icon: the mode's character in the taskbar's text colour on a transparent
+// background (it follows the light / dark taskbar), an accent bar under 中, and small dots for
+// full-width (accent) and Simplified output (orange). 32-bit icon with alpha.
+HICON MakeIcon(const wchar_t* ch, bool chinese, bool fullWidth, bool simplified) {
+  const int cx = GetSystemMetrics(SM_CXSMICON), cy = GetSystemMetrics(SM_CYSMICON);
+  DWORD light = 0, size = sizeof(light);
+  RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+               L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &size);
+  const COLORREF fg = light ? RGB(28, 28, 28) : RGB(255, 255, 255);
+  const COLORREF accent = CandidateWindow::SystemAccent();
+  const COLORREF orange = RGB(227, 139, 43);
 
+  // The character, drawn white on black: its brightness is the coverage.
+  BITMAPINFO bi = {};
+  bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+  bi.bmiHeader.biWidth = cx;
+  bi.bmiHeader.biHeight = -cy;  // top-down
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HDC dc = CreateCompatibleDC(nullptr);
+  HBITMAP color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!color || !bits) {
+    if (color) DeleteObject(color);
+    DeleteDC(dc);
+    return nullptr;
+  }
   HGDIOBJ old = SelectObject(dc, color);
-  RECT r = {0, 0, cx, cy};
-  HBRUSH br = CreateSolidBrush(bg);
-  FillRect(dc, &r, br);
-  DeleteObject(br);
-  HFONT font = CreateFontW(-cy * 3 / 4, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+  const int bar = std::max(2, cy / 8);  // room for the bar under the character
+  RECT r = {0, 0, cx, cy - bar};
+  FillRect(dc, &r, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+  HFONT font = CreateFontW(-(cy - bar) * 9 / 10, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                            CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Microsoft JhengHei UI");
   HGDIOBJ oldFont = SelectObject(dc, font);
   SetBkMode(dc, TRANSPARENT);
   SetTextColor(dc, RGB(255, 255, 255));
   DrawTextW(dc, ch, -1, &r, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+  GdiFlush();
   SelectObject(dc, oldFont);
   DeleteObject(font);
+
+  auto* px = static_cast<DWORD*>(bits);
+  auto put = [&](int x, int y, COLORREF c, float a) {  // premultiplied BGRA, "over"
+    if (x < 0 || y < 0 || x >= cx || y >= cy || a <= 0) return;
+    a = std::min(a, 1.0f);
+    DWORD& d = px[y * cx + x];
+    const float da = (d >> 24) / 255.0f;
+    auto ch = [&](int src, int shift) {
+      const float dst = ((d >> shift) & 0xff) / 255.0f;
+      return static_cast<DWORD>((src / 255.0f * a + dst * (1 - a)) * 255.0f + 0.5f) << shift;
+    };
+    const DWORD outA = static_cast<DWORD>((a + da * (1 - a)) * 255.0f + 0.5f);
+    d = (outA << 24) | ch(GetRValue(c), 16) | ch(GetGValue(c), 8) | ch(GetBValue(c), 0);
+  };
+  for (int y = 0; y < cy; ++y)
+    for (int x = 0; x < cx; ++x) {
+      DWORD& d = px[y * cx + x];
+      const float cov = (d & 0xff) / 255.0f;
+      d = 0;
+      put(x, y, fg, cov);
+    }
+  // The bar: accent under 中, a short faint one under 英.
+  const int half = chinese ? std::max(2, cx / 4) : std::max(1, cx / 8);
+  for (int y = cy - bar; y < cy - bar + std::max(1, bar - 1) && y < cy; ++y)
+    for (int x = cx / 2 - half; x < cx / 2 + half; ++x) put(x, y, chinese ? accent : fg, chinese ? 1.0f : 0.5f);
+  // Dots at the top right: full-width, then Simplified output under it.
+  const float rad = std::max(1.6f, cx / 10.0f);
+  auto dot = [&](float ox, float oy, COLORREF c) {
+    for (int y = static_cast<int>(oy - rad - 1); y <= static_cast<int>(oy + rad + 1); ++y)
+      for (int x = static_cast<int>(ox - rad - 1); x <= static_cast<int>(ox + rad + 1); ++x) {
+        const float dist = std::sqrt((x + 0.5f - ox) * (x + 0.5f - ox) + (y + 0.5f - oy) * (y + 0.5f - oy));
+        put(x, y, c, rad + 0.5f - dist);
+      }
+  };
+  if (fullWidth) dot(cx - rad - 0.5f, rad + 0.5f, accent);
+  if (simplified) dot(cx - rad - 0.5f, rad * 3 + 1.5f, orange);
   SelectObject(dc, old);
+  DeleteDC(dc);
 
-  // Fully opaque: the AND mask is all zeros.
-  HDC mdc = CreateCompatibleDC(screen);
-  HGDIOBJ oldMask = SelectObject(mdc, mask);
-  PatBlt(mdc, 0, 0, cx, cy, BLACKNESS);
-  SelectObject(mdc, oldMask);
-  DeleteDC(mdc);
-
+  HBITMAP mask = CreateBitmap(cx, cy, 1, 1, nullptr);  // unused with an alpha channel, but required
   ICONINFO ii = {};
   ii.fIcon = TRUE;
   ii.hbmMask = mask;
@@ -105,8 +160,6 @@ HICON MakeIcon(const wchar_t* ch, COLORREF bg) {
   HICON icon = CreateIconIndirect(&ii);
   DeleteObject(color);
   DeleteObject(mask);
-  DeleteDC(dc);
-  ReleaseDC(nullptr, screen);
   return icon;
 }
 
@@ -165,7 +218,10 @@ STDMETHODIMP LangBarButton::Show(BOOL) { return S_OK; }
 
 STDMETHODIMP LangBarButton::GetTooltipString(BSTR* p) {
   if (!p) return E_INVALIDARG;
-  *p = Bstr(owner_ && owner_->IsChinese() ? L"Zhuin: 中文模式" : L"Zhuin: 英文模式");
+  std::wstring tip = owner_ && owner_->IsChinese() ? L"Zhuin：中文" : L"Zhuin：英文";
+  if (owner_) tip += owner_->IsFullWidth() ? L"・全形" : L"・半形";
+  if (owner_ && owner_->IsSimplified()) tip += L"・輸出簡體";
+  *p = Bstr(tip.c_str());
   return *p ? S_OK : E_OUTOFMEMORY;
 }
 STDMETHODIMP LangBarButton::GetText(BSTR* p) {
@@ -176,7 +232,7 @@ STDMETHODIMP LangBarButton::GetText(BSTR* p) {
 STDMETHODIMP LangBarButton::GetIcon(HICON* phIcon) {
   if (!phIcon) return E_INVALIDARG;
   bool zh = owner_ && owner_->IsChinese();
-  *phIcon = MakeIcon(zh ? L"中" : L"英", zh ? RGB(0, 99, 177) : RGB(96, 96, 96));
+  *phIcon = MakeIcon(zh ? L"中" : L"英", zh, owner_ && owner_->IsFullWidth(), owner_ && owner_->IsSimplified());
   return *phIcon ? S_OK : E_FAIL;
 }
 

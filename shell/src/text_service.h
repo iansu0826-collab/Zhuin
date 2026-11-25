@@ -112,7 +112,7 @@ class TextService : public ITfTextInputProcessorEx,
   HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);
   // sel: [first, second) highlighted (Shift+arrows), or first == second for none.
   HRESULT SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret,
-                             std::pair<unsigned, unsigned> sel = {0, 0});
+                             std::pair<unsigned, unsigned> sel = {0, 0}, std::pair<unsigned, unsigned> word = {0, 0});
   HRESULT EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText);
 
   ITfThreadMgr* threadMgr_ = nullptr;
@@ -120,6 +120,7 @@ class TextService : public ITfTextInputProcessorEx,
   DWORD threadMgrSinkCookie_ = TF_INVALID_COOKIE;
   TfGuidAtom displayAttrAtom_ = TF_INVALID_GUIDATOM;
   TfGuidAtom displayAttrSelAtom_ = TF_INVALID_GUIDATOM;
+  TfGuidAtom displayAttrWordAtom_ = TF_INVALID_GUIDATOM;
   LangBarButton* langBar_ = nullptr;
 
   ITfComposition* composition_ = nullptr;

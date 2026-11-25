@@ -214,6 +214,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
                                  reinterpret_cast<void**>(&cat)))) {
     cat->RegisterGUID(c_guidDisplayAttr, &displayAttrAtom_);
     cat->RegisterGUID(c_guidDisplayAttrSel, &displayAttrSelAtom_);
+    cat->RegisterGUID(c_guidDisplayAttrWord, &displayAttrWordAtom_);
     cat->Release();
   }
 
@@ -890,7 +891,8 @@ void TextService::ApplyResult(ITfContext* ctx) {
     std::wstring pre = engine_.Preedit();
     unsigned caret = engine_.Cursor();
     std::pair<unsigned, unsigned> sel = engine_.Selection();
-    Run(ctx, [this, ctx, pre, caret, sel](TfEditCookie ec) { return SetCompositionText(ec, ctx, pre, caret, sel); });
+    std::pair<unsigned, unsigned> word = engine_.CursorWord();
+    Run(ctx, [this, ctx, pre, caret, sel, word](TfEditCookie ec) { return SetCompositionText(ec, ctx, pre, caret, sel, word); });
   } else if (commit.empty() && composition_) {
     std::wstring empty;
     Run(ctx, [this, ctx, empty](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &empty); });
@@ -1019,18 +1021,7 @@ void TextService::OnPick(int row) {
   ctx->Release();
 }
 
-CandidateWindow::Style TextService::WindowStyle(const ZhuinSettings& s) {
-  CandidateWindow::Style st;
-  st.horizontal = s.layout == 1;
-  st.showReading = s.showReading;
-  st.groups = s.groups;
-  st.markers = s.markers;
-  st.zoom = s.zoom;
-  st.theme = s.theme == 1 ? CandidateWindow::Theme::Light
-             : s.theme == 2 ? CandidateWindow::Theme::Dark
-                            : CandidateWindow::Theme::Auto;
-  return st;
-}
+CandidateWindow::Style TextService::WindowStyle(const ZhuinSettings& s) { return CandidateStyle(s); }
 
 void TextService::OnPage(int delta) {
   if (engine_.TurnPage(delta)) UpdateCandidates();  // only the list changes
@@ -1091,7 +1082,7 @@ HRESULT TextService::Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> f
 }
 
 HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret,
-                                        std::pair<unsigned, unsigned> sel) {
+                                        std::pair<unsigned, unsigned> sel, std::pair<unsigned, unsigned> word) {
   HRESULT hr = S_OK;
   ITfRange* range = nullptr;
 
@@ -1129,18 +1120,23 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
       v.vt = VT_I4;
       v.lVal = static_cast<LONG>(displayAttrAtom_);
       prop->SetValue(ec, range, &v);
-      // The selection (Shift+arrows), highlighted.
-      ITfRange* part = nullptr;
-      if (sel.first < sel.second && sel.second <= text.size() && displayAttrSelAtom_ != TF_INVALID_GUIDATOM &&
-          SUCCEEDED(range->Clone(&part)) && part) {
+      // Part of the composition with another attribute: [first, second) in UTF-16 units.
+      auto mark = [&](std::pair<unsigned, unsigned> span, TfGuidAtom atom) {
+        ITfRange* part = nullptr;
+        if (span.first >= span.second || span.second > text.size() || atom == TF_INVALID_GUIDATOM ||
+            FAILED(range->Clone(&part)) || !part)
+          return false;
         LONG moved = 0;
         part->Collapse(ec, TF_ANCHOR_START);
-        part->ShiftEnd(ec, static_cast<LONG>(sel.second), &moved, nullptr);
-        part->ShiftStart(ec, static_cast<LONG>(sel.first), &moved, nullptr);
-        v.lVal = static_cast<LONG>(displayAttrSelAtom_);
+        part->ShiftEnd(ec, static_cast<LONG>(span.second), &moved, nullptr);
+        part->ShiftStart(ec, static_cast<LONG>(span.first), &moved, nullptr);
+        v.lVal = static_cast<LONG>(atom);
         prop->SetValue(ec, part, &v);
         part->Release();
-      }
+        return true;
+      };
+      // The selection (Shift+arrows), highlighted; else the word at the cursor, underlined thick.
+      if (!mark(sel, displayAttrSelAtom_)) mark(word, displayAttrWordAtom_);
       prop->Release();
     }
     // Caret inside the composition.

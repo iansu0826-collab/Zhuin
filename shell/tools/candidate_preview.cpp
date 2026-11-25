@@ -25,6 +25,18 @@ CandidateList Words() {
   l.reading = L"ㄍㄜˋ";
   return l;
 }
+// As the engine lists them with emoji taking no select key.
+CandidateList WordsEmojiApart() {
+  CandidateList l;
+  l.rows = {{L"1", L"今天"}, {L"2", L"金天"}, {L"3", L"今"}, {L"4", L"金"}, {L"5", L"津"},
+            {L" ", L"👍"}, {L" ", L"👌"},  {L" ", L"🤞"}, {L" ", L"🙆"}};
+  l.infos = {1 | 0x200, 1 | 0x100, 2, 2, 2, 3, 3, 3, 3};
+  l.selected = 1;
+  l.page = 0;
+  l.pages = 8;
+  l.reading = L"ㄐㄧㄣ ㄊㄧㄢ";
+  return l;
+}
 CandidateList Grid() {
   CandidateList l;
   const wchar_t* chars = L"一以已意義議易億益藝依醫衣異譯儀疑移遺宜憶亦逸翼";
@@ -111,6 +123,10 @@ int wmain(int argc, wchar_t** argv) {
     int hover;
     unsigned dpi;
     int pt;
+    int palette = 0;
+    int density = 0;
+    const wchar_t* font = L"Microsoft JhengHei UI";
+    const wchar_t* readingFont = L"Microsoft JhengHei UI";
   };
   const Shot shots[] = {
       {L"light", T::Light, false, Words(), 3, 96, 14},
@@ -125,6 +141,17 @@ int wmain(int argc, wchar_t** argv) {
       {L"symbols-light", T::Light, false, symbolCats, -1, 96, 14},
       {L"symbols-greek-dark", T::Dark, false, greek, 10, 96, 14},
       {L"light-20pt", T::Light, false, Words(), -1, 96, 20},
+      {L"apart-light", T::Light, false, WordsEmojiApart(), 3, 96, 14},
+      {L"apart-dark", T::Dark, false, WordsEmojiApart(), -1, 96, 14},
+      {L"apart-horizontal-light", T::Light, true, WordsEmojiApart(), -1, 96, 14},
+      {L"apart-horizontal-dark", T::Dark, true, WordsEmojiApart(), 6, 96, 14},
+      {L"palette-paper", T::Light, false, WordsEmojiApart(), -1, 96, 14, 1},
+      {L"palette-sea", T::Light, false, WordsEmojiApart(), 2, 96, 14, 2},
+      {L"palette-vivid", T::Light, false, WordsEmojiApart(), -1, 96, 14, 3},
+      {L"compact-light", T::Light, false, WordsEmojiApart(), -1, 96, 14, 0, 1},
+      {L"roomy-dark", T::Dark, false, WordsEmojiApart(), -1, 96, 14, 0, 2},
+      {L"fonts-kai-light", T::Light, false, WordsEmojiApart(), -1, 96, 14, 0, 0, L"DFKai-SB", L"DFKai-SB"},
+      {L"fonts-ming-dark", T::Dark, false, WordsEmojiApart(), -1, 144, 14, 0, 0, L"PMingLiU", L"DFKai-SB"},
   };
   int failed = 0;
   for (const Shot& s : shots) {
@@ -132,6 +159,10 @@ int wmain(int argc, wchar_t** argv) {
     CandidateWindow::Style st;
     st.theme = s.theme;
     st.horizontal = s.horizontal;
+    st.palette = s.palette;
+    st.density = s.density;
+    st.font = s.font;
+    st.readingFont = s.readingFont;
     w.SetStyle(st);
     w.SetFontSize(s.pt);
     std::wstring path = dir + L"\\" + s.name + L".png";
@@ -168,6 +199,7 @@ int wmain(int argc, wchar_t** argv) {
       ++failed;
       break;
     }
+    ui.SetAnimate(false);
     ui.Settings().theme = shot.theme;
     ui.SetMica(shot.mica);
     ui.SetTextScale(shot.textScale);
@@ -185,10 +217,32 @@ int wmain(int argc, wchar_t** argv) {
       failed += ok ? 0 : 1;
     }
   }
+  // Settings window palettes and accents (fixed palettes draw opaque, without Mica).
+  struct PaletteShot {
+    const wchar_t* name;
+    int uiPalette, uiAccent, page;
+  };
+  const PaletteShot paletteShots[] = {{L"paper", 2, 0, 1}, {L"sea", 3, 0, 1}, {L"vivid", 4, 0, 0}, {L"light-green", 1, 4, 1}};
+  for (const PaletteShot& shot : paletteShots) {
+    SettingsUI ui;
+    if (!ui.Init()) break;
+    ui.SetAnimate(false);
+    ui.Settings().theme = 1;
+    ui.Settings().uiPalette = shot.uiPalette;
+    ui.Settings().uiAccent = shot.uiAccent;
+    ui.SetSize(960, 680);
+    ui.SetPage(shot.page);
+    ui.Wheel(-480);  // down to the sliders on the candidate window page
+    std::wstring path = dir + L"\\settings-palette-" + shot.name + L".png";
+    bool ok = SettingsPng(path, ui, 960, 680);
+    wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
+    failed += ok ? 0 : 1;
+  }
   // Help: the page, a search, and how sample queries rank (printed to the log).
   for (int theme : {1, 2}) {
     SettingsUI ui;
     if (!ui.Init()) break;
+    ui.SetAnimate(false);
     ui.Settings().theme = theme;
     ui.SetSize(960, 680);
     ui.SetPage(ui.HelpPage());

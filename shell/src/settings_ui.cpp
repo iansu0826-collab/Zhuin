@@ -18,7 +18,8 @@ constexpr float kTitleSize = 30, kAppSize = 15, kBodySize = 15, kSmallSize = 13,
 // Geometry, in DIPs (the rest follows the text size, see Layout).
 constexpr float kMarginL = 28;  // navigation -> cards
 constexpr float kMarginR = 36;
-constexpr float kCardGap = 4;
+constexpr float kCardGap = 10;   // between groups of cards (cards inside a group touch)
+constexpr float kRadius = 8;     // cards and groups
 constexpr float kToggleW = 40, kToggleH = 20;
 
 template <class T>
@@ -59,11 +60,32 @@ float WindowsTextScale() {
 
 D2D1_RECT_F R(const SettingsUI::Rect& r) { return D2D1::RectF(r.left, r.top, r.right, r.bottom); }
 
+// Animations: milliseconds from a high-resolution clock; progress 0..1 (1 = done or not running).
+double NowMs() {
+  static LARGE_INTEGER freq = [] {
+    LARGE_INTEGER f;
+    QueryPerformanceFrequency(&f);
+    return f;
+  }();
+  LARGE_INTEGER c;
+  QueryPerformanceCounter(&c);
+  return static_cast<double>(c.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
+}
+float Progress(double start, double ms) {
+  if (start <= 0) return 1;
+  return static_cast<float>(std::clamp((NowMs() - start) / ms, 0.0, 1.0));
+}
+float EaseOut(float t) { return 1 - (1 - t) * (1 - t) * (1 - t); }
+constexpr double kPageMs = 230, kNavMs = 200, kToggleMs = 160;
+
 // The sample shown in the candidate window preview.
-CandidateList SampleList() {
+CandidateList SampleList(const ZhuinSettings& s) {
   CandidateList l;
-  l.rows = {{L"1", L"這個"}, {L"2", L"這各"}, {L"3", L"個"}, {L"4", L"各"}, {L"5", L"😀"}, {L"6", L"iPhone"}};
-  l.infos = {1 | 0x100, 1, 2 | 0x200, 2, 3, 4};
+  if (s.emojiUnnumbered)
+    l.rows = {{L"1", L"這個"}, {L"2", L"這各"}, {L"3", L"個"}, {L"4", L"各"}, {L" ", L"😀"}, {L" ", L"👍"}, {L"5", L"iPhone"}};
+  else
+    l.rows = {{L"1", L"這個"}, {L"2", L"這各"}, {L"3", L"個"}, {L"4", L"各"}, {L"5", L"😀"}, {L"6", L"👍"}, {L"7", L"iPhone"}};
+  l.infos = {1 | 0x100, 1, 2 | 0x200, 2, 3, 3, 4};
   l.selected = 0;
   l.page = 0;
   l.pages = 3;
@@ -241,6 +263,10 @@ int SettingsUI::PageCount() const { return static_cast<int>(pages_.size()); }
 
 void SettingsUI::SetPage(int page) {
   if (page < 0 || page >= PageCount()) return;
+  if (page != page_ && AnimationsOn()) {  // the new page slides in, the highlight glides to it
+    navFrom_ = NavHighlightTop();
+    navStart_ = pageStart_ = NowMs();
+  }
   page_ = page;
   scroll_ = 0;
   hoverItem_ = -1;
@@ -248,8 +274,106 @@ void SettingsUI::SetPage(int page) {
   Layout();
 }
 
+int SettingsUI::EffectivePalette() const {
+  if (s_.uiPalette == 0) return s_.palette;  // as the candidate window
+  return s_.uiPalette - 1;                   // 1 Windows -> 0, 2 paper -> 1, ...
+}
+
+COLORREF SettingsUI::EffectiveAccent() const {
+  if (s_.uiAccent == 0)  // as the candidate window
+    return s_.accent == 7 ? s_.accentCustom : kAccentChoices[std::clamp(s_.accent, 0, 6)];
+  if (s_.uiAccent == 1) return CLR_INVALID;
+  if (s_.uiAccent == 8) return s_.uiAccentCustom;
+  return kAccentChoices[std::clamp(s_.uiAccent - 1, 0, 6)];
+}
+
+int SettingsUI::EffectiveShade() const { return s_.uiAccent == 0 ? s_.accentShade : s_.uiAccentShade; }
+
+COLORREF SettingsUI::SwatchColor(const Item& it, int code) const {
+  const COLORREF system = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  if (code == kSwatchWindows) return system;
+  if (code == kSwatchCustom) return it.customGet ? it.customGet(s_) : system;
+  if (code == kSwatchSame) {  // the candidate window's accent, shade included
+    COLORREF c = s_.accent == 7 ? s_.accentCustom : kAccentChoices[std::clamp(s_.accent, 0, 6)];
+    CandidateWindow::PresetColors pr;
+    if (c == CLR_INVALID) c = CandidateWindow::Preset(s_.palette, &pr) ? pr.accent : system;
+    return ShadeColor(c, s_.accentShade);
+  }
+  return kAccentChoices[std::clamp(code, 0, 6)];
+}
+
+std::wstring SettingsUI::SwatchName(int code) const {
+  static const wchar_t* const names[] = {L"", L"藍", L"青", L"綠", L"橙", L"紅", L"紫"};
+  if (code == kSwatchWindows) return L"跟隨 Windows";
+  if (code == kSwatchSame) return L"和候選字視窗相同";
+  if (code == kSwatchCustom) return L"自訂";
+  return code >= 1 && code <= 6 ? names[code] : L"";
+}
+
+int SettingsUI::SwatchAt(const Item& it, float x, float y) const {
+  const Rect& k = it.control;
+  if (y < k.top - 4 || y >= k.bottom + 4) return -1;
+  const float d = k.bottom - k.top, gap = 8;
+  for (size_t j = 0; j < it.swatches.size(); ++j) {
+    const float left = k.left + (d + gap) * static_cast<float>(j);
+    if (x >= left - gap / 2 && x < left + d + gap / 2) return static_cast<int>(j);
+  }
+  return -1;
+}
+
+SettingsUI::Action SettingsUI::PickSwatch(int index, int swatch) {
+  auto& items = pages_[page_].items;
+  if (index < 0 || index >= static_cast<int>(items.size())) return Action::None;
+  Item& it = items[index];
+  if (swatch < 0 || swatch >= static_cast<int>(it.swatches.size()) || !it.set) return Action::None;
+  const bool again = it.get && it.get(s_) == swatch;
+  it.set(s_, swatch);
+  Layout();
+  if (it.swatches[swatch] == kSwatchCustom) {  // the custom colour: choose it (again)
+    pickItem_ = index;
+    return Action::PickColor;
+  }
+  return again ? Action::None : Action::Changed;
+}
+
+COLORREF SettingsUI::PickColorCurrent() const {
+  const auto& items = pages_[page_].items;
+  if (pickItem_ < 0 || pickItem_ >= static_cast<int>(items.size()) || !items[pickItem_].customGet) return RGB(0, 103, 192);
+  return items[pickItem_].customGet(s_);
+}
+
+void SettingsUI::SetPickedColor(COLORREF c) {
+  auto& items = pages_[page_].items;
+  if (pickItem_ < 0 || pickItem_ >= static_cast<int>(items.size()) || !items[pickItem_].customSet) return;
+  items[pickItem_].customSet(s_, c & 0xFFFFFF);
+  Layout();
+}
+
+bool SettingsUI::AnimationsOn() const {
+  BOOL on = TRUE;
+  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
+  return animate_ && s_.animations && on;
+}
+
+bool SettingsUI::Animating() const {
+  return Progress(pageStart_, kPageMs) < 1 || Progress(navStart_, kNavMs) < 1 || Progress(toggleStart_, kToggleMs) < 1;
+}
+
+float SettingsUI::NavHighlightTop() const {
+  const float target = navTop_ + navItemH_ * static_cast<float>(page_);
+  const float e = EaseOut(Progress(navStart_, kNavMs));
+  return navFrom_ + (target - navFrom_) * e;
+}
+
+bool SettingsUI::UsesPreset() const {
+  CandidateWindow::PresetColors pr;
+  return !(s_.theme == 0 && HighContrast()) && CandidateWindow::Preset(EffectivePalette(), &pr);
+}
+
 bool SettingsUI::Dark() const {
   if (HighContrast() && s_.theme == 0) return false;
+  CandidateWindow::PresetColors pr;
+  if (CandidateWindow::Preset(EffectivePalette(), &pr)) return pr.dark;
   if (s_.theme == 1) return false;
   if (s_.theme == 2) return true;
   return UserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
@@ -261,11 +385,37 @@ SettingsUI::Palette SettingsUI::Colors() const {
     return {win, win, text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT), win, text, text, hl,
             1, 1, 1, 1, 1, 0.3f, 0.5f, true};
   }
-  const COLORREF accent = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
   const COLORREF white = RGB(255, 255, 255), black = RGB(0, 0, 0);
+  const COLORREF chosen = EffectiveAccent();
+  // Text on the accent: black or white, whichever reads better.
+  auto onAccent = [&](COLORREF a) {
+    const float l = 0.299f * GetRValue(a) + 0.587f * GetGValue(a) + 0.114f * GetBValue(a);
+    return l > 150 ? black : white;
+  };
+  CandidateWindow::PresetColors pr;
+  if (CandidateWindow::Preset(EffectivePalette(), &pr)) {  // a fixed palette, always opaque
+    COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : pr.accent, EffectiveShade());
+    if (pr.dark && chosen != CLR_INVALID) accent = Mix(accent, white, 0.3f);
+    const COLORREF card = pr.dark ? Mix(pr.bg, white, 0.05f) : Mix(pr.bg, white, 0.55f);
+    return {Mix(pr.bg, pr.text, pr.dark ? 0.0f : 0.025f),
+            card,
+            Mix(pr.bg, pr.text, pr.dark ? 0.14f : 0.10f),
+            pr.text,
+            pr.label,
+            accent,
+            onAccent(accent),
+            pr.dark ? Mix(pr.bg, white, 0.09f) : Mix(pr.bg, white, 0.75f),
+            Mix(pr.bg, pr.text, pr.dark ? 0.22f : 0.18f),
+            pr.dark ? RGB(255, 153, 164) : RGB(196, 43, 28),
+            pr.text,
+            1, 1, 1, 1, 1, pr.dark ? 0.06f : 0.045f, pr.dark ? 0.10f : 0.07f, false};
+  }
+  const COLORREF system = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  const COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : system, EffectiveShade());
   if (Dark()) {
+    const COLORREF a = Mix(accent, white, 0.35f);
     Palette p = {RGB(32, 32, 32),   RGB(43, 43, 43),   RGB(29, 29, 29), white,
-                 RGB(200, 200, 200), Mix(accent, white, 0.35f), black,
+                 RGB(200, 200, 200), a,                onAccent(a),
                  RGB(55, 55, 55),   RGB(70, 70, 70),   RGB(255, 153, 164), white,
                  1, 1, 1, 1, 1, 0.05f, 0.08f, false};
     if (mica_) {  // Windows 11 dark tokens over the backdrop
@@ -278,7 +428,7 @@ SettingsUI::Palette SettingsUI::Colors() const {
     return p;
   }
   Palette p = {RGB(243, 243, 243), RGB(251, 251, 251), RGB(229, 229, 229), RGB(27, 27, 27),
-               RGB(96, 96, 96),    accent,             white,
+               RGB(96, 96, 96),    accent,             onAccent(accent),
                RGB(254, 254, 254), RGB(208, 208, 208), RGB(196, 43, 28),   black,
                1, 1, 1, 1, 1, 0.04f, 0.06f, false};
   if (mica_) {  // Windows 11 light tokens over the backdrop
@@ -296,6 +446,10 @@ void SettingsUI::EditColors(COLORREF* bg, COLORREF* text) const {
   if (s_.theme == 0 && HighContrast()) {
     *bg = GetSysColor(COLOR_WINDOW);
     *text = GetSysColor(COLOR_WINDOWTEXT);
+  } else if (UsesPreset()) {
+    const Palette p = Colors();
+    *bg = p.control;
+    *text = p.text;
   } else if (Dark()) {
     *bg = RGB(45, 45, 45);
     *text = RGB(255, 255, 255);
@@ -329,6 +483,32 @@ void SettingsUI::BuildPages() {
     it.set = std::move(set);
     return it;
   };
+  auto slider = [](const wchar_t* t, const wchar_t* d, int lo, int hi, int step, const wchar_t* unit,
+                   std::function<int(const ZhuinSettings&)> get, std::function<void(ZhuinSettings&, int)> set) {
+    Item it{Kind::Slider};
+    it.title = t;
+    it.desc = d;
+    it.min = lo;
+    it.max = hi;
+    it.step = step;
+    it.unit = unit;
+    it.get = std::move(get);
+    it.set = std::move(set);
+    return it;
+  };
+  auto swatches = [](const wchar_t* t, const wchar_t* d, std::vector<int> codes, std::function<int(const ZhuinSettings&)> get,
+                     std::function<void(ZhuinSettings&, int)> set, std::function<COLORREF(const ZhuinSettings&)> customGet,
+                     std::function<void(ZhuinSettings&, COLORREF)> customSet) {
+    Item it{Kind::Swatches};
+    it.title = t;
+    it.desc = d;
+    it.swatches = std::move(codes);
+    it.get = std::move(get);
+    it.set = std::move(set);
+    it.customGet = std::move(customGet);
+    it.customSet = std::move(customSet);
+    return it;
+  };
   auto button = [](std::wstring t, std::wstring d, const wchar_t* label, Action a, bool danger = false) {
     Item it{Kind::Button};
     it.title = std::move(t);
@@ -351,8 +531,6 @@ void SettingsUI::BuildPages() {
   };
 
   const std::vector<std::wstring> keys = {L"123456789", L"1234567890", L"asdfghjkl"};
-  const std::vector<std::wstring> perPage = {L"3", L"4", L"5", L"6", L"7", L"8", L"9", L"10"};
-  const std::vector<std::wstring> sizes = {L"12", L"14", L"16", L"18", L"20", L"24", L"28"};
 
   pages_.push_back({L"\xE713", L"一般",
                     {header(L"選字"),
@@ -362,11 +540,9 @@ void SettingsUI::BuildPages() {
                               s.selectKeys = keys[i];
                               s.perPage = std::min<int>(s.perPage, static_cast<int>(s.selectKeys.size()));
                             }),
-                     choice(L"每頁候選字數", L"一頁顯示幾個候選字", perPage,
-                            [perPage, indexOf](const ZhuinSettings& s) { return indexOf(perPage, std::to_wstring(s.perPage)); },
-                            [perPage](ZhuinSettings& s, int i) {
-                              s.perPage = std::min<int>(_wtoi(perPage[i].c_str()), static_cast<int>(s.selectKeys.size()));
-                            }),
+                     slider(L"每頁候選字數", L"一頁顯示幾個候選字（不超過選字鍵的數目）", 3, 10, 1, L" 個",
+                            [](const ZhuinSettings& s) { return s.perPage; },
+                            [](ZhuinSettings& s, int v) { s.perPage = std::min<int>(v, static_cast<int>(s.selectKeys.size())); }),
                      header(L"輸入模式"),
                      toggle(L"預設為中文模式", L"開啟新視窗時使用中文輸入；單按 Shift 切換中英", &ZhuinSettings::startChinese),
                      toggle(L"中文模式預設全形", L"標點與符號使用全形；Shift＋空白 切換", &ZhuinSettings::startFullWidth),
@@ -377,7 +553,20 @@ void SettingsUI::BuildPages() {
                      button(L"加入鍵盤清單", L"把「注音 (Zhuin)」加入中文（臺灣）的鍵盤清單", L"加入", Action::AddKeyboard),
                      button(L"設為預設輸入法", L"等同 Windows 設定中的「覆寫預設輸入法」", L"設為預設", Action::MakeDefault),
                      header(L"設定視窗"),
-                     toggle(L"Mica 背景", L"Windows 11 的半透明背景（22H2 以上）", &ZhuinSettings::mica),
+                     choice(L"設定視窗配色", L"可以和候選字視窗一樣，或另外選一組", {L"和候選字視窗相同", L"跟隨 Windows", L"紙本", L"深海", L"高彩度"},
+                            [](const ZhuinSettings& s) { return s.uiPalette; }, [](ZhuinSettings& s, int i) { s.uiPalette = i; }),
+                     swatches(L"設定視窗輔色", L"按鈕、開關與選取項目",
+                              {kSwatchSame, kSwatchWindows, 1, 2, 3, 4, 5, 6, kSwatchCustom},
+                              [](const ZhuinSettings& s) { return s.uiAccent; }, [](ZhuinSettings& s, int i) { s.uiAccent = i; },
+                              [](const ZhuinSettings& s) { return s.uiAccentCustom; },
+                              [](ZhuinSettings& s, COLORREF c) { s.uiAccentCustom = c; }),
+                     slider(L"設定視窗輔色濃淡", L"往左較深、往右較淺（和候選字視窗相同時用候選字視窗的濃淡）", -50, 50, 5, L"",
+                            [](const ZhuinSettings& s) { return s.uiAccent == 0 ? s.accentShade : s.uiAccentShade; },
+                            [](ZhuinSettings& s, int v) {
+                              if (s.uiAccent == 0) s.accentShade = v;
+                              else s.uiAccentShade = v;
+                            }),
+                     toggle(L"Mica 背景", L"Windows 11 的半透明背景（22H2 以上；配色跟隨 Windows 時）", &ZhuinSettings::mica),
                      button(L"還原預設值", L"所有設定回到初始值（自訂詞彙與學習紀錄不受影響）", L"還原", Action::ResetDefaults)}});
 
   pages_.push_back(
@@ -385,15 +574,36 @@ void SettingsUI::BuildPages() {
        {Item{Kind::Preview},
         choice(L"排列方式", L"候選字一列一個，或排成一橫列", {L"直式", L"橫式"},
                [](const ZhuinSettings& s) { return s.layout; }, [](ZhuinSettings& s, int i) { s.layout = i; }),
-        choice(L"外觀", L"也套用到這個設定視窗", {L"跟隨 Windows", L"淺色", L"深色"},
+        choice(L"外觀", L"淺色或深色；設定視窗也一起套用", {L"跟隨 Windows", L"淺色", L"深色"},
                [](const ZhuinSettings& s) { return s.theme; }, [](ZhuinSettings& s, int i) { s.theme = i; }),
-        choice(L"字型大小", L"候選字的字級（點）", sizes,
-               [sizes, indexOf](const ZhuinSettings& s) { return indexOf(sizes, std::to_wstring(s.fontSize)); },
-               [sizes](ZhuinSettings& s, int i) { s.fontSize = _wtoi(sizes[i].c_str()); }),
-        toggle(L"顯示讀音", L"清單上方顯示正在改的詞的讀音，例如 ㄍㄜˋ", &ZhuinSettings::showReading),
-        toggle(L"分組分隔線", L"詞、單字、Emoji、英文、數字之間加分隔線", &ZhuinSettings::groups),
-        toggle(L"標示來源", L"自訂詞標「自訂」，選過的詞加小圓點", &ZhuinSettings::markers),
+        slider(L"字型大小", L"候選字的字級", 12, 28, 1, L" 點",
+               [](const ZhuinSettings& s) { return s.fontSize; }, [](ZhuinSettings& s, int v) { s.fontSize = v; }),
+        choice(L"密度", L"每一列候選字的高度", {L"標準", L"緊湊", L"寬鬆"},
+               [](const ZhuinSettings& s) { return s.density; }, [](ZhuinSettings& s, int i) { s.density = i; }),
+        header(L"顏色與材質"),
+        choice(L"配色", L"「跟隨外觀」依上面的淺色／深色；或選一組固定的配色", {L"跟隨外觀", L"紙本", L"深海", L"高彩度"},
+               [](const ZhuinSettings& s) { return s.palette; }, [](ZhuinSettings& s, int i) { s.palette = i; }),
+        swatches(L"輔色", L"反白、讀音標籤與頁碼圓點",
+                 {kSwatchWindows, 1, 2, 3, 4, 5, 6, kSwatchCustom},
+                 [](const ZhuinSettings& s) { return s.accent; }, [](ZhuinSettings& s, int i) { s.accent = i; },
+                 [](const ZhuinSettings& s) { return s.accentCustom; }, [](ZhuinSettings& s, COLORREF c) { s.accentCustom = c; }),
+        slider(L"輔色濃淡", L"往左較深、往右較淺", -50, 50, 5, L"",
+               [](const ZhuinSettings& s) { return s.accentShade; }, [](ZhuinSettings& s, int v) { s.accentShade = v; }),
+        toggle(L"半透明材質", L"Windows 11 的壓克力（Acrylic）半透明背景，透出後面的視窗（Windows 11）", &ZhuinSettings::acrylic),
+        slider(L"背景不透明度", L"半透明材質開啟時，背景顏色蓋上去的濃淡；越低越透明", 30, 100, 5, L"%",
+               [](const ZhuinSettings& s) { return s.opacity; }, [](ZhuinSettings& s, int v) { s.opacity = v; }),
+        toggle(L"動畫", L"候選字清單滑入、翻頁滑動、反白移動，以及這個設定視窗的換頁與開關動畫；Windows 關閉動畫效果時也不播放", &ZhuinSettings::animations),
+        header(L"字型"),
+        choice(L"候選字字型", L"候選清單與放大字形", {L"微軟正黑體", L"新細明體", L"標楷體"},
+               [](const ZhuinSettings& s) { return s.candFont; }, [](ZhuinSettings& s, int i) { s.candFont = i; }),
+        choice(L"讀音字型", L"清單上方的注音標籤；楷體的注音比較好認", {L"微軟正黑體", L"新細明體", L"標楷體"},
+               [](const ZhuinSettings& s) { return s.readFont; }, [](ZhuinSettings& s, int i) { s.readFont = i; }),
+        header(L"內容"),
+        toggle(L"顯示讀音", L"清單上方以標籤顯示正在改的詞的讀音，例如 ㄍㄜˋ", &ZhuinSettings::showReading),
+        toggle(L"分組分隔線", L"詞、單字、Emoji、英文、數字之間加分隔線與間距", &ZhuinSettings::groups),
+        toggle(L"標示來源", L"自訂詞標「自訂」，選過的詞加圓點", &ZhuinSettings::markers),
         toggle(L"放大字形", L"滑鼠停在候選字上時，旁邊放大顯示", &ZhuinSettings::zoom),
+        toggle(L"Emoji 不佔選字鍵", L"數字鍵只對應文字候選；Emoji 排在下面一列，用方向鍵或滑鼠選", &ZhuinSettings::emojiUnnumbered),
         info(L"操作提示", L"Tab 展開成表格　滾輪或 ‹ › 翻頁\n右鍵點候選字：選用、加入自訂詞彙、清除學習紀錄、複製")}});
 
   pages_.push_back({L"\xEA80", L"智慧輸入",
@@ -515,6 +725,20 @@ void SettingsUI::BuildPages() {
                     {info(L"Zhuin 注音輸入法", version_.empty() ? L"版本資訊無法取得" : version_),
                      info(L"語言模型", model_.empty() ? L"找不到 model.bin" : model_),
                      button(L"解除安裝 Zhuin", L"自訂詞彙與學習紀錄會保留在使用者資料夾", L"解除安裝…", Action::Uninstall, true)}});
+  // A line under each page title.
+  const std::pair<const wchar_t*, const wchar_t*> subtitles[] = {
+      {L"一般", L"選字鍵、輸入模式、鍵盤清單與這個設定視窗的外觀"},
+      {L"候選字視窗", L"排列、顏色、材質與字型；上方預覽即時反映每一項改動"},
+      {L"智慧輸入", L"選字的方式：神經網路、中英混打、模糊音與打錯字"},
+      {L"標點與全形", L"中文標點、全形半形與括號"},
+      {L"詞彙與學習", L"自訂詞彙、學習紀錄、快捷文字與備份"},
+      {L"快速上手", L"五個步驟開始使用 Zhuin"},
+      {L"說明", L"邊打邊找，容許不完整或打錯的說法"},
+      {L"關於", L"版本、語言模型與解除安裝"},
+  };
+  for (PageDef& pg : pages_)
+    for (const auto& st : subtitles)
+      if (pg.name == st.first) pg.subtitle = st.second;
   if (page_ >= PageCount()) page_ = 0;
 }
 
@@ -529,14 +753,19 @@ float SettingsUI::Measure(const std::wstring& s, IDWriteTextFormat* fmt) const {
   return w;
 }
 
+bool SettingsUI::Grouped(const Item& it) {
+  return it.kind == Kind::Toggle || it.kind == Kind::Choice || it.kind == Kind::Slider || it.kind == Kind::Swatches ||
+         it.kind == Kind::Button || it.kind == Kind::Info || it.kind == Kind::Form;
+}
+
 void SettingsUI::Layout() {
   if (pages_.empty() || !bodyFmt_) return;
   const float body = kBodySize * ts_, smallSz = kSmallSize * ts_;
   navW_ = std::round(200 + 50 * ts_);
   navItemH_ = std::round(std::max(40.0f, body * 2.6f));
   navTop_ = std::round(kAppSize * ts_ * 1.6f + 44);
-  itemsTop_ = std::round(20 + kTitleSize * ts_ * 1.6f + 16);
   const float lineBody = std::round(body * 1.55f), lineSmall = std::round(smallSz * 1.5f);
+  itemsTop_ = std::round(20 + kTitleSize * ts_ * 1.6f + (pages_[page_].subtitle.empty() ? 0 : lineSmall + 4) + 18);
   const float cardPlain = std::max(52.0f, lineBody + 28), cardDesc = std::max(68.0f, lineBody + lineSmall + 26);
   const float controlH = std::max(32.0f, std::round(body * 2.1f));
 
@@ -546,11 +775,13 @@ void SettingsUI::Layout() {
   for (size_t i = 0; i < items.size(); ++i) {
     Item& it = items[i];
     if (it.kind == Kind::Header) {
-      const float top = i == 0 ? y : y + 16;
+      const float top = i == 0 ? y : y + 14;
       it.card = {x0, top, x1, top + std::round(kHeaderSize * ts_ * 1.8f)};
-      y = it.card.bottom + 4;
+      y = it.card.bottom + 2;
       continue;
     }
+    // Cards that follow each other form one group: no gap between them.
+    if (i > 0 && Grouped(it) && Grouped(items[i - 1])) y -= kCardGap;
     float h = it.desc.empty() ? cardPlain : cardDesc;
     // Long descriptions wrap (the quick start page has whole sentences).
     if (it.kind == Kind::Info) h = 26 + lineBody + MeasureWrapped(it.desc, wrapFmt_, (x1 - 20) - (x0 + 20));
@@ -558,21 +789,15 @@ void SettingsUI::Layout() {
     if (it.kind == Kind::Search) h = controlH + 28;
     if (it.kind == Kind::Help) h = 14 + lineBody + 6 + MeasureWrapped(it.desc, wrapFmt_, (x1 - 20) - (x0 + 20)) + 16;
     if (it.kind == Kind::Preview) {
-      CandidateWindow::Style st;
-      st.horizontal = s_.layout == 1;
-      st.showReading = s_.showReading;
-      st.groups = s_.groups;
-      st.markers = s_.markers;
-      st.theme = s_.theme == 1 ? CandidateWindow::Theme::Light
-                 : s_.theme == 2 ? CandidateWindow::Theme::Dark
-                                 : CandidateWindow::Theme::Auto;
+      CandidateWindow::Style st = CandidateStyle(s_);
+      st.zoom = false;
       sample_->SetStyle(st);
       sample_->SetFontSize(s_.fontSize);
       float sw = 0, sh = 0;
-      sample_->DrawSample(nullptr, SampleList(), 0, 0, &sw, &sh);
+      sample_->DrawSample(nullptr, SampleList(s_), 0, 0, &sw, &sh);
       const float avail = (x1 - x0) - 48;
       const float scale = sw > avail && sw > 0 ? avail / sw : 1.0f;
-      h = sh * scale + lineBody + 40;  // a caption above the sample
+      h = sh * scale + lineBody + 40 + 32;  // a caption, then the sample on a backdrop
     }
     it.card = {x0, y, x1, y + h};
     const float cy = y + h / 2;
@@ -580,6 +805,17 @@ void SettingsUI::Layout() {
       case Kind::Toggle:
         it.control = {x1 - 20 - kToggleW, cy - kToggleH / 2, x1 - 20, cy + kToggleH / 2};
         break;
+      case Kind::Slider: {
+        const float sw = std::min(300.0f * ts_, (x1 - x0) * 0.38f);
+        it.control = {x1 - 30 - sw, cy - 11, x1 - 30, cy + 11};
+        break;
+      }
+      case Kind::Swatches: {
+        const float d = std::round(24 * std::min(ts_, 1.4f)), gap = 8;
+        const float sw = (d + gap) * static_cast<float>(it.swatches.size()) - gap;
+        it.control = {x1 - 22 - sw, std::round(cy - d / 2), x1 - 22, std::round(cy - d / 2) + d};
+        break;
+      }
       case Kind::Choice: {
         float cw = 200 * ts_;
         for (const auto& o : it.options) cw = std::max(cw, Measure(o, bodyFmt_) + 56);
@@ -664,52 +900,108 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
   const float logo = std::round(24 * std::min(ts_, 1.5f));
   const float appH = std::round(kAppSize * ts_ * 1.6f);
   const float ly = 18 + (appH - logo) / 2;
-  round({20, ly, 20 + logo, ly + logo}, 5, p.accent);
+  round({20, ly, 20 + logo, ly + logo}, 6, p.accent);
   centered(L"注", appFmt_, {20, ly, 20 + logo, ly + logo}, p.onAccent);
-  text(L"Zhuin 注音輸入法", appFmt_, {28 + logo, 18, navW_, 18 + appH}, p.text);
+  text(L"Zhuin 注音輸入法", appFmt_, {30 + logo, 18, navW_, 18 + appH}, p.text);
   for (int i = 0; i < PageCount(); ++i) {
-    const Rect r = {8, navTop_ + navItemH_ * i, navW_ - 8, navTop_ + navItemH_ * i + navItemH_ - 4};
-    if (i == page_) round(r, 5, p.hover, p.selectAlpha);
-    else if (i == hoverNav_) round(r, 5, p.hover, p.hoverAlpha);
-    if (i == page_) round({r.left, (r.top + r.bottom) / 2 - 8, r.left + 3, (r.top + r.bottom) / 2 + 8}, 1.5f, p.accent);
+    const Rect r = {10, navTop_ + navItemH_ * i, navW_ - 10, navTop_ + navItemH_ * i + navItemH_ - 4};
+    const bool cur = i == page_;
+    // The current page: tinted with the accent, a short bar and an accent icon.
+    if (!cur && i == hoverNav_) round(r, 6, p.hover, p.hoverAlpha);
+    if (cur) {  // the highlight, gliding from the previous page's entry
+      const float top = NavHighlightTop();
+      const Rect hr = {r.left, top, r.right, top + navItemH_ - 4};
+      round(hr, 6, p.highContrast ? p.hover : p.accent, p.highContrast ? p.selectAlpha : (Dark() ? 0.18f : 0.12f));
+      round({hr.left, (hr.top + hr.bottom) / 2 - 9, hr.left + 3, (hr.top + hr.bottom) / 2 + 9}, 1.5f, p.accent);
+    }
     const float iw = kIconSize * ts_ + 8;
-    text(pages_[i].icon, iconFmt_, {r.left + 10, r.top, r.left + 10 + iw, r.bottom}, p.text);
-    text(pages_[i].name, bodyFmt_, {r.left + 20 + iw, r.top, r.right - 8, r.bottom}, p.text);
-    if (focused == -1 - i) outline(r, 6, p.text, 1, 2);
+    text(pages_[i].icon, iconFmt_, {r.left + 12, r.top, r.left + 12 + iw, r.bottom}, cur && !p.highContrast ? p.accent : p.text);
+    text(pages_[i].name, cur ? headerFmt_ : bodyFmt_, {r.left + 22 + iw, r.top, r.right - 8, r.bottom}, p.text);
+    if (focused == -1 - i) outline(r, 7, p.text, 1, 2);
   }
 
   // ---- page
   rt->PushAxisAlignedClip(D2D1::RectF(navW_, 0, w_, h_), D2D1_ANTIALIAS_MODE_ALIASED);
   D2D1_MATRIX_3X2_F base;
   rt->GetTransform(&base);
-  rt->SetTransform(D2D1::Matrix3x2F::Translation(0, -scroll_) * base);
+  // A new page: its content fades in while sliding up a little.
+  const float pageIn = EaseOut(Progress(pageStart_, kPageMs));
+  ID2D1Layer* fade = nullptr;
+  if (pageIn < 1 && SUCCEEDED(rt->CreateLayer(nullptr, &fade)))
+    rt->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1::IdentityMatrix(), pageIn),
+                  fade);
+  rt->SetTransform(D2D1::Matrix3x2F::Translation(0, -scroll_ + 18 * (1 - pageIn)) * base);
   const float x0 = navW_ + kMarginL;
-  text(pages_[page_].name, titleFmt_, {x0, 20, w_ - kMarginR, 20 + std::round(kTitleSize * ts_ * 1.6f)}, p.text);
+  const float titleH = std::round(kTitleSize * ts_ * 1.6f);
+  text(pages_[page_].name, titleFmt_, {x0, 20, w_ - kMarginR, 20 + titleH}, p.text);
+  if (!pages_[page_].subtitle.empty())
+    text(pages_[page_].subtitle, smallFmt_, {x0 + 1, 20 + titleH, w_ - kMarginR, 20 + titleH + lineSmall}, p.sub);
   const auto& items = pages_[page_].items;
+  // Groups of cards: one rounded panel, a thin line between the cards.
+  for (size_t i = 0; i < items.size(); ++i) {
+    if (!Grouped(items[i]) || (i > 0 && Grouped(items[i - 1]))) continue;
+    size_t j = i;
+    while (j + 1 < items.size() && Grouped(items[j + 1])) ++j;
+    const Rect g = {items[i].card.left, items[i].card.top, items[i].card.right, items[j].card.bottom};
+    if (g.bottom < scroll_ - 10 || g.top > scroll_ + h_ + 10) continue;
+    round(g, kRadius, p.card, p.cardA);
+    outline(g, kRadius, p.cardBorder, p.cardBorderA);
+    for (size_t k = i + 1; k <= j; ++k) {
+      brush->SetColor(Color(p.cardBorder, std::max(p.cardBorderA, 0.5f)));
+      const float ly2 = std::round(items[k].card.top) + 0.5f;
+      rt->DrawLine(D2D1::Point2F(g.left + 18, ly2), D2D1::Point2F(g.right - 18, ly2), brush, 1.0f);
+    }
+  }
   for (size_t i = 0; i < items.size(); ++i) {
     const Item& it = items[i];
     const Rect& c = it.card;
     if (c.bottom < scroll_ - 10 || c.top > scroll_ + h_ + 10) continue;  // off screen
     if (it.kind == Kind::Header) {
-      text(it.title, headerFmt_, c, p.text);
+      text(it.title, headerFmt_, {c.left + 2, c.top, c.right, c.bottom}, p.text);
       continue;
     }
-    round(c, 6, p.card, p.cardA);
-    outline(c, 6, p.cardBorder, p.cardBorderA);
+    if (!Grouped(it)) {
+      round(c, kRadius, p.card, p.cardA);
+      outline(c, kRadius, p.cardBorder, p.cardBorderA);
+    }
     const bool clickableCard = it.kind == Kind::Toggle || it.kind == Kind::Choice;
-    if (clickableCard && static_cast<int>(i) == hoverItem_) round(c, 6, p.hover, p.hoverAlpha * 0.7f);
-    const float tx = c.left + 20, tr = (it.control.right > 0 && it.kind != Kind::Form ? it.control.left : c.right) - 16;
+    if (clickableCard && static_cast<int>(i) == hoverItem_)
+      round({c.left + 3, c.top + 3, c.right - 3, c.bottom - 3}, kRadius - 2, p.hover, p.hoverAlpha);
+    const float tx = c.left + 20;
+    float tr = (it.control.right > 0 && it.kind != Kind::Form ? it.control.left : c.right) - 16;
+    // Clear of the label left of the control: 開啟／關閉 of a switch, a slider's value.
+    if (it.kind == Kind::Toggle) tr -= Measure(L"開啟", bodyFmt_) + 16;
+    if (it.kind == Kind::Slider && it.get) tr -= Measure(std::to_wstring(it.max) + it.unit, bodyFmt_) + 18;
+    if (it.kind == Kind::Swatches) tr -= Measure(L"和候選字視窗相同", smallFmt_) + 16;
     if (it.kind == Kind::Preview) {
       text(L"預覽", headerFmt_, {tx, c.top + 10, c.right - 20, c.top + 10 + lineBody}, p.text);
       float sw = 0, sh = 0;
-      sample_->DrawSample(nullptr, SampleList(), 0, 0, &sw, &sh);
+      sample_->DrawSample(nullptr, SampleList(s_), 0, 0, &sw, &sh);
       const float avail = (c.right - c.left) - 48;
       const float scale = sw > avail && sw > 0 ? avail / sw : 1.0f;
+      // A backdrop like a desktop behind the window: the accent fading into the card.
+      const Rect desk = {c.left + 12, c.top + 16 + lineBody, c.right - 12, c.bottom - 12};
+      ID2D1GradientStopCollection* stops = nullptr;
+      const D2D1_GRADIENT_STOP gs[2] = {{0.0f, Color(p.accent, p.highContrast ? 0.0f : 0.22f)},
+                                        {1.0f, Color(p.accent, p.highContrast ? 0.0f : 0.04f)}};
+      ID2D1LinearGradientBrush* grad = nullptr;
+      if (SUCCEEDED(rt->CreateGradientStopCollection(gs, 2, &stops)) &&
+          SUCCEEDED(rt->CreateLinearGradientBrush(
+              D2D1::LinearGradientBrushProperties(D2D1::Point2F(desk.left, desk.top), D2D1::Point2F(desk.right, desk.bottom)),
+              stops, &grad))) {
+        rt->FillRoundedRectangle(D2D1::RoundedRect(R(desk), kRadius - 2, kRadius - 2), grad);
+      }
+      if (grad) grad->Release();
+      if (stops) stops->Release();
+      // The sample, centred on the backdrop, with a soft shadow.
+      const float ox = std::round(desk.left + ((desk.right - desk.left) - sw * scale) / 2);
+      const float oy = std::round(desk.top + 16);
+      for (int k = 3; k >= 1; --k)
+        round({ox - k, oy - k + 3, ox + sw * scale + k, oy + sh * scale + k + 3}, 8.0f + k, RGB(0, 0, 0), 0.05f);
       D2D1_MATRIX_3X2_F cur;
       rt->GetTransform(&cur);
-      rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
-                       D2D1::Matrix3x2F::Translation(c.left + 24, c.top + 20 + lineBody) * cur);
-      sample_->DrawSample(rt, SampleList(), 0, 0, nullptr, nullptr);
+      rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(ox, oy) * cur);
+      sample_->DrawSample(rt, SampleList(s_), 0, 0, nullptr, nullptr);
       rt->SetTransform(cur);
       continue;
     }
@@ -757,7 +1049,16 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
         const float lw = Measure(on ? L"開啟" : L"關閉", bodyFmt_);
         text(on ? L"開啟" : L"關閉", bodyFmt_, {k.left - 12 - lw - 4, k.top - 8, k.left - 12, k.bottom + 8}, p.text);
         const float cy = (k.top + k.bottom) / 2;
-        if (on) {
+        const float move = static_cast<int>(i) == toggleItem_ ? EaseOut(Progress(toggleStart_, kToggleMs)) : 1.0f;
+        if (move < 1) {  // sliding: the track fills in, the knob moves across
+          const float t = on ? move : 1 - move;
+          round(k, kToggleH / 2, p.accent, t);
+          outline(k, kToggleH / 2, p.sub, 1 - t);
+          const COLORREF knob = Mix(p.sub, p.onAccent, t);
+          brush->SetColor(Color(knob));
+          const float kx = (k.left + 10) + ((k.right - 10) - (k.left + 10)) * t;
+          rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 5.0f + t, 5.0f + t), brush);
+        } else if (on) {
           round(k, kToggleH / 2, p.accent);
           brush->SetColor(Color(p.onAccent));
           rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(k.right - 10, cy), hot ? 7.0f : 6.0f, hot ? 7.0f : 6.0f), brush);
@@ -766,6 +1067,73 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
           outline(k, kToggleH / 2, p.sub);
           brush->SetColor(Color(p.sub));
           rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(k.left + 10, cy), hot ? 6.0f : 5.0f, hot ? 6.0f : 5.0f), brush);
+        }
+        break;
+      }
+      case Kind::Slider: {
+        const int v = it.get ? it.get(s_) : it.min;
+        const float t = it.max > it.min ? std::clamp(static_cast<float>(v - it.min) / (it.max - it.min), 0.0f, 1.0f) : 0.0f;
+        const float cy = (k.top + k.bottom) / 2, x = k.left + (k.right - k.left) * t;
+        // the value, right-aligned before the track
+        const std::wstring label = std::to_wstring(v) + it.unit;
+        bodyFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+        text(label, bodyFmt_, {k.left - 120 * ts_, k.top - 8, k.left - 18, k.bottom + 8}, p.text);
+        bodyFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        round({k.left, cy - 2, k.right, cy + 2}, 2, p.sub, 0.35f);
+        round({k.left, cy - 2, x, cy + 2}, 2, p.accent);
+        // step marks for short scales
+        const int steps = it.step > 0 ? (it.max - it.min) / it.step : 0;
+        if (steps > 0 && steps <= 16) {
+          for (int s2 = 0; s2 <= steps; ++s2) {
+            const float mx = k.left + (k.right - k.left) * s2 / steps;
+            round({mx - 0.75f, cy + 7, mx + 0.75f, cy + 11}, 0.75f, p.sub, 0.5f);
+          }
+        }
+        const bool dragging = dragItem_ == static_cast<int>(i);
+        brush->SetColor(Color(p.control));
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cy), 10, 10), brush);
+        brush->SetColor(Color(p.controlBorder, std::max(p.controlBorderA, 0.6f)));
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(x, cy), 10, 10), brush, 1.0f);
+        brush->SetColor(Color(p.accent));
+        const float r2 = dragging ? 5.0f : hot ? 7.0f : 6.0f;
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x, cy), r2, r2), brush);
+        break;
+      }
+      case Kind::Swatches: {
+        const int sel = it.get ? it.get(s_) : -1;
+        const float d = k.bottom - k.top, gap = 8;
+        for (size_t j = 0; j < it.swatches.size(); ++j) {
+          const int code = it.swatches[j];
+          const float cx = k.left + (d + gap) * static_cast<float>(j) + d / 2, cy = (k.top + k.bottom) / 2;
+          const COLORREF sc = SwatchColor(it, code);
+          const bool chosen = static_cast<int>(j) == sel, over = hot && hoverSwatch_ == static_cast<int>(j);
+          const float r0 = d / 2 - (chosen ? 3.0f : over ? 0.5f : 1.5f);
+          brush->SetColor(Color(sc));
+          rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r0, r0), brush);
+          brush->SetColor(Color(p.text, 0.15f));
+          rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r0, r0), brush, 1.0f);
+          const float l = 0.299f * GetRValue(sc) + 0.587f * GetGValue(sc) + 0.114f * GetBValue(sc);
+          const COLORREF mark = l > 150 ? RGB(0, 0, 0) : RGB(255, 255, 255);
+          if (code == kSwatchCustom) {  // a plus: pick any colour
+            brush->SetColor(Color(mark, 0.9f));
+            rt->DrawLine(D2D1::Point2F(cx - 4, cy), D2D1::Point2F(cx + 4, cy), brush, 1.6f);
+            rt->DrawLine(D2D1::Point2F(cx, cy - 4), D2D1::Point2F(cx, cy + 4), brush, 1.6f);
+          } else if (code == kSwatchSame) {  // the candidate window's colour: a link
+            text(L"\xE71B", iconSmallFmt_, {cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2}, mark);
+          } else if (code == kSwatchWindows) {  // Windows' own accent: a small dot
+            brush->SetColor(Color(mark, 0.85f));
+            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.5f, 2.5f), brush);
+          }
+          if (chosen) {  // a ring around the chosen colour
+            brush->SetColor(Color(p.text));
+            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), d / 2 + 0.5f, d / 2 + 0.5f), brush, 2.0f);
+          }
+        }
+        // the chosen colour's name, before the swatches
+        if (sel >= 0 && sel < static_cast<int>(it.swatches.size())) {
+          smallFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+          text(SwatchName(it.swatches[sel]), smallFmt_, {k.left - 160 * ts_, k.top - 6, k.left - 12, k.bottom + 6}, p.sub);
+          smallFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
         }
         break;
       }
@@ -804,6 +1172,10 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
     }
   }
   rt->SetTransform(base);
+  if (fade) {
+    rt->PopLayer();
+    fade->Release();
+  }
   rt->PopAxisAlignedClip();
 
   // ---- scroll bar
@@ -816,8 +1188,54 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
   brush->Release();
 }
 
+bool SettingsUI::SliderAt(int index, float x) {
+  auto& items = pages_[page_].items;
+  if (index < 0 || index >= static_cast<int>(items.size()) || items[index].kind != Kind::Slider) return false;
+  Item& it = items[index];
+  const Rect& k = it.control;
+  const float t = k.right > k.left ? std::clamp((x - k.left) / (k.right - k.left), 0.0f, 1.0f) : 0.0f;
+  const int step = std::max(1, it.step);
+  const int v = std::clamp(it.min + static_cast<int>(std::lround(t * (it.max - it.min) / step)) * step, it.min, it.max);
+  if (!it.get || !it.set || it.get(s_) == v) return false;
+  it.set(s_, v);
+  // The preview above may grow or shrink (font size): scroll so the slider stays under the mouse.
+  const float before = it.control.top;
+  Layout();
+  scroll_ += pages_[page_].items[index].control.top - before;
+  ClampScroll();
+  return true;
+}
+
+bool SettingsUI::StepSlider(int index, int dir) {
+  auto& items = pages_[page_].items;
+  if (index < 0 || index >= static_cast<int>(items.size()) || items[index].kind != Kind::Slider) return false;
+  Item& it = items[index];
+  if (!it.get || !it.set) return false;
+  const int v = std::clamp(it.get(s_) + dir * std::max(1, it.step), it.min, it.max);
+  if (v == it.get(s_)) return false;
+  it.set(s_, v);
+  const float before = it.control.top;
+  Layout();
+  scroll_ += pages_[page_].items[index].control.top - before;  // the slider keeps its place
+  ClampScroll();
+  return true;
+}
+
+bool SettingsUI::MouseDown(float x, float y) {
+  keyboardFocus_ = false;
+  MouseMove(x, y);
+  if (hoverItem_ < 0 || pages_[page_].items[hoverItem_].kind != Kind::Slider) return false;
+  dragItem_ = hoverItem_;
+  SliderAt(dragItem_, x);
+  return true;
+}
+
 bool SettingsUI::MouseMove(float x, float y) {
-  int nav = -1, item = -1;
+  if (dragItem_ >= 0) {  // dragging a slider: the thumb follows the mouse
+    SliderAt(dragItem_, x);
+    return true;
+  }
+  int nav = -1, item = -1, swatch = -1;
   if (x < navW_) {
     const int i = static_cast<int>((y - navTop_) / navItemH_);
     if (y >= navTop_ && i >= 0 && i < PageCount()) nav = i;
@@ -830,12 +1248,26 @@ bool SettingsUI::MouseMove(float x, float y) {
           it.kind == Kind::Help)
         continue;
       const bool onControl = it.kind == Kind::Button || it.kind == Kind::Form;
+      if (it.kind == Kind::Slider) {
+        const Rect& k = it.control;
+        if (x >= k.left - 12 && x < k.right + 12 && cy >= k.top - 8 && cy < k.bottom + 8) item = static_cast<int>(i);
+        continue;
+      }
+      if (it.kind == Kind::Swatches) {
+        const int sw = SwatchAt(it, x, cy);
+        if (sw >= 0) {
+          item = static_cast<int>(i);
+          swatch = sw;
+        }
+        continue;
+      }
       if (onControl ? it.control.Contains(x, cy) : it.card.Contains(x, cy)) item = static_cast<int>(i);
     }
   }
-  if (nav == hoverNav_ && item == hoverItem_) return false;
+  if (nav == hoverNav_ && item == hoverItem_ && swatch == hoverSwatch_) return false;
   hoverNav_ = nav;
   hoverItem_ = item;
+  hoverSwatch_ = swatch;
   return true;
 }
 
@@ -853,6 +1285,11 @@ bool SettingsUI::Wheel(int delta) {
 }
 
 SettingsUI::Action SettingsUI::Click(float x, float y) {
+  if (dragItem_ >= 0) {  // a slider was dragged: save the value it ended at
+    dragItem_ = -1;
+    MouseMove(x, y);
+    return Action::Changed;
+  }
   keyboardFocus_ = false;
   MouseMove(x, y);
   if (hoverNav_ >= 0) {
@@ -862,6 +1299,7 @@ SettingsUI::Action SettingsUI::Click(float x, float y) {
     }
     return Action::None;
   }
+  if (hoverItem_ >= 0 && pages_[page_].items[hoverItem_].kind == Kind::Swatches) return PickSwatch(hoverItem_, hoverSwatch_);
   return hoverItem_ >= 0 ? Activate(hoverItem_) : Action::None;
 }
 
@@ -873,8 +1311,14 @@ SettingsUI::Action SettingsUI::Activate(int index) {
   switch (it.kind) {
     case Kind::Toggle:
       s_.*(it.flag) = !(s_.*(it.flag));
+      if (AnimationsOn()) {  // the knob slides over
+        toggleItem_ = index;
+        toggleStart_ = NowMs();
+      }
       Layout();
       return Action::Changed;
+    case Kind::Swatches:  // Enter on the custom colour opens the colour dialog
+      return it.get ? PickSwatch(index, it.get(s_)) : Action::None;
     case Kind::Choice:
       choiceItem_ = index;
       return Action::Choose;
@@ -913,7 +1357,8 @@ void SettingsUI::SetChoice(int index) {
 }
 
 bool SettingsUI::ItemFocusable(const Item& it) const {
-  return it.kind == Kind::Toggle || it.kind == Kind::Choice || it.kind == Kind::Button || it.kind == Kind::Form;
+  return it.kind == Kind::Toggle || it.kind == Kind::Choice || it.kind == Kind::Slider || it.kind == Kind::Swatches ||
+         it.kind == Kind::Button || it.kind == Kind::Form;
 }
 
 std::vector<int> SettingsUI::Focusables() const {
@@ -963,6 +1408,20 @@ SettingsUI::Action SettingsUI::Key(WPARAM vk, bool shift) {
       }
       return Action::None;
     }
+    case VK_LEFT:
+    case VK_RIGHT:
+      if (cur >= 0 && StepSlider(cur, vk == VK_RIGHT ? 1 : -1)) return Action::Changed;
+      if (cur >= 0 && pages_[page_].items[cur].kind == Kind::Swatches) {
+        Item& it = pages_[page_].items[cur];
+        const int n2 = static_cast<int>(it.swatches.size());
+        const int next = std::clamp((it.get ? it.get(s_) : 0) + (vk == VK_RIGHT ? 1 : -1), 0, n2 - 1);
+        if (it.swatches[next] != kSwatchCustom && it.set && next != it.get(s_)) {  // (Enter picks a custom colour)
+          it.set(s_, next);
+          Layout();
+          return Action::Changed;
+        }
+      }
+      return Action::None;
     case VK_SPACE:
     case VK_RETURN:
       if (cur < 0) {

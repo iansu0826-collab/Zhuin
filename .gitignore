@@ -8,3 +8,4 @@ __pycache__/
 /zhuin-model.zip
 /Zhuin-*.msi
 /tools/newword/target/
+/build/

@@ -1,5 +1,6 @@
 #include "settings.h"
 #include "trace.h"
+#include <algorithm>
 #include <shlobj.h>
 #include <aclapi.h>
 #include <sddl.h>
@@ -134,6 +135,21 @@ ZhuinSettings LoadSettings() {
   s.markers = GetInt(L"Markers", 1, path) != 0;
   s.zoom = GetInt(L"Zoom", 1, path) != 0;
   s.mica = GetInt(L"Mica", 1, path) != 0;
+  s.uiPalette = std::clamp(GetInt(L"UiPalette", 0, path), 0, 4);
+  s.uiAccent = std::clamp(GetInt(L"UiAccent", 0, path), 0, 8);
+  s.uiAccentCustom = static_cast<COLORREF>(GetInt(L"UiAccentCustom", static_cast<int>(s.uiAccentCustom), path)) & 0xFFFFFF;
+  s.uiAccentShade = std::clamp(GetInt(L"UiAccentShade", 0, path), -50, 50);
+  s.density = std::clamp(GetInt(L"Density", 0, path), 0, 2);
+  s.palette = std::clamp(GetInt(L"Palette", 0, path), 0, 3);
+  s.accent = std::clamp(GetInt(L"Accent", 0, path), 0, 7);
+  s.accentCustom = static_cast<COLORREF>(GetInt(L"AccentCustom", static_cast<int>(s.accentCustom), path)) & 0xFFFFFF;
+  s.accentShade = std::clamp(GetInt(L"AccentShade", 0, path), -50, 50);
+  s.acrylic = GetInt(L"Acrylic", 1, path) != 0;
+  s.opacity = std::clamp(GetInt(L"Opacity", 80, path), 30, 100);
+  s.animations = GetInt(L"Animations", 1, path) != 0;
+  s.candFont = std::clamp(GetInt(L"CandFont", 0, path), 0, 2);
+  s.readFont = std::clamp(GetInt(L"ReadFont", 0, path), 0, 2);
+  s.emojiUnnumbered = GetInt(L"EmojiUnnumbered", 1, path) != 0;
   s.resetPicks = GetInt(L"ResetPicks", 0, path);
   s.resetSentences = GetInt(L"ResetSentences", 0, path);
   if (s.perPage < 3) s.perPage = 3;
@@ -141,6 +157,39 @@ ZhuinSettings LoadSettings() {
   if (s.fontSize < 10) s.fontSize = 10;
   if (s.fontSize > 36) s.fontSize = 36;
   return s;
+}
+
+const wchar_t* const kFontChoices[3] = {L"Microsoft JhengHei UI", L"PMingLiU", L"DFKai-SB"};
+const COLORREF kAccentChoices[7] = {CLR_INVALID,      RGB(0, 103, 192), RGB(3, 131, 135), RGB(16, 124, 16),
+                                    RGB(202, 80, 16), RGB(196, 43, 28), RGB(135, 100, 184)};
+
+COLORREF ShadeColor(COLORREF c, int shade) {
+  if (c == CLR_INVALID || shade == 0) return c;
+  const float t = std::clamp(shade, -100, 100) / 100.0f;
+  const int target = t > 0 ? 255 : 0;
+  const float k = t > 0 ? t : -t;
+  auto m = [&](int x) { return static_cast<BYTE>(x + (target - x) * k + 0.5f); };
+  return RGB(m(GetRValue(c)), m(GetGValue(c)), m(GetBValue(c)));
+}
+
+CandidateWindow::Style CandidateStyle(const ZhuinSettings& s) {
+  CandidateWindow::Style st;
+  st.horizontal = s.layout == 1;
+  st.showReading = s.showReading;
+  st.groups = s.groups;
+  st.markers = s.markers;
+  st.zoom = s.zoom;
+  st.theme = s.theme == 1 ? CandidateWindow::Theme::Light : s.theme == 2 ? CandidateWindow::Theme::Dark : CandidateWindow::Theme::Auto;
+  st.density = s.density;
+  st.palette = s.palette;
+  st.accent = s.accent == 7 ? s.accentCustom : kAccentChoices[std::clamp(s.accent, 0, 6)];
+  st.accentShade = s.accentShade;
+  st.acrylic = s.acrylic;
+  st.opacity = s.opacity;
+  st.animations = s.animations;
+  st.font = kFontChoices[std::clamp(s.candFont, 0, 2)];
+  st.readingFont = kFontChoices[std::clamp(s.readFont, 0, 2)];
+  return st;
 }
 
 bool SaveSettings(const ZhuinSettings& s) {
@@ -183,6 +232,21 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"Markers", s.markers);
   putInt(L"Zoom", s.zoom);
   putInt(L"Mica", s.mica);
+  putInt(L"UiPalette", s.uiPalette);
+  putInt(L"UiAccent", s.uiAccent);
+  putInt(L"UiAccentCustom", static_cast<int>(s.uiAccentCustom));
+  putInt(L"UiAccentShade", s.uiAccentShade);
+  putInt(L"Density", s.density);
+  putInt(L"Palette", s.palette);
+  putInt(L"Accent", s.accent);
+  putInt(L"AccentCustom", static_cast<int>(s.accentCustom));
+  putInt(L"AccentShade", s.accentShade);
+  putInt(L"Acrylic", s.acrylic);
+  putInt(L"Opacity", s.opacity);
+  putInt(L"Animations", s.animations);
+  putInt(L"CandFont", s.candFont);
+  putInt(L"ReadFont", s.readFont);
+  putInt(L"EmojiUnnumbered", s.emojiUnnumbered);
   putInt(L"ResetPicks", s.resetPicks);
   putInt(L"ResetSentences", s.resetSentences);
   return ok;
