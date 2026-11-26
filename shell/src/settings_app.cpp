@@ -11,6 +11,8 @@
 #include <tlhelp32.h>
 #include <shobjidl.h>
 #include <d2d1.h>
+#include <msctf.h>
+#include <richedit.h>
 
 #include <algorithm>
 #include <cmath>
@@ -21,6 +23,7 @@
 
 #include "settings.h"
 #include "settings_ui.h"
+#include "tour_ui.h"
 
 HINSTANCE g_hInst = nullptr;  // used by the candidate window code (preview)
 
@@ -34,6 +37,11 @@ namespace {
 
 // The TSF profile as Windows' keyboard-list functions name it: language:{CLSID}{profile}.
 const wchar_t kProfile[] = L"0404:{6365A6CA-0250-43D3-9E36-62347A588B14}{E142AC08-0AB5-47D3-A1E5-B3628A7EA897}";
+const CLSID kClsidZhuin = {0x6365A6CA, 0x0250, 0x43D3, {0x9E, 0x36, 0x62, 0x34, 0x7A, 0x58, 0x8B, 0x14}};
+const GUID kGuidZhuinProfile = {0xE142AC08, 0x0AB5, 0x47D3, {0xA1, 0xE5, 0xB3, 0x62, 0x8A, 0x7E, 0xA8, 0x97}};
+const CLSID kClsidTfProfiles = {0x33C53A50, 0xF456, 0x4884, {0xB0, 0x49, 0x85, 0xFD, 0x64, 0x3E, 0xCF, 0xED}};
+const IID kIidTfProfileMgr = {0x71C6E74C, 0x0F28, 0x11D8, {0xA8, 0x2A, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C}};
+const GUID kGuidCatKeyboard = {0x34745C63, 0xB2F0, 0x4784, {0x8B, 0x67, 0x5E, 0x12, 0xC8, 0x70, 0x1A, 0x31}};
 
 // InstallLayoutOrTip / SetDefaultLayoutOrTip from input.dll (documented, but not in the SDK headers).
 bool CallInputDll(const char* name, DWORD flags) {
@@ -52,6 +60,44 @@ bool AddToKeyboards() { return CallInputDll("InstallLayoutOrTip", 0); }
 bool RemoveFromKeyboards() { return CallInputDll("InstallLayoutOrTip", kIlotUninstall); }
 // Make Zhuin the default input method (the "override for default input method" setting).
 bool MakeDefault() { return AddToKeyboards() && CallInputDll("SetDefaultLayoutOrTip", 0); }
+
+bool IsZhuinActive() {
+  ITfInputProcessorProfileMgr* mgr = nullptr;
+  if (FAILED(CoCreateInstance(kClsidTfProfiles, nullptr, CLSCTX_INPROC_SERVER, kIidTfProfileMgr,
+                              reinterpret_cast<void**>(&mgr))) ||
+      !mgr)
+    return false;
+  TF_INPUTPROCESSORPROFILE prof = {};
+  bool active = false;
+  if (SUCCEEDED(mgr->GetActiveProfile(kGuidCatKeyboard, &prof))) {
+    active = prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR && IsEqualCLSID(prof.clsid, kClsidZhuin) &&
+             IsEqualGUID(prof.guidProfile, kGuidZhuinProfile);
+  }
+  mgr->Release();
+  return active;
+}
+
+bool ActivateZhuinProfile() {
+  AddToKeyboards();
+  ITfInputProcessorProfileMgr* mgr = nullptr;
+  if (FAILED(CoCreateInstance(kClsidTfProfiles, nullptr, CLSCTX_INPROC_SERVER, kIidTfProfileMgr,
+                              reinterpret_cast<void**>(&mgr))) ||
+      !mgr)
+    return false;
+  // TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE (0x2) allows switching from English US directly to zh-TW Zhuin.
+  const HRESULT hr = mgr->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, 0x0404, kClsidZhuin, kGuidZhuinProfile, nullptr, 0x2);
+  mgr->Release();
+  return SUCCEEDED(hr);
+}
+
+void MarkWindowPrivate(HWND hwnd) {
+  HMODULE m = LoadLibraryExW(L"msctf.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!m) return;
+  using Fn = HRESULT(WINAPI*)(HWND, int);
+  auto fn = reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(m, "SetInputScope")));
+  if (fn) fn(hwnd, 61 /* IS_PRIVATE */);
+  FreeLibrary(m);
+}
 
 // Uninstalls the MSI package (found by its UpgradeCode) after asking. Learned words in
 // %APPDATA%\Zhuin are left in place.
@@ -602,8 +648,8 @@ UINT WindowDpi(HWND hwnd) {
 }
 
 // Title bar and pop-up menus follow the theme in use (Windows 10 1809+; ignored elsewhere).
-void ApplyTheme(HWND hwnd) {
-  const BOOL dark = g_ui->Dark() ? TRUE : FALSE;
+void ApplyWindowTheme(HWND hwnd, bool isDark) {
+  const BOOL dark = isDark ? TRUE : FALSE;
   using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
   static SetAttr setAttr = reinterpret_cast<SetAttr>(
       reinterpret_cast<void*>(GetProcAddress(LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), "DwmSetWindowAttribute")));
@@ -623,6 +669,8 @@ void ApplyTheme(HWND hwnd) {
   }
 }
 
+void ApplyTheme(HWND hwnd) { ApplyWindowTheme(hwnd, g_ui->Dark()); }
+
 DWORD WindowsBuild() {
   OSVERSIONINFOW os = {sizeof(os), 0, 0, 0, 0, {}};
   using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
@@ -631,7 +679,7 @@ DWORD WindowsBuild() {
 }
 
 // Mica (Windows 11 22H2+): the system backdrop shows through a transparent client area.
-void ApplyBackdrop(HWND hwnd) {
+bool ApplyWindowBackdrop(HWND hwnd, bool wantMica, bool* micaFlag, ID2D1HwndRenderTarget** rt) {
   HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   struct Margins {
     int left, right, top, bottom;
@@ -640,8 +688,7 @@ void ApplyBackdrop(HWND hwnd) {
   using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
   auto extend = reinterpret_cast<Extend>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmExtendFrameIntoClientArea")));
   auto setAttr = reinterpret_cast<SetAttr>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
-  // Mica tints with the Windows colours: not under a fixed palette (paper, deep sea, vivid).
-  bool want = g_ui->Settings().mica && !g_ui->UsesPreset() && WindowsBuild() >= 22621 && extend && setAttr;
+  bool want = wantMica && WindowsBuild() >= 22621 && extend && setAttr;
   if (want) {
     const Margins all = {-1, -1, -1, -1};
     const int mainWindow = 2;  // DWMSBT_MAINWINDOW
@@ -653,11 +700,17 @@ void ApplyBackdrop(HWND hwnd) {
     extend(hwnd, &none);
     setAttr(hwnd, 38, &noBackdrop, sizeof(int));
   }
-  if (want != g_mica && g_rt) {  // the render target's alpha mode depends on it
-    g_rt->Release();
-    g_rt = nullptr;
+  if (want != *micaFlag && *rt) {  // the render target's alpha mode depends on it
+    (*rt)->Release();
+    *rt = nullptr;
   }
-  g_mica = want;
+  *micaFlag = want;
+  return want;
+}
+
+void ApplyBackdrop(HWND hwnd) {
+  // Mica tints with the Windows colours: not under a fixed palette (paper, deep sea, vivid).
+  const bool want = ApplyWindowBackdrop(hwnd, g_ui->Settings().mica && !g_ui->UsesPreset(), &g_mica, &g_rt);
   g_ui->SetMica(want);
 }
 
@@ -834,6 +887,21 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
     case A::GoWords:
       g_ui->SetPage(g_ui->PageNamed(L"詞彙與學習"));
       break;
+    case A::StartTour: {
+      wchar_t self[MAX_PATH * 2] = {};
+      if (GetModuleFileNameW(nullptr, self, MAX_PATH * 2) > 0) {
+        std::wstring cmd = std::wstring(L"\"") + self + L"\" /tour";
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+        buf.push_back(0);
+        STARTUPINFOW si = {sizeof(si)};
+        PROCESS_INFORMATION pi = {};
+        if (CreateProcessW(self, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+          CloseHandle(pi.hThread);
+          CloseHandle(pi.hProcess);
+        }
+      }
+      break;
+    }
     case A::OpenFolder:
       OpenUserDataFolder();
       break;
@@ -1002,10 +1070,25 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       break;
     case WM_ACTIVATE:
-      if (LOWORD(wp) != WA_INACTIVE && g_ui->RefreshTextScale()) {  // Windows text size changed meanwhile
-        UpdateEditFont();
-        ReloadWordsAndStats();
-        Redraw(hwnd);
+      if (LOWORD(wp) != WA_INACTIVE) {
+        static unsigned long long s_lastStamp = FileStamp(SettingsPath());
+        const unsigned long long stamp = FileStamp(SettingsPath());
+        bool dirty = false;
+        if (stamp != s_lastStamp) {
+          s_lastStamp = stamp;
+          g_ui->Settings() = LoadSettings();
+          ApplyTheme(hwnd);
+          ApplyBackdrop(hwnd);
+          for (HWND e : {g_editWord, g_editReading, g_editSearch})
+            if (e) InvalidateRect(e, nullptr, TRUE);
+          dirty = true;
+        }
+        if (g_ui->RefreshTextScale()) {
+          UpdateEditFont();
+          ReloadWordsAndStats();
+          dirty = true;
+        }
+        if (dirty) Redraw(hwnd);
       }
       break;
     case WM_SIZE:
@@ -1092,6 +1175,471 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
+// ---- Interactive Onboarding Tour Window (/welcome, /tour)
+
+TourUI* g_tour = nullptr;
+ID2D1HwndRenderTarget* g_tourRt = nullptr;
+UINT g_tourDpi = 96;
+bool g_tourTracking = false;
+bool g_tourMica = false;
+bool g_tourOpenSettings = false;
+bool g_tourComposing = false;
+int g_tourLastStep = 0;
+HWND g_tourEdit = nullptr;
+HFONT g_tourPhFont = nullptr;
+HBRUSH g_tourEditBrush = nullptr;
+COLORREF g_tourEditBg = 0;
+RECT g_tourEditRect = {};
+constexpr UINT_PTR kTourAnimTimer = 11;
+constexpr UINT_PTR kTourImeTimer = 12;
+
+float TourDip(int px) { return px * 96.0f / static_cast<float>(g_tourDpi); }
+int TourPx(float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(g_tourDpi) / 96.0f)); }
+
+void TourStylePractice() {
+  if (!g_tourEdit || !g_tour) return;
+  COLORREF bg = 0, fg = 0;
+  g_tour->EditColors(&bg, &fg);
+  SendMessageW(g_tourEdit, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(bg));
+  CHARFORMAT2W cf = {};
+  cf.cbSize = sizeof(cf);
+  cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
+  cf.crTextColor = fg;
+  cf.yHeight = static_cast<LONG>(std::lround(g_tour->BodySize() * 15.0f));  // DIP -> twips
+  wcscpy_s(cf.szFaceName, L"Microsoft JhengHei UI");
+  SendMessageW(g_tourEdit, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&cf));
+  SendMessageW(g_tourEdit, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&cf));
+  if (g_tourPhFont) DeleteObject(g_tourPhFont);
+  g_tourPhFont = CreateFontW(-TourPx(g_tour->BodySize() * 0.94f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft JhengHei UI");
+  InvalidateRect(g_tourEdit, nullptr, TRUE);
+}
+
+void TourPlacePractice() {
+  if (!g_tourEdit || !g_tour) return;
+  TourUI::Rect box;
+  if (!g_tour->PracticeRect(&box)) {
+    if (IsWindowVisible(g_tourEdit)) ShowWindow(g_tourEdit, SW_HIDE);
+    return;
+  }
+  const int padX = TourPx(12.0f), padY = TourPx(8.0f);
+  const RECT r = {TourPx(box.left) + padX, TourPx(box.top) + padY, TourPx(box.right) - padX, TourPx(box.bottom) - padY - TourPx(3.0f)};
+  if (!EqualRect(&r, &g_tourEditRect) || !IsWindowVisible(g_tourEdit)) {
+    g_tourEditRect = r;
+    SetWindowPos(g_tourEdit, nullptr, r.left, r.top, std::max(10, static_cast<int>(r.right - r.left)),
+                 std::max(10, static_cast<int>(r.bottom - r.top)), SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  }
+}
+
+void TourApplyAppearance(HWND hwnd) {
+  ApplyWindowTheme(hwnd, g_tour->Dark());
+  const bool want = ApplyWindowBackdrop(hwnd, g_tour->Settings().mica && !g_tour->UsesPreset(), &g_tourMica, &g_tourRt);
+  g_tour->SetMica(want);
+  TourStylePractice();
+}
+
+void TourRedraw(HWND hwnd) {
+  if (g_tour->Step() != g_tourLastStep) {
+    g_tourLastStep = g_tour->Step();
+    g_tourComposing = false;
+    if (g_tourEdit) SetWindowTextW(g_tourEdit, L"");
+  }
+  TourPlacePractice();
+  InvalidateRect(hwnd, nullptr, FALSE);
+  if (g_tour->Animating()) SetTimer(hwnd, kTourAnimTimer, 15, nullptr);
+}
+
+void TourSave(HWND hwnd) {
+  ShareWithSandboxedApps(g_tour->Settings().appWords);
+  if (!SaveSettings(g_tour->Settings())) MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);
+  TourApplyAppearance(hwnd);
+}
+
+void TourShowChoice(HWND hwnd) {
+  const auto options = g_tour->ChoiceOptions();
+  if (options.empty()) return;
+  HMENU menu = CreatePopupMenu();
+  const int sel = g_tour->ChoiceSelected();
+  for (size_t i = 0; i < options.size(); ++i)
+    AppendMenuW(menu, MF_STRING | (static_cast<int>(i) == sel ? MF_CHECKED : 0), i + 1, options[i].c_str());
+  const TourUI::Rect r = g_tour->ChoiceRect();
+  POINT pt = {TourPx(r.left), TourPx(r.bottom) + 2};
+  ClientToScreen(hwnd, &pt);
+  const int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, hwnd, nullptr);
+  DestroyMenu(menu);
+  if (cmd > 0) {
+    g_tour->SetChoice(cmd - 1);
+    TourSave(hwnd);
+  }
+  TourRedraw(hwnd);
+}
+
+void TourPerform(HWND hwnd, TourUI::Action a) {
+  using A = TourUI::Action;
+  switch (a) {
+    case A::None:
+      break;
+    case A::Changed:
+      TourSave(hwnd);
+      break;
+    case A::Choose:
+      TourShowChoice(hwnd);
+      break;
+    case A::PickColor: {
+      static COLORREF custom[16] = {};
+      CHOOSECOLORW cc = {};
+      cc.lStructSize = sizeof(cc);
+      cc.hwndOwner = hwnd;
+      cc.rgbResult = g_tour->PickColorCurrent();
+      cc.lpCustColors = custom;
+      cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
+      if (ChooseColorW(&cc)) g_tour->SetPickedColor(cc.rgbResult);
+      TourSave(hwnd);
+      break;
+    }
+    case A::MakeDefault:
+      if (MakeDefault()) {
+        g_tour->SetDefaultDone(true);
+      } else {
+        MessageBoxW(hwnd, L"無法設為預設輸入法。請到「設定 > 時間與語言 > 輸入 > 進階鍵盤設定 > 覆寫預設輸入法」選擇 Zhuin。", L"Zhuin",
+                    MB_ICONWARNING);
+      }
+      break;
+    case A::SwitchToZhuin:
+      ActivateZhuinProfile();
+      if (g_tourEdit && IsWindowVisible(g_tourEdit)) SetFocus(g_tourEdit);
+      g_tour->SetImeActive(IsZhuinActive());
+      break;
+    case A::ResetPractice:
+      if (g_tourEdit) {
+        const std::wstring sample = g_tour->PracticeResetText();
+        SetWindowTextW(g_tourEdit, sample.c_str());
+        TourStylePractice();
+        const int len = static_cast<int>(sample.size());
+        SendMessageW(g_tourEdit, EM_SETSEL, len, len);
+        SetFocus(g_tourEdit);
+      }
+      break;
+    case A::ClearPractice:
+      if (g_tourEdit) {
+        SetWindowTextW(g_tourEdit, L"");
+        TourStylePractice();
+        SetFocus(g_tourEdit);
+      }
+      break;
+    case A::FocusPractice:
+      if (g_tourEdit && IsWindowVisible(g_tourEdit)) SetFocus(g_tourEdit);
+      break;
+    case A::Skip:
+    case A::Finish:
+      g_tourOpenSettings = false;
+      DestroyWindow(hwnd);
+      return;
+    case A::OpenSettings:
+      g_tourOpenSettings = true;
+      DestroyWindow(hwnd);
+      return;
+  }
+  TourRedraw(hwnd);
+}
+
+LRESULT CALLBACK TourPracticeSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+  switch (msg) {
+    case WM_IME_STARTCOMPOSITION:
+      g_tourComposing = true;
+      InvalidateRect(h, nullptr, FALSE);
+      break;
+    case WM_IME_ENDCOMPOSITION:
+      g_tourComposing = false;
+      InvalidateRect(h, nullptr, FALSE);
+      break;
+    case WM_SETFOCUS:
+      if (g_tour) {
+        g_tour->SetPracticeFocused(true);
+        g_tour->SetImeActive(IsZhuinActive());
+        InvalidateRect(GetParent(h), nullptr, FALSE);
+      }
+      break;
+    case WM_KILLFOCUS:
+      if (g_tour) {
+        g_tour->SetPracticeFocused(false);
+        InvalidateRect(GetParent(h), nullptr, FALSE);
+      }
+      break;
+    case WM_PAINT: {
+      LRESULT r = DefSubclassProc(h, msg, wp, lp);
+      if (g_tour && !g_tourComposing && GetWindowTextLengthW(h) == 0) {
+        const std::wstring ph = g_tour->PracticePlaceholder();
+        if (!ph.empty()) {
+          HDC dc = GetDC(h);
+          if (dc) {
+            RECT rc;
+            GetClientRect(h, &rc);
+            rc.left += 2;
+            rc.top += 2;
+            HGDIOBJ oldFont = g_tourPhFont ? SelectObject(dc, g_tourPhFont) : nullptr;
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, g_tour->Dark() ? RGB(142, 146, 156) : RGB(130, 136, 148));
+            DrawTextW(dc, ph.c_str(), static_cast<int>(ph.size()), &rc, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
+            if (oldFont) SelectObject(dc, oldFont);
+            ReleaseDC(h, dc);
+          }
+        }
+      }
+      return r;
+    }
+    case WM_NCDESTROY:
+      RemoveWindowSubclass(h, TourPracticeSubclass, 1);
+      break;
+  }
+  return DefSubclassProc(h, msg, wp, lp);
+}
+
+void TourPaint(HWND hwnd) {
+  PAINTSTRUCT ps;
+  BeginPaint(hwnd, &ps);
+  RECT rc;
+  GetClientRect(hwnd, &rc);
+  if (!g_tourRt) {
+    const auto props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, g_tourMica ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        static_cast<float>(g_tourDpi), static_cast<float>(g_tourDpi));
+    g_d2d->CreateHwndRenderTarget(
+        props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom))),
+        &g_tourRt);
+  }
+  if (g_tourRt) {
+    g_tourRt->SetTextAntialiasMode(g_tourMica ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+    g_tourRt->BeginDraw();
+    g_tour->Draw(g_tourRt);
+    if (g_tourRt->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+      g_tourRt->Release();
+      g_tourRt = nullptr;
+      InvalidateRect(hwnd, nullptr, FALSE);
+    }
+  }
+  EndPaint(hwnd, &ps);
+}
+
+void TourResize(HWND hwnd) {
+  RECT rc;
+  GetClientRect(hwnd, &rc);
+  g_tour->SetSize(TourDip(rc.right), TourDip(rc.bottom));
+  if (g_tourRt) {
+    g_tourRt->SetDpi(static_cast<float>(g_tourDpi), static_cast<float>(g_tourDpi));
+    g_tourRt->Resize(D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom)));
+  }
+  TourRedraw(hwnd);
+}
+
+LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  switch (msg) {
+    case WM_CREATE: {
+      g_tourDpi = WindowDpi(hwnd);
+      const bool hasRich = LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) != nullptr;
+      const wchar_t* cls = hasRich ? MSFTEDIT_CLASS : L"EDIT";
+      g_tourEdit = CreateWindowExW(0, cls, L"", WS_CHILD | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+                                   0, 0, 10, 10, hwnd, nullptr, g_hInst, nullptr);
+      if (g_tourEdit) {
+        SendMessageW(g_tourEdit, EM_SETEVENTMASK, 0, ENM_CHANGE);
+        SendMessageW(g_tourEdit, EM_LIMITTEXT, 240, 0);
+        MarkWindowPrivate(g_tourEdit);
+        SetWindowSubclass(g_tourEdit, TourPracticeSubclass, 1, 0);
+      }
+      TourApplyAppearance(hwnd);
+      g_tour->SetImeActive(IsZhuinActive());
+      SetTimer(hwnd, kTourImeTimer, 350, nullptr);
+      return 0;
+    }
+    case WM_CTLCOLOREDIT: {
+      COLORREF bg, fg;
+      g_tour->EditColors(&bg, &fg);
+      if (!g_tourEditBrush || bg != g_tourEditBg) {
+        if (g_tourEditBrush) DeleteObject(g_tourEditBrush);
+        g_tourEditBrush = CreateSolidBrush(bg);
+        g_tourEditBg = bg;
+      }
+      HDC dc = reinterpret_cast<HDC>(wp);
+      SetTextColor(dc, fg);
+      SetBkColor(dc, bg);
+      return reinterpret_cast<LRESULT>(g_tourEditBrush);
+    }
+    case WM_COMMAND:
+      if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == g_tourEdit) {
+        const int len = GetWindowTextLengthW(g_tourEdit);
+        std::wstring text(static_cast<size_t>(std::max(0, len)) + 1, L'\0');
+        if (len > 0) GetWindowTextW(g_tourEdit, text.data(), len + 1);
+        text.resize(static_cast<size_t>(std::max(0, len)));
+        g_tour->OnPracticeTextChanged(text);
+        TourRedraw(hwnd);
+        return 0;
+      }
+      break;
+    case WM_INPUTLANGCHANGE:
+      g_tour->SetImeActive(IsZhuinActive());
+      TourRedraw(hwnd);
+      return 0;
+    case WM_ACTIVATE:
+      if (LOWORD(wp) != WA_INACTIVE) {
+        g_tour->SetImeActive(IsZhuinActive());
+        if (g_tour->RefreshTextScale()) TourStylePractice();
+        TourRedraw(hwnd);
+      }
+      break;
+    case WM_SIZE:
+      TourResize(hwnd);
+      return 0;
+    case WM_DPICHANGED: {
+      g_tourDpi = HIWORD(wp);
+      TourStylePractice();
+      const RECT* r = reinterpret_cast<const RECT*>(lp);
+      SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      TourResize(hwnd);
+      return 0;
+    }
+    case WM_GETMINMAXINFO: {
+      auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
+      mm->ptMinTrackSize = {TourPx(840), TourPx(560)};
+      return 0;
+    }
+    case WM_PAINT:
+      TourPaint(hwnd);
+      return 0;
+    case WM_ERASEBKGND:
+      return 1;
+    case WM_SETTINGCHANGE:
+      TourApplyAppearance(hwnd);
+      if (g_tour->RefreshTextScale()) TourStylePractice();
+      TourRedraw(hwnd);
+      return 0;
+    case WM_TIMER:
+      if (wp == kTourAnimTimer) {
+        InvalidateRect(hwnd, nullptr, FALSE);
+        if (!g_tour->Animating()) KillTimer(hwnd, kTourAnimTimer);
+        return 0;
+      }
+      if (wp == kTourImeTimer) {
+        const bool active = IsZhuinActive();
+        g_tour->SetImeActive(active);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return 0;
+      }
+      break;
+    case WM_MOUSEMOVE:
+      if (!g_tourTracking) {
+        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+        g_tourTracking = TrackMouseEvent(&tme) != FALSE;
+      }
+      if (g_tour->MouseMove(TourDip(static_cast<short>(LOWORD(lp))), TourDip(static_cast<short>(HIWORD(lp)))))
+        TourRedraw(hwnd);
+      return 0;
+    case WM_MOUSELEAVE:
+      g_tourTracking = false;
+      if (g_tour->MouseLeave()) TourRedraw(hwnd);
+      return 0;
+    case WM_LBUTTONDOWN:
+      SetFocus(hwnd);
+      if (g_tour->MouseDown(TourDip(static_cast<short>(LOWORD(lp))), TourDip(static_cast<short>(HIWORD(lp))))) {
+        SetCapture(hwnd);
+        TourRedraw(hwnd);
+      }
+      return 0;
+    case WM_LBUTTONUP: {
+      if (GetCapture() == hwnd) ReleaseCapture();
+      const auto a = g_tour->Click(TourDip(static_cast<short>(LOWORD(lp))), TourDip(static_cast<short>(HIWORD(lp))));
+      TourPerform(hwnd, a);
+      if (IsWindow(hwnd)) TourRedraw(hwnd);
+      return 0;
+    }
+    case WM_MOUSEWHEEL:
+      if (g_tour->Wheel(GET_WHEEL_DELTA_WPARAM(wp))) {
+        POINT pt = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        ScreenToClient(hwnd, &pt);
+        g_tour->MouseMove(TourDip(pt.x), TourDip(pt.y));
+        TourRedraw(hwnd);
+      }
+      return 0;
+    case WM_KEYDOWN:
+      if (wp == VK_ESCAPE) {
+        DestroyWindow(hwnd);
+        return 0;
+      }
+      TourPerform(hwnd, g_tour->Key(wp, GetKeyState(VK_SHIFT) < 0));
+      if (IsWindow(hwnd)) TourRedraw(hwnd);
+      return 0;
+    case WM_DESTROY:
+      KillTimer(hwnd, kTourAnimTimer);
+      KillTimer(hwnd, kTourImeTimer);
+      PostQuitMessage(0);
+      return 0;
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
+  *openSettingsAfter = false;
+  TourUI tour;
+  if (!tour.Init()) return false;
+  tour.SetVersion(InstalledVersion());
+  g_tour = &tour;
+  g_tourOpenSettings = false;
+  g_tourLastStep = 0;
+  g_tourEditRect = {};
+
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = TourWndProc;
+  wc.hInstance = inst;
+  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+  wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+  wc.lpszClassName = L"ZhuinTour";
+  RegisterClassExW(&wc);
+
+  HDC dc = GetDC(nullptr);
+  const int sys = GetDeviceCaps(dc, LOGPIXELSX);
+  ReleaseDC(nullptr, dc);
+  RECT r = {0, 0, MulDiv(1020, sys, 96), MulDiv(700, sys, 96)};
+  const DWORD style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+  AdjustWindowRect(&r, style, FALSE);
+  const int w = r.right - r.left, h = r.bottom - r.top;
+  RECT wa = {};
+  SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+  const int x = wa.left + std::max(0, static_cast<int>((wa.right - wa.left - w) / 2));
+  const int y = wa.top + std::max(0, static_cast<int>((wa.bottom - wa.top - h) / 2));
+
+  HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"歡迎使用 Zhuin 注音輸入法 — 互動上手導覽", style, x, y, w, h,
+                              nullptr, nullptr, inst, nullptr);
+  if (!hwnd) {
+    g_tour = nullptr;
+    return false;
+  }
+  ShowWindow(hwnd, show);
+  UpdateWindow(hwnd);
+
+  MSG msg;
+  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    TranslateMessage(&msg);
+    DispatchMessageW(&msg);
+  }
+  if (g_tourRt) {
+    g_tourRt->Release();
+    g_tourRt = nullptr;
+  }
+  if (g_tourPhFont) {
+    DeleteObject(g_tourPhFont);
+    g_tourPhFont = nullptr;
+  }
+  if (g_tourEditBrush) {
+    DeleteObject(g_tourEditBrush);
+    g_tourEditBrush = nullptr;
+  }
+  g_tourEdit = nullptr;
+  g_tour = nullptr;
+  *openSettingsAfter = g_tourOpenSettings;
+  return true;
+}
+
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
@@ -1105,7 +1653,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
     return r;
   }
   // Installer, last page (as the user): /after-install "<Program Files\Zhuin>\." "<new version folder>\." [/welcome]
-  bool welcome = cmd && wcsstr(cmd, L"/welcome");
+  const bool welcome = cmd && wcsstr(cmd, L"/welcome") != nullptr;
+  const bool tour = cmd && wcsstr(cmd, L"/tour") != nullptr;
   if (cmd && wcsstr(cmd, L"/after-install")) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -1115,7 +1664,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
       if (_wcsicmp(argv[i], L"/dry-run") == 0) dryRun = argv[i + 1];
     if (argv && argc >= 4) RestartProgramsUsingOldVersion(argv[2], argv[3], dryRun);
     if (argv) LocalFree(argv);
-    if (!welcome) return 0;  // else: the quick-start page (first install)
+    if (!welcome) return 0;  // else: open the interactive onboarding tour (first install)
   }
   if (cmd && wcsstr(cmd, L"/enable")) {  // also run by the installer after an install or upgrade
     return AddToKeyboards() ? 0 : 1;
@@ -1127,7 +1676,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
     return 0;
   }
   g_hInst = inst;
-  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // file dialogs
+  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // file dialogs & TSF
 
   // Per-monitor DPI (sharp text on every monitor); older systems: system DPI.
   using SetCtx = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
@@ -1135,20 +1684,35 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
       reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")));
   if (!setCtx || !setCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) SetProcessDPIAware();
 
-  SettingsUI ui;
   using D2DCreate = HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
   auto d2create = reinterpret_cast<D2DCreate>(
       reinterpret_cast<void*>(GetProcAddress(LoadLibraryExW(L"d2d1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), "D2D1CreateFactory")));
   D2D1_FACTORY_OPTIONS opts = {D2D1_DEBUG_LEVEL_NONE};
-  if (!d2create || FAILED(d2create(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &opts, reinterpret_cast<void**>(&g_d2d))) ||
-      !ui.Init()) {
+  if (!d2create || FAILED(d2create(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &opts, reinterpret_cast<void**>(&g_d2d)))) {
     MessageBoxW(nullptr, L"無法顯示設定畫面（Direct2D 無法使用）。\n將以記事本開啟設定檔 settings.ini。", L"Zhuin", MB_ICONWARNING);
     SaveSettings(LoadSettings());
     ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + SettingsPath() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
     return 1;
   }
+
+  // First install (/welcome) or re-launched tour (/tour): show the interactive onboarding wizard.
+  if (welcome || tour) {
+    bool openSettings = false;
+    if (RunTourWindow(inst, show, &openSettings) && !openSettings) {
+      g_d2d->Release();
+      return 0;
+    }
+  }
+
+  SettingsUI ui;
+  if (!ui.Init()) {
+    g_d2d->Release();
+    MessageBoxW(nullptr, L"無法顯示設定畫面（DirectWrite 無法使用）。\n將以記事本開啟設定檔 settings.ini。", L"Zhuin", MB_ICONWARNING);
+    SaveSettings(LoadSettings());
+    ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + SettingsPath() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    return 1;
+  }
   ui.SetAboutInfo(InstalledVersion(), ModelInfo(), UserDataDir());
-  if (welcome) ui.SetPage(ui.PageNamed(L"快速上手"));  // the installer, after the first install
   g_ui = &ui;
 
   WNDCLASSEXW wc = {};

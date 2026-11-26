@@ -3,7 +3,7 @@
      characters that Big5 has. The longer welcome and failure texts are welcome.rtf and error.rtf. -->
 <WixLocalization Culture="zh-TW" Codepage="950" xmlns="http://wixtoolset.org/schemas/v4/wxl">
   <String Id="WelcomeDlgTitle" Value="歡迎安裝 [ProductName]" />
-  <String Id="QuickStartCheckBox" Value="開啟「快速上手」說明" />
+  <String Id="QuickStartCheckBox" Value="開啟「快速上手」互動導覽與初始設定" />
   <String Id="ExitTextNew" Value="Zhuin 注音輸入法已安裝成功。&#13;&#10;&#13;&#10;按 Windows 鍵＋空白鍵 切換到「注音 (Zhuin)」，單按 Shift 切換中文／英文。設定與說明在開始功能表的「Zhuin 設定」。" />
   <String Id="ExitTextUpgrade" Value="Zhuin 已成功更新到 [ProductVersion]，設定與學習紀錄都已保留。&#13;&#10;&#13;&#10;新開的程式立即使用新版；安裝前就開著的程式，按「完成」後可以選擇重新開啟。" />
   <String Id="FatalErrorTitle" Value="[ProductName] 安裝失敗" />

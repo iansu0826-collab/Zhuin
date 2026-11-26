@@ -8,6 +8,7 @@
 #include <wincodec.h>
 #include "candidate_window.h"
 #include "settings_ui.h"
+#include "tour_ui.h"
 #include "help.h"
 
 HINSTANCE g_hInst = nullptr;
@@ -55,8 +56,9 @@ CandidateList Menu(const wchar_t* title, Rows rows, int pages) {
   l.pages = pages;
   return l;
 }
-// Render the settings window (every page) into PNG files.
-bool SettingsPng(const std::wstring& path, SettingsUI& ui, UINT w, UINT h) {
+// Render any Direct2D UI (SettingsUI or TourUI) into a PNG file.
+template <class UI>
+bool UiPng(const std::wstring& path, UI& ui, UINT w, UINT h) {
   ID2D1Factory* d2d = nullptr;
   IWICImagingFactory* wic = nullptr;
   IWICBitmap* bmp = nullptr;
@@ -89,6 +91,7 @@ bool SettingsPng(const std::wstring& path, SettingsUI& ui, UINT w, UINT h) {
     if (u) u->Release();
   return ok;
 }
+bool SettingsPng(const std::wstring& path, SettingsUI& ui, UINT w, UINT h) { return UiPng(path, ui, w, h); }
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -258,6 +261,30 @@ int wmain(int argc, wchar_t** argv) {
     const auto found = SearchHelp(q);
     for (size_t i = 0; i < found.size() && i < 3; ++i) line += std::wstring(L" [") + HelpTopics()[found[i]].title + L"]";
     wprintf(L"%ls\n", line.c_str());
+  }
+  // Onboarding tour window: every step in light mode, plus dark highlights.
+  for (int theme : {1, 2}) {
+    TourUI tour;
+    if (!tour.Init()) {
+      wprintf(L"FAILED tour UI init\n");
+      ++failed;
+      break;
+    }
+    tour.SetAnimate(false);
+    tour.Settings().theme = theme;
+    tour.SetVersion(L"0.16.1");
+    tour.SetSize(1020, 700);
+    tour.SetImeActive(theme == 1);
+    tour.SetPracticeFocused(true);
+    for (int st = 0; st < tour.StepCount(); ++st) {
+      if (theme == 2 && st != 0 && st != 1 && st != 5 && st != 6) continue;
+      tour.SetStep(st);
+      if (st == 1) tour.OnPracticeTextChanged(L"今天天氣很好，出門散步");
+      std::wstring path = dir + L"\\tour-" + std::to_wstring(st) + (theme == 1 ? L"-light.png" : L"-dark.png");
+      bool ok = UiPng(path, tour, 1020, 700);
+      wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
+      failed += ok ? 0 : 1;
+    }
   }
   return failed;
 }

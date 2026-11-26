@@ -38,6 +38,7 @@ class SettingsUI {
     ImportData,
     ImportWords,
     GoWords,       // quick start: show the words page
+    StartTour,     // quick start: open the interactive onboarding tour window
     PickColor,     // open the colour dialog: PickColorCurrent, then SetPickedColor
   };
   struct Rect {
