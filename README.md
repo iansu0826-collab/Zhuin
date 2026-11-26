@@ -117,12 +117,13 @@
 
 ## 英文與數字
 
-- **中英混打**（預設開啟）：中文模式下直接打英文。拼不成注音、或拆成好幾個音節的字母會自動變成英文，例如 `hello`、`我想買iphone`。
-  - 英文後按空白輸出「單字＋空格」；單字中的數字與符號照原樣輸入。
-  - Shift＋字母開始大寫開頭的單字，大小寫混合會完整保留（iPhone、eBay、macOS）。
-  - 英文後面直接打中文時，按聲調鍵會把前面能拼成一個字的鍵切回中文（`release對吧`、`iPhone二手`）；英文後面緊接一聲字（hello＋ㄊㄧㄢ）時，結尾 3 個以上的按鍵會在按空白時自動拆開成「hello天」，只有 2 個按鍵的（ㄕㄨ）在英文上按 ↓ 選拆開的選項。
-  - so、go、no、up、i 等本身也是合法注音的短英文字不自動判斷，按 ↓ 會出現在候選清單；在任何英文上按 ↓ 都可以改用注音解讀。
-  - 實測：最常用 5,000 個英文單字 99.5% 判斷正確；中文測試集 28,160 個音節沒有一個被誤判成英文。
+- **中英混打**（預設開啟）：中文模式下直接打英文。內建 46,754 詞英文詞頻表（含科技、品牌與台灣常用詞，零堆積記憶體二分搜尋）與 19.7 KB 英文字符 trigram 模型：
+  - 拼不成注音或拆成多個音節的字母自動變成英文（`hello`、`我想買iphone`）；按空白輸出「單字＋空格」，單字中的數字與符號照原樣輸入；英文加數字版本號（`gpt4`、`pixel4`、`opus4`、`win10`、`note8`）與詞典內英文字（`beautiful`、`syrup`、`think`、`check`）完整保留不被誤拆。
+  - Shift＋字母開始大寫開頭的單字，大小寫混合完整保留（`iPhone`、`eBay`、`macOS`）。
+  - 英文後面直接打中文時（含大寫英文），按聲調鍵會把結尾的中文音節切回中文（`release對吧`、`iPhone二手`、`hello是`、`幫我check一下`、`docker以`）；英文後面緊接一聲字按空白時，2 鍵與 3 鍵一聲字皆會自動拆開（`hello天`、`hello書`、`iphone機`、`chrome開`、`iPhone天`）。
+  - **漏聲調中文自動補救**：打中文漏按聲調鍵或一聲空白（例如 `sucl3`、`rupwu0 `、`5kek7`、`hkg4`、`g.ru `）時，於詞尾邊界以語言模型搭配英文字符模型自動救回「你好」「今天」「這個」「測試」「手機」，同時保護詞典外英文詞（`starlink`、`duckdb`、`pydantic`）。
+  - **重疊短英文與個人學習**：無真實一聲漢字的短英文字（`a`、`e`、`so`、`go`、`yo`、`sup`、`hk`、`su`）按空白直接轉英文；與一聲漢字重疊的短英文（`i`、`no`、`up`、`ai`、`ui`、`vm`、`dj`、`jp`、`rm` 等 26 詞）按 ↓ 出現在候選清單。選用過的短英文會自動升至候選第 1 候補位；按 ↓ 改回注音或送出 3 字母以上的詞典外英文詞也會記入個人偏好（私密欄位不記錄）。
+  - 實測（[mixed_english.tsv](data/regress/mixed_english.tsv)）：314 筆中英混打與漏聲調測試 **99.68%**（313/314）；46,717 個英文單字 **99.85%** 自動保留（含候選 **99.89%**）；純中文測試集 2,026 句（17,830 個音節）**0 誤判**。
 - **數字**（預設開啟）：大千的數字列也是注音鍵（1 ㄅ、2 ㄉ、5 ㄓ、8 ㄚ、9 ㄞ、0 ㄢ；3 4 6 7 是聲調），判斷規則：
   - 沒有注音時單按 3、4、6 → 數字。
   - 拼不成一個音節的連續數字（2025、100、3.14）→ 半形數字；後面直接打中文時按聲調鍵切回中文（2025年、100元）。
@@ -274,7 +275,6 @@
 
 - 重新轉換與「接著前文選字」需要程式讓輸入法讀取文字；傳統 Win32 編輯框（例如舊版記事本）讀不到，Ctrl＋Alt＋R 不會有反應，接著前文改用上一次送出的字。
 - 組字區只能用 Shift＋方向鍵選取（供加入自訂詞彙），不能用滑鼠在組字區移動游標（候選字與符號可以用滑鼠點）；候選清單以游標所在的詞為單位。
-- 英文後面只有 2 個按鍵的一聲字（hello 後打 ㄕㄨ）不會自動拆開，在英文上按 ↓ 選拆開的選項。
 - 簡體輸出是逐字轉換（台灣→台湾、軟體→软体），不會換成大陸用詞（软件）。
 - 「台／臺」只能整體切換：預設一律出「台」（台灣、台北、舞台），關閉設定「智慧輸入」>「用『台』不用『臺』」則照辭典出「臺」，不能依詞分別指定。
 - 32 位元程式若位址空間零碎（最大連續可用空間小於約 400 MB），無法載入模型，Zhuin 在該程式中變成普通鍵盤；64 位元程式沒有這個問題。
@@ -316,6 +316,8 @@ cargo build --release
 target/release/zhuin train --lexicon data/sample/lexicon.tsv --corpus data/sample/corpus.txt --out model
 # 評測；--order 1|2|3 選語言模型階數（預設 3），--no-tone 模擬省略聲調
 target/release/zhuin eval --model model --test data/sample/test.tsv --verbose
+# 中英混打評測（可同時測純中文誤判率與英文單字保留率）
+target/release/zhuin eval-mixed --model model --test data/regress/mixed_english.tsv --zh-test data/forum/ptt.tsv
 # 轉換（大千鍵盤按鍵或直接給注音）
 target/release/zhuin convert --model model --keys "su3cl3"
 target/release/zhuin convert --model model --zhuyin "ㄋㄧˇ ㄏㄠˇ"
@@ -347,4 +349,4 @@ target/release/zhuin candidates --model model --keys "su3cl3"
 
 授權：Zhuin 以 [GPL-3.0](LICENSE) 釋出（0.13 起；0.15 的 `ZLM1` 神經網路模型由 GPL-3.0 的 CKIP GPT2 蒸餾而來）。
 
-資料來源與授權：詞庫來自教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW，經 g0v/moedict-data）；語料為中文維基百科與維基新聞（CC BY-SA 4.0）、CC-100 與繁中論壇語料（Apache-2.0 / MIT，詳見 [docs/DISTILL_REPORT.md](docs/DISTILL_REPORT.md)）；Emoji 關鍵字來自 Unicode CLDR（Unicode License v3）。三連語言模型只包含詞表、讀音與 n-gram 統計，不含原文。0.15 神經網路選字模型（`rerank.zlm`，10.1 MB int8）以中研院資訊所 [CKIP Lab](https://github.com/ckiplab/ckip-transformers) 的 `ckiplab/gpt2-base-chinese`（GPL-3.0）為老師蒸餾而成，由純 Rust 引擎原生執行，不再需要 ONNX Runtime 或 VC++ 執行階段。詳見 [docs/DATA.md](docs/DATA.md)。
+資料來源與授權：詞庫來自教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW，經 g0v/moedict-data）；語料為中文維基百科與維基新聞（CC BY-SA 4.0）、CC-100 與繁中論壇語料（Apache-2.0 / MIT，詳見 [docs/DISTILL_REPORT.md](docs/DISTILL_REPORT.md)）；Emoji 關鍵字來自 Unicode CLDR（Unicode License v3）；內嵌英文詞頻表與字符 trigram 模型衍生自 FrequencyWords（OpenSubtitles 2018，CC BY-SA 4.0，見 [english_LICENSE.txt](crates/zhuin-core/data/english_LICENSE.txt)）加上精選科技與台灣常用詞。三連語言模型只包含詞表、讀音與 n-gram 統計，不含原文。0.15 神經網路選字模型（`rerank.zlm`，10.1 MB int8）以中研院資訊所 [CKIP Lab](https://github.com/ckiplab/ckip-transformers) 的 `ckiplab/gpt2-base-chinese`（GPL-3.0）為老師蒸餾而成，由純 Rust 引擎原生執行，不再需要 ONNX Runtime 或 VC++ 執行階段。詳見 [docs/DATA.md](docs/DATA.md)。

@@ -359,13 +359,6 @@ pub fn to_full_str(s: &str) -> String {
     s.chars().map(to_full).collect()
 }
 
-/// Common short English words that are also valid Bopomofo (so they cannot be detected while
-/// typing); offered in the candidate list instead. Picked from the most frequent English words
-/// (FrequencyWords, OpenSubtitles 2018, CC BY-SA 4.0).
-const SHORT_ENGLISH: &[&str] = &[
-    "i", "no", "so", "go", "up", "yo", "sup", "ai", "dj", "hk", "jp", "fm", "ap", "co", "el", "al", "jo",
-];
-
 /// Mixed input rule: Chinese syllables are always ended by a tone key or Space, so keys typed in
 /// a row that split into two or more syllables, or into a syllable that does not exist, are English.
 /// `complete`: the run has ended (Space), so a partial syllable (ㄍ alone) counts as invalid too.
@@ -601,55 +594,157 @@ fn number_forms(word: &str) -> Vec<String> {
     out
 }
 
-/// The end of an English word as a first-tone Chinese syllable: where the longest run of at
-/// least `min_keys` Bopomofo keys (not the whole word) that spells a real first-tone syllable
-/// starts. `auto`: for splitting by itself on Space, so endings of common English words that
-/// happen to spell a syllable (-ful = ㄑㄧㄠ, -aul) are left alone.
-fn first_tone_split(eng: &Engine, word: &str, min_keys: usize, auto: bool) -> Option<usize> {
-    let word = word.trim_end();
-    if word.chars().any(|c| c.is_ascii_uppercase()) && auto {
-        return None; // a capitalised word was typed on purpose
-    }
-    if auto && ["ful", "aul"].iter().any(|e| word.ends_with(e)) {
+/// True when `prefix` looks like a standalone English word (built-in, learned, `<word><digits>`,
+/// or a strongly English-like OOV word under the A3 char trigram LM) that should stay English
+/// rather than being merged into a missed-tone Chinese rescue.
+fn is_strong_english_prefix(eng: &Engine, prefix: &str) -> bool {
+    (prefix.len() >= 3 && (eng.is_common_english(prefix, 4) || eng.is_english_plus_digits(prefix)))
+        || (prefix.len() >= 4 && crate::english::looks_like_english_oov(prefix))
+}
+
+/// B1 missed-tone Chinese recovery: when a tone key or Space terminates an active `Item::Eng`
+/// run that is not a known English word and does not split after a strong English prefix, check
+/// whether the whole key sequence (plus `terminator`) spells a high-probability Chinese word/phrase
+/// with omitted tone(s) (e.g. `sucl3` -> 你好, `rupwu0 ` -> 今天, `5kek7` -> 這個).
+fn rescue_missed_tone(eng: &Engine, word: &str, terminator: char, on_tone_key: bool) -> Option<Vec<String>> {
+    if word.len() < 3
+        || is_number_word(word)
+        || word.chars().any(|c| c.is_ascii_uppercase())
+        || !is_bopomofo_keys(word)
+        || word.bytes().all(|b| b == word.as_bytes()[0])
+    {
         return None;
     }
-    let mut best = None;
+    if eng.is_known_english(word) || eng.is_english_plus_digits(word) {
+        return None;
+    }
+    let user_prefers_zh = eng.mixed_pref(word) == Some(false);
+    let has_non_alpha = word.bytes().any(|b| !b.is_ascii_alphabetic());
+    // On Space, an unknown pure-alpha word may be an OOV English word (e.g. starlink, coolify):
+    // gate with the A3 character trigram LM so English-like OOV words stay English.
+    if !on_tone_key && !user_prefers_zh && !has_non_alpha && crate::english::looks_like_english_oov(word) {
+        return None;
+    }
+    let whole = format!("{word}{terminator}");
+    let syls = parse_stream(&keys_to_bopomofo(&whole), 0);
+    if syls.len() < 2 || syls.len() > 6 || !syls.iter().all(|&s| eng.is_valid_syllable(s)) {
+        return None;
+    }
+    let parts = split_syllable_keys(&whole);
+    if parts.len() != syls.len() || !parts.last().is_some_and(|last| real_syllable(eng, last)) {
+        return None;
+    }
+    let cand = eng.convert(&syls, 1).into_iter().next()?;
+    if cand.segments.is_empty() || cand.segments.iter().any(|s| s.unk) {
+        return None;
+    }
+    let single_multi_word = cand.segments.len() == 1 && cand.segments[0].end == syls.len();
+    let avg_score = cand.score / syls.len() as f64;
+    let accept = user_prefers_zh
+        || (single_multi_word && avg_score > -12.5)
+        || (has_non_alpha && avg_score > -10.5)
+        || (on_tone_key
+            && !has_non_alpha
+            && crate::english::char_lm_score(word) < -3.5
+            && avg_score > -10.5);
+    accept.then_some(parts)
+}
+
+/// The end of an English word as a first-tone Chinese syllable: where the best run of at least
+/// `min_keys` lowercase Bopomofo keys (not the whole word) that spells a real first-tone syllable
+/// starts. When `auto` is true (splitting automatically on Space), known English words and
+/// `<word><digits>` tokens are preserved whole; 2-key splits require a known English prefix, and
+/// splits that leave a known English prefix win over longer splits that chop a letter off the word.
+fn first_tone_split(eng: &Engine, word: &str, min_keys: usize, auto: bool) -> Option<usize> {
+    let word = word.trim_end();
+    if auto && (eng.is_known_english(word) || eng.is_english_plus_digits(word)) {
+        return None;
+    }
+    let mut best: Option<(bool, usize, usize)> = None; // (known_prefix, suffix_len, split_at)
     for (i, _) in word.char_indices().rev() {
         if i == 0 {
             break;
         }
         let suffix = &word[i..];
-        if !suffix.chars().all(|c| dachen_key(c).is_some() && !is_terminator(c) && c != '7') {
+        if !suffix
+            .chars()
+            .all(|c| !c.is_ascii_uppercase() && dachen_key(c).is_some() && !is_terminator(c) && c != '7')
+        {
             break;
         }
-        if suffix.len() >= min_keys && real_syllable(eng, &format!("{suffix} ")) {
-            best = Some(i);
+        if suffix.len() < min_keys {
+            continue;
+        }
+        let prefix = &word[..i];
+        let known_prefix = prefix.len() >= 2
+            && (eng.is_common_english(prefix, 4) || eng.is_english_plus_digits(prefix));
+        if auto {
+            if is_digits(suffix) {
+                continue; // win10, a18, s20: trailing digits after English stay alphanumeric
+            }
+            if suffix.len() == 2 && !known_prefix {
+                continue;
+            }
+            if suffix.len() >= 3
+                && word.chars().all(|c| c.is_ascii_alphabetic())
+                && ["ful", "aul"].contains(&suffix)
+            {
+                continue; // fallback guard for OOV -ful / -aul English words (e.g. bucketful)
+            }
+        }
+        if real_syllable(eng, &format!("{suffix} ")) {
+            let cand = (known_prefix, suffix.len(), i);
+            if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
+                best = Some(cand);
+            }
         }
     }
-    best
+    best.map(|(_, _, i)| i)
 }
 
 /// A tone key typed at the end of an English word: if the keys just before it spell one Chinese
-/// syllable with that tone (release + 2jo4 = release對), return where those keys start. The
-/// longest such run wins. A single letter key is not enough (mp3, gpt4 stay English); a single
-/// non-letter key is (iPhone + -4 = iPhone二).
+/// syllable with that tone (release + 2jo4 = release對, hello + g4 = hello是), return where those
+/// keys start. Known English words stay intact (`pixel4`, `link4`, `gpt4`). Single-letter suffixes
+/// (`g4` = 是, `u6` = 一) split only after a known English prefix of length >= 3; single non-letter
+/// keys (`iPhone-4` = iPhone二) always split. Splits preserving a known English prefix beat longer
+/// splits that steal a trailing letter from the English word (`docker` + `u3` over `docke` + `ru3`).
 fn trailing_syllable_start(eng: &Engine, word: &str, tone: char) -> Option<usize> {
-    let mut best = None;
+    if eng.is_known_english(word) {
+        return None;
+    }
+    let mut best: Option<(bool, usize, usize)> = None; // (known_prefix, suffix_len, split_at)
     for (i, _) in word.char_indices().rev() {
         if i == 0 {
             break; // the whole word would be Chinese: keep it as typed
         }
         let suffix = &word[i..];
-        if !suffix.chars().all(|c| dachen_key(c).is_some() && !is_terminator(c) && c != '7') {
+        if !suffix
+            .chars()
+            .all(|c| !c.is_ascii_uppercase() && dachen_key(c).is_some() && !is_terminator(c) && c != '7')
+        {
             break;
         }
-        // One key is not enough when it is a letter (mp3, gpt4) or a digit (1994, 2004).
-        let single_key = suffix.len() == 1 && suffix.chars().all(|c| c.is_ascii_alphanumeric());
-        if !single_key && real_syllable(eng, &format!("{suffix}{tone}")) {
-            best = Some(i);
+        let prefix = &word[..i];
+        let known_prefix = prefix.len() >= 2
+            && (eng.is_common_english(prefix, 4) || eng.is_english_plus_digits(prefix));
+        // One key is not enough when it is a digit (1994, 2004), or a letter without a known
+        // English prefix of length >= 3 (mp3, tab4 stay English; hello + g4 -> hello是).
+        let single_alnum = suffix.len() == 1 && suffix.chars().all(|c| c.is_ascii_alphanumeric());
+        if single_alnum {
+            let allow_single_letter =
+                suffix.chars().all(|c| c.is_ascii_alphabetic()) && prefix.len() >= 3 && known_prefix;
+            if !allow_single_letter {
+                continue;
+            }
+        }
+        if real_syllable(eng, &format!("{suffix}{tone}")) {
+            let cand = (known_prefix, suffix.len(), i);
+            if best.is_none_or(|b| (cand.0, cand.1) > (b.0, b.1)) {
+                best = Some(cand);
+            }
         }
     }
-    best
+    best.map(|(_, _, i)| i)
 }
 
 /// The character a US-layout key produces with Shift.
@@ -1779,8 +1874,16 @@ impl Session {
                     let t = std::mem::take(&mut self.pending);
                     self.to_english(t);
                     self.eng_item = None;
-                } else if self.opts.mixed_english && looks_english(eng, &self.pending, true) {
-                    // e.g. 'e' + Space: ㄍ alone is not a syllable -> the English word "e "
+                } else if self.opts.mixed_english
+                    && eng.mixed_pref(&self.pending) != Some(false)
+                    && (looks_english(eng, &self.pending, true)
+                        || (self.pending.chars().all(|c| c.is_ascii_alphabetic())
+                            && !real_syllable(eng, &format!("{} ", self.pending))
+                            && (self.pending.len() == 1
+                                || crate::english::is_short_candidate(&self.pending)
+                                || eng.mixed_pref(&self.pending) == Some(true))))
+                {
+                    // e.g. 'e' + Space (ㄍ has no 1st-tone char), 'so' + Space (ㄋㄟ has no 1st-tone char)
                     let t = std::mem::take(&mut self.pending);
                     self.to_english(t + " ");
                     self.eng_item = None;
@@ -2011,6 +2114,18 @@ impl Session {
         self.eng_item = None;
     }
 
+    /// Replace English item `i` with a sequence of Bopomofo syllables (B1 missed-tone rescue).
+    fn replace_eng_with_syllables(&mut self, i: usize, parts: Vec<String>) {
+        self.items.remove(i);
+        self.pins_remove(i);
+        for (j, k) in parts.iter().enumerate() {
+            self.pins_insert(i + j);
+            self.items.insert(i + j, Item::Syl(k.clone()));
+        }
+        self.cursor = i + parts.len();
+        self.eng_item = None;
+    }
+
     /// Keys typed while an English word is active. Returns `Some(handled)` when consumed here.
     fn dispatch_english(&mut self, eng: &mut Engine, key: Key, shift: bool) -> Option<bool> {
         let i = self.eng_item?;
@@ -2036,13 +2151,31 @@ impl Session {
                     Some(Item::Eng(t)) => trailing_syllable_start(eng, t, c)
                         .map(|at| (at, t.clone(), format!("{}{}", &t[at..], c)))
                         .or_else(|| {
-                            (self.opts.mixed_english && !is_number_word(t))
+                            // Protect 3+ letter known English words (gpt4, opus4, plus4, nexus4)
+                            // while still allowing 2-key out-of-order syllables (us3 -> 你).
+                            let allow_reorder = self.opts.mixed_english
+                                && !is_number_word(t)
+                                && !(t.len() >= 3 && eng.is_known_english(t));
+                            allow_reorder
                                 .then(|| trailing_reordered_syllable(eng, t, c))
                                 .flatten()
                                 .map(|(at, keys)| (at, t.clone(), keys))
                         }),
                     _ => None,
                 };
+                // B1: before splitting off only the last syllable (leaving broken prefix like
+                // `su好` for `sucl3`), check if the whole run is a missed-tone Chinese word.
+                let strong_prefix = split
+                    .as_ref()
+                    .is_some_and(|(at, word, _)| *at > 0 && is_strong_english_prefix(eng, &word[..*at]));
+                if self.opts.mixed_english && !strong_prefix {
+                    if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
+                        if let Some(parts) = rescue_missed_tone(eng, &t, c, true) {
+                            self.replace_eng_with_syllables(i, parts);
+                            return Some(true);
+                        }
+                    }
+                }
                 match split {
                     Some((at, word, keys)) => {
                         self.eng_item = None;
@@ -2064,12 +2197,21 @@ impl Session {
                 Some(true)
             }
             Key::Char(c) => {
-                // Space after keys that spell a first-tone character of three or more keys:
-                // Chinese typed straight after the word (release + ru8 + Space = release家).
+                // Space after keys that spell a first-tone character: Chinese typed straight after
+                // an English word (release + ru8 + Space = release家, hello + gj + Space = hello書),
+                // or a missed-tone Chinese word rescued as a whole (rupwu0 + Space = 今天).
                 if c == ' ' && self.opts.mixed_english {
                     if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
                         if !is_number_word(&t) {
-                            if let Some(at) = first_tone_split(eng, &t, 3, true) {
+                            let split_at = first_tone_split(eng, &t, 2, true);
+                            let strong_prefix = split_at.is_some_and(|at| is_strong_english_prefix(eng, &t[..at]));
+                            if !strong_prefix {
+                                if let Some(parts) = rescue_missed_tone(eng, &t, ' ', false) {
+                                    self.replace_eng_with_syllables(i, parts);
+                                    return Some(true);
+                                }
+                            }
+                            if let Some(at) = split_at {
                                 self.split_english(i, &t, at);
                                 return Some(true);
                             }
@@ -2310,6 +2452,22 @@ impl Session {
                 }
             }
         }
+        // F1: remember committed OOV English words (len >= 3) as personal English words so
+        // future typing protects them from splitting/rescue just like built-in lexicon words.
+        if self.opts.mixed_english {
+            for item in &self.items {
+                if let Item::Eng(t) = item {
+                    let w = t.trim_end();
+                    if w.len() >= 3
+                        && w.len() <= 24
+                        && w.chars().all(|c| c.is_ascii_alphabetic())
+                        && !crate::english::is_word(w)
+                    {
+                        eng.record_mixed_pref(w, true);
+                    }
+                }
+            }
+        }
         self.refresh(eng);
         // Committed inside an auto-paired bracket/quote:
         // - Pressing Enter after typing text inside (`（你好|）`) finishes the pair and places
@@ -2377,6 +2535,7 @@ impl Session {
         if let Some(keys) = m.english_keys.as_ref().or(None) {
             // English word: the second choice turns it back into Bopomofo syllables.
             if chosen.is_some() && chosen.as_deref() == m.cands.get(1).map(|s| s.as_str()) {
+                eng.record_mixed_pref(keys, false);
                 self.items.remove(m.item);
                 self.pins_remove(m.item);
                 let parts = split_syllable_keys(keys);
@@ -2634,9 +2793,12 @@ impl Session {
                 })
                 .collect();
             let word = typed.trim_end_matches(' ');
-            if SHORT_ENGLISH.contains(&word) {
+            let pref = eng.mixed_pref(word);
+            if pref == Some(true) || (pref != Some(false) && crate::english::is_short_candidate(word)) {
                 let text = if typed.ends_with(' ') { format!("{word} ") } else { word.to_string() };
-                cands.insert(cands.len().min(5), Cand { text, len: cur_len, english: true, back: 0 });
+                // User-preferred short English words rise to slot 1 (right after the #1 Chinese char).
+                let slot = if pref == Some(true) { cands.len().min(1) } else { cands.len().min(5) };
+                cands.insert(slot, Cand { text, len: cur_len, english: true, back: 0 });
             }
         }
         {
@@ -2693,6 +2855,11 @@ impl Session {
         let Some(ch) = self.choosing.take() else { return };
         let Some(c) = ch.cands.get(idx) else { return };
         if c.english {
+            // F1: remember alphabetic short English words chosen from the candidate list.
+            let w = c.text.trim();
+            if !w.is_empty() && w.chars().all(|ch| ch.is_ascii_alphabetic()) {
+                eng.record_mixed_pref(w, true);
+            }
             // Replace the syllables with the English word.
             let first = ch.first_item;
             for _ in 0..c.len.min(self.items.len().saturating_sub(first)) {

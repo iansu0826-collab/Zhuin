@@ -17,6 +17,7 @@ USAGE:
                 [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--join <words file>] [--list-only <rare chars file>] [--primary <char readings file>]
   zhuin count-words --words <file> --corpus <segmented text>...   (occurrences, single or adjacent tokens joined)
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--typo [--typo-penalty P] [--typo-penalty-invalid P]] [--inject-typos R [--seed N]] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N]] [--verbose]
+  zhuin eval-mixed --model <dir> [--test <mixed.tsv>] [--zh-test <zh.tsv>...] [--en-words <words.txt> [--en-top N]] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
 ";
@@ -290,6 +291,40 @@ fn main() -> std::io::Result<()> {
                 zhuin_core::eval::evaluate_shown(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"), shown)
             };
             println!("{}", rep);
+        }
+        "eval-mixed" => {
+            let mut engine = load_model(Path::new(&req(rest, "--model")))?;
+            let verbose = has(rest, "--verbose");
+            if let Some(p) = flag(rest, "--test") {
+                let cases = zhuin_core::eval::load_mixed_cases(BufReader::new(File::open(&p)?))?;
+                let rep = zhuin_core::eval::evaluate_mixed(&mut engine, &cases, verbose);
+                println!("== Mixed test ({p}) ==\n{rep}");
+            }
+            for zp in flags(rest, "--zh-test") {
+                let cases = load_cases(BufReader::new(File::open(&zp)?))?;
+                let (sents, bad_s, syls, bad_c) = zhuin_core::eval::evaluate_zh_false_english(&mut engine, &cases, verbose);
+                println!(
+                    "== Pure Chinese false-English ({zp}) ==\n  sentences: {bad_s} / {sents} ({:.3}%), ascii chars: {bad_c} / {syls} syls",
+                    if sents == 0 { 0.0 } else { 100.0 * bad_s as f64 / sents as f64 }
+                );
+            }
+            if let Some(ep) = flag(rest, "--en-words") {
+                let top = flag(rest, "--en-top").and_then(|s| s.parse::<usize>().ok()).unwrap_or(5000);
+                let text = fs::read_to_string(&ep)?;
+                let words: Vec<String> = text
+                    .lines()
+                    .filter_map(|l| l.split_whitespace().next())
+                    .filter(|w| !w.is_empty() && w.chars().all(|c| c.is_ascii_lowercase()))
+                    .take(top)
+                    .map(String::from)
+                    .collect();
+                let (total, exact, exact_or_cand) = zhuin_core::eval::evaluate_en_wordlist(&mut engine, &words, verbose);
+                println!(
+                    "== English wordlist ({ep}, top {total}) ==\n  auto exact   : {exact} / {total} ({:.2}%)\n  exact+cand   : {exact_or_cand} / {total} ({:.2}%)",
+                    if total == 0 { 0.0 } else { 100.0 * exact as f64 / total as f64 },
+                    if total == 0 { 0.0 } else { 100.0 * exact_or_cand as f64 / total as f64 }
+                );
+            }
         }
         "candidates" => {
             let mut engine = load_model(Path::new(&req(rest, "--model")))?;

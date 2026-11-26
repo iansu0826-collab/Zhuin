@@ -278,6 +278,8 @@ const MAX_USER_SPANS: usize = 6;
 pub const MAX_USER_TRIGRAMS: usize = 30_000;
 /// Most picked candidates remembered.
 pub const MAX_PICKS: usize = 20_000;
+/// Most mixed Chinese-English preferences / personal English words remembered (F1).
+pub const MAX_MIXED_PREFS: usize = 5_000;
 /// Bonus (ln) for a measure word right after a number.
 const MEASURE_BONUS: f64 = 6.5;
 
@@ -317,6 +319,10 @@ pub struct Engine {
     /// see [`Engine::convert_in_context`]).
     last_words: HashMap<Vec<u16>, String>,
     unsaved_last_words: Vec<(Vec<u16>, String)>,
+    /// User mixed-input preferences and personal English words (F1), keyed by lowercase ASCII:
+    /// `true` = prefer English / known personal English word, `false` = prefer Chinese.
+    mixed_prefs: HashMap<String, bool>,
+    unsaved_mixed_prefs: Vec<(String, Option<bool>)>,
     /// Words whose sentence learning was forgotten since the user file was last appended to.
     user_forgotten: Vec<String>,
     learning: bool,
@@ -372,6 +378,8 @@ impl Engine {
             unsaved_last_choice: Vec::new(),
             last_words: HashMap::new(),
             unsaved_last_words: Vec::new(),
+            mixed_prefs: HashMap::new(),
+            unsaved_mixed_prefs: Vec::new(),
             user_forgotten: Vec::new(),
             learning: true,
             use_last_words: true,
@@ -1216,6 +1224,8 @@ impl Engine {
             self.unsaved_last_choice.clear();
             self.last_words.clear();
             self.unsaved_last_words.clear();
+            self.mixed_prefs.clear();
+            self.unsaved_mixed_prefs.clear();
         }
         if sentences {
             self.lm.clear_overlay();
@@ -1487,6 +1497,10 @@ impl Engine {
             self.last_words.remove(&k);
             self.unsaved_last_words.push((k, String::new()));
         }
+        let mk = text.trim().to_ascii_lowercase();
+        if !mk.is_empty() && self.mixed_prefs.remove(&mk).is_some() {
+            self.unsaved_mixed_prefs.push((mk, None));
+        }
         // Sentence learning: the word sequences with this word, and the model overlay built from them.
         let has = |k: &(String, String, String)| k.0 == text || k.1 == text || k.2 == text;
         let before = self.user_counts.len();
@@ -1534,6 +1548,66 @@ impl Engine {
         self.last_words.get(&key).map(|s| s.as_str())
     }
 
+    /// Remember a user's mixed Chinese-English preference or personal English word (F1):
+    /// `english = true` marks `keys` as preferred/known English; `english = false` marks `keys`
+    /// as preferred Chinese (when the user converted an English item back to Bopomofo).
+    pub fn record_mixed_pref(&mut self, keys: &str, english: bool) {
+        if !self.learning {
+            return;
+        }
+        let k = keys.trim().to_ascii_lowercase();
+        if k.is_empty() || k.len() > 32 || !k.is_ascii() || k.bytes().any(|b| b <= b' ' || b == 0x7f) {
+            return;
+        }
+        if self.mixed_prefs.get(&k) == Some(&english) {
+            return;
+        }
+        if self.mixed_prefs.len() >= MAX_MIXED_PREFS && !self.mixed_prefs.contains_key(&k) {
+            return;
+        }
+        self.mixed_prefs.insert(k.clone(), english);
+        self.unsaved_mixed_prefs.push((k, Some(english)));
+    }
+
+    /// Learned mixed-input preference for `keys` (`Some(true)` = English, `Some(false)` = Chinese).
+    pub fn mixed_pref(&self, keys: &str) -> Option<bool> {
+        if !self.learning {
+            return None;
+        }
+        let k = keys.trim().to_ascii_lowercase();
+        self.mixed_prefs.get(&k).copied()
+    }
+
+    /// True when `word` is in the built-in English lexicon or learned as a personal English word
+    /// (and not explicitly overridden to Chinese by the user).
+    pub fn is_known_english(&self, word: &str) -> bool {
+        match self.mixed_pref(word) {
+            Some(v) => v,
+            None => crate::english::is_word(word),
+        }
+    }
+
+    /// True when `word` is a common English word (`tier >= min_tier`) or learned personal English.
+    pub fn is_common_english(&self, word: &str, min_tier: u8) -> bool {
+        match self.mixed_pref(word) {
+            Some(v) => v,
+            None => crate::english::is_common_word(word, min_tier),
+        }
+    }
+
+    /// True when `word` is a known (built-in or personal) English word (len >= 2) plus trailing digits.
+    pub fn is_english_plus_digits(&self, word: &str) -> bool {
+        let bytes = word.as_bytes();
+        let mut split = bytes.len();
+        while split > 0 && bytes[split - 1].is_ascii_digit() {
+            split -= 1;
+        }
+        if split == bytes.len() || split < 2 {
+            return false;
+        }
+        self.is_known_english(&word[..split])
+    }
+
     /// New last-choice records as `syllable<TAB>text` lines (syllable = packed number); marks them saved.
     pub fn take_unsaved_last_choices(&mut self) -> String {
         let mut out = String::new();
@@ -1542,6 +1616,14 @@ impl Engine {
         }
         for (k, t) in self.unsaved_last_words.drain(..) {
             out.push_str(&format!("{}\t{}\n", word_key(&k), t));
+        }
+        for (k, v) in self.unsaved_mixed_prefs.drain(..) {
+            let val = match v {
+                Some(true) => "1",
+                Some(false) => "0",
+                None => "",
+            };
+            out.push_str(&format!("en:{}\t{}\n", k, val));
         }
         out
     }
@@ -1557,10 +1639,15 @@ impl Engine {
         for (k, t) in words {
             writeln!(w, "{k}\t{t}")?;
         }
+        let mut prefs: Vec<_> = self.mixed_prefs.iter().collect();
+        prefs.sort();
+        for (k, &v) in prefs {
+            writeln!(w, "en:{k}\t{}", if v { "1" } else { "0" })?;
+        }
         Ok(())
     }
     pub fn last_choices_len(&self) -> usize {
-        self.last_choice.len() + self.last_words.len()
+        self.last_choice.len() + self.last_words.len() + self.mixed_prefs.len()
     }
     /// Load last-choice records; later lines win. Returns the number of lines read.
     pub fn load_last_choices<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
@@ -1568,7 +1655,27 @@ impl Engine {
         for line in r.lines() {
             let line = line?;
             if let Some((k, t)) = line.trim_end_matches(['\r', '\n']).split_once('\t') {
-                if let Ok(k) = k.parse::<u16>() {
+                if let Some(mk) = k.strip_prefix("en:") {
+                    if !mk.is_empty() && mk.len() <= 32 && mk.is_ascii() {
+                        n += 1;
+                        match t {
+                            "1" => {
+                                if self.mixed_prefs.len() < MAX_MIXED_PREFS || self.mixed_prefs.contains_key(mk) {
+                                    self.mixed_prefs.insert(mk.to_string(), true);
+                                }
+                            }
+                            "0" => {
+                                if self.mixed_prefs.len() < MAX_MIXED_PREFS || self.mixed_prefs.contains_key(mk) {
+                                    self.mixed_prefs.insert(mk.to_string(), false);
+                                }
+                            }
+                            "" => {
+                                self.mixed_prefs.remove(mk);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if let Ok(k) = k.parse::<u16>() {
                     n += 1;
                     if t.is_empty() {
                         self.last_choice.remove(&k); // forgotten

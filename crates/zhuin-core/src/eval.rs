@@ -204,3 +204,204 @@ pub fn evaluate_learning(engine: &mut Engine, cases: &[Case], verbose: bool) -> 
     }
     rep
 }
+
+// ------------------------------------------------ mixed Chinese-English eval
+
+/// One mixed Chinese-English typing test case (G1).
+///
+/// Format in TSV: `category<TAB>keys<TAB>expected` (trailing spaces in `keys` and `expected`
+/// are preserved). Categories starting with `en_cand` check that pressing Down on the preedit
+/// offers `expected` in the candidate list; all other categories commit with Enter and compare
+/// the committed text directly.
+pub struct MixedCase {
+    pub category: String,
+    pub keys: String,
+    pub expected: String,
+}
+
+pub fn load_mixed_cases<R: BufRead>(r: R) -> io::Result<Vec<MixedCase>> {
+    let mut cases = Vec::new();
+    for line in r.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut it = line.split('\t');
+        let (Some(cat), Some(keys), Some(expected)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        cases.push(MixedCase {
+            category: cat.trim().to_string(),
+            keys: keys.to_string(),
+            expected: expected.to_string(),
+        });
+    }
+    Ok(cases)
+}
+
+#[derive(Default, Debug)]
+pub struct CategoryStats {
+    pub category: String,
+    pub total: usize,
+    pub passed: usize,
+}
+
+#[derive(Default, Debug)]
+pub struct MixedReport {
+    pub total: usize,
+    pub passed: usize,
+    pub categories: Vec<CategoryStats>,
+}
+
+impl MixedReport {
+    pub fn accuracy(&self) -> f64 {
+        ratio(self.passed, self.total)
+    }
+}
+
+impl fmt::Display for MixedReport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for c in &self.categories {
+            writeln!(
+                f,
+                "  {:<18} : {:4} / {:4}  ({:6.2}%)",
+                c.category,
+                c.passed,
+                c.total,
+                100.0 * ratio(c.passed, c.total)
+            )?;
+        }
+        write!(
+            f,
+            "mixed total          : {:4} / {:4}  ({:6.2}%)",
+            self.passed,
+            self.total,
+            100.0 * self.accuracy()
+        )
+    }
+}
+
+fn type_keys(session: &mut crate::Session, engine: &mut Engine, keys: &str) {
+    for c in keys.chars() {
+        let shift = c.is_ascii_uppercase();
+        session.handle_key(engine, crate::Key::Char(c.to_ascii_lowercase()), shift);
+    }
+}
+
+/// Evaluate mixed Chinese-English typing cases through [`crate::Session`].
+pub fn evaluate_mixed(engine: &mut Engine, cases: &[MixedCase], verbose: bool) -> MixedReport {
+    let mut rep = MixedReport::default();
+    let mut cat_idx: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for case in cases {
+        let mut s = crate::Session::new();
+        type_keys(&mut s, engine, &case.keys);
+        let (ok, got) = if case.category == "en_cand" {
+            // Check that the preedit stayed non-ASCII Chinese and Down offers the English word.
+            let stayed_zh = !s.preedit().chars().all(|c| c.is_ascii());
+            s.handle_key(engine, crate::Key::Down, false);
+            let mut found = false;
+            let pages = s.page_count().max(1);
+            let mut all_cands = Vec::new();
+            for _ in 0..pages {
+                for (_, t) in s.page_candidates() {
+                    if t.trim() == case.expected.trim() {
+                        found = true;
+                    }
+                    if all_cands.len() < 12 {
+                        all_cands.push(t);
+                    }
+                }
+                s.handle_key(engine, crate::Key::PageDown, false);
+            }
+            (stayed_zh && found, format!("preedit={:?} cands={:?}", s.preedit(), all_cands))
+        } else {
+            s.handle_key(engine, crate::Key::Enter, false);
+            let committed = s.take_commit();
+            (committed == case.expected, committed)
+        };
+
+        let idx = *cat_idx.entry(case.category.clone()).or_insert_with(|| {
+            let i = rep.categories.len();
+            rep.categories.push(CategoryStats { category: case.category.clone(), total: 0, passed: 0 });
+            i
+        });
+        rep.categories[idx].total += 1;
+        rep.total += 1;
+        if ok {
+            rep.categories[idx].passed += 1;
+            rep.passed += 1;
+        } else if verbose {
+            println!(
+                "MISS  [{}] keys={:?}\n      expected: {:?}\n      got     : {:?}",
+                case.category, case.keys, case.expected, got
+            );
+        }
+    }
+    rep
+}
+
+/// Measure false English detections on pure Chinese sentences (from `reading<TAB>text` TSV).
+/// Returns `(sentences, false_en_sentences, syllables, false_en_chars)`.
+pub fn evaluate_zh_false_english(engine: &mut Engine, cases: &[Case], verbose: bool) -> (usize, usize, usize, usize) {
+    let (mut sents, mut bad_sents, mut syls, mut bad_chars) = (0, 0, 0, 0);
+    for case in cases {
+        if case.reading.is_empty() {
+            continue;
+        }
+        let keys: String = case.reading.iter().map(|&s| crate::keyboard::syllable_keys(s)).collect();
+        let mut sess = crate::Session::new();
+        type_keys(&mut sess, engine, &keys);
+        sess.handle_key(engine, crate::Key::Enter, false);
+        let out = sess.take_commit();
+        let ascii_alpha = out.chars().filter(|c| c.is_ascii_alphabetic()).count();
+        sents += 1;
+        syls += case.reading.len();
+        if ascii_alpha > 0 {
+            bad_sents += 1;
+            bad_chars += ascii_alpha;
+            if verbose {
+                println!("ZH->EN  expected: {}  keys: {:?}  got: {:?}", case.text, keys, out);
+            }
+        }
+    }
+    (sents, bad_sents, syls, bad_chars)
+}
+
+/// Measure English word preservation on a list of lowercase English words typed with Space.
+/// Returns `(total, exact_match, stayed_english_or_cand)`.
+pub fn evaluate_en_wordlist(engine: &mut Engine, words: &[String], verbose: bool) -> (usize, usize, usize) {
+    let (mut total, mut exact, mut exact_or_cand) = (0, 0, 0);
+    let mut shown_miss = 0;
+    for w in words {
+        let keys = format!("{w} ");
+        let mut sess = crate::Session::new();
+        type_keys(&mut sess, engine, &keys);
+        let pre = sess.preedit().to_string();
+        if pre == keys {
+            exact += 1;
+            exact_or_cand += 1;
+        } else {
+            // Check if offered in candidate list when pressing Down
+            sess.handle_key(engine, crate::Key::Down, false);
+            let mut in_cand = false;
+            let pages = sess.page_count().max(1);
+            for _ in 0..pages {
+                if sess.page_candidates().iter().any(|(_, t)| t.trim() == w.as_str()) {
+                    in_cand = true;
+                    break;
+                }
+                sess.handle_key(engine, crate::Key::PageDown, false);
+            }
+            if in_cand {
+                exact_or_cand += 1;
+            }
+            if verbose && shown_miss < 40 {
+                println!("EN->ZH  word={:?}  got={:?}  in_cand={}", w, pre, in_cand);
+                shown_miss += 1;
+            }
+        }
+        total += 1;
+    }
+    (total, exact, exact_or_cand)
+}

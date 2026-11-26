@@ -198,13 +198,16 @@ fn full_width_chinese_mode_converts_english_and_numbers_to_full_width() {
         assert_eq!(s.take_commit(), want, "keys={keys}");
     }
 
-    // Short English candidate in full-width mode
+    // Short English auto-detection ("so ") and candidate ("up ") in full-width mode
     typ(&mut s, &mut e, "so ");
-    s.handle_key(&mut e, Key::Down, false);
-    let idx = s.page_candidates().iter().position(|(_, t)| t == "ｓｏ　").expect("full-width so candidate");
-    s.select_row(&mut e, idx);
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "ｓｏ　");
+    typ(&mut s, &mut e, "up ");
+    s.handle_key(&mut e, Key::Down, false);
+    let idx = s.page_candidates().iter().position(|(_, t)| t == "ｕｐ　").expect("full-width up candidate");
+    s.select_row(&mut e, idx);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "ｕｐ　");
 
     // Up (Bopomofo raw commit) keeps capitalised English full-width
     typ(&mut s, &mut e, "su3i");
@@ -1489,14 +1492,138 @@ fn down_on_an_english_word_offers_the_bopomofo_reading() {
 #[test]
 fn short_english_words_are_offered_as_candidates() {
     let (mut e, mut s) = (engine(), Session::new());
-    typ(&mut s, &mut e, "so "); // ㄋㄟ: valid Bopomofo, so it stays Chinese ...
-    assert_ne!(s.preedit(), "so ");
-    s.handle_key(&mut e, Key::Down, false); // ... but "so" is in the list
-    let idx = s.page_candidates().iter().position(|(_, t)| t.trim() == "so").unwrap();
+    // "up " (ㄧㄣ = 音): real 1st-tone Bopomofo, so it stays Chinese and offers "up " in the list.
+    typ(&mut s, &mut e, "up ");
+    assert_eq!(s.preedit(), "音");
+    s.handle_key(&mut e, Key::Down, false);
+    let idx = s.page_candidates().iter().position(|(_, t)| t.trim() == "up").unwrap();
     s.select_row(&mut e, idx);
     typ(&mut s, &mut e, "su3");
     s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "up 你");
+    // "so " / "go " (ㄋㄟ / ㄕㄟ): no real 1st-tone Chinese syllable -> auto-English on Space.
+    typ(&mut s, &mut e, "so su3");
+    s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "so 你");
+}
+
+#[test]
+fn english_lexicon_protects_words_and_splits_trailing_chinese() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let commit = |s: &mut Session, e: &mut Engine, keys: &str| {
+        typ(s, e, keys);
+        s.handle_key(e, Key::Enter, false);
+        s.take_commit()
+    };
+    // Known English words + digits / tone keys stay English (not split into Bopomofo).
+    assert_eq!(commit(&mut s, &mut e, "gpt4"), "gpt4");
+    assert_eq!(commit(&mut s, &mut e, "pixel4"), "pixel4");
+    assert_eq!(commit(&mut s, &mut e, "opus4"), "opus4");
+    assert_eq!(commit(&mut s, &mut e, "syrup "), "syrup ");
+    assert_eq!(commit(&mut s, &mut e, "think "), "think ");
+    assert_eq!(commit(&mut s, &mut e, "win10 "), "win10 ");
+    // English + 2-key 1st-tone Chinese splits automatically when prefix is a known English word.
+    assert_eq!(commit(&mut s, &mut e, "hellogj "), "hello輸");
+    assert_eq!(commit(&mut s, &mut e, "helloz; "), "hello方");
+    // Pure digits after English stay alphanumeric (win10, hello10).
+    assert_eq!(commit(&mut s, &mut e, "hello10 "), "hello10 ");
+    // English + 1-key toned Chinese splits after a known English prefix.
+    assert_eq!(commit(&mut s, &mut e, "hellog4"), "hello是");
+    // Known English prefix beats longer split that steals a trailing letter (docker + u3 vs docke + ru3).
+    assert_eq!(commit(&mut s, &mut e, "dockeru3"), "docker以");
+    // Capitalised known English word + trailing Chinese still splits.
+    typ(&mut s, &mut e, "su3i");
+    s.handle_key(&mut e, Key::Char('p'), true);
+    typ(&mut s, &mut e, "honewu0 ");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你iPhone天");
+}
+
+#[test]
+fn b1_rescues_missed_tone_chinese_without_breaking_oov_english() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let commit = |s: &mut Session, e: &mut Engine, keys: &str| {
+        typ(s, e, keys);
+        s.handle_key(e, Key::Enter, false);
+        s.take_commit()
+    };
+    // Missed tone / Space inside common Chinese words is rescued at the boundary.
+    assert_eq!(commit(&mut s, &mut e, "sucl3"), "你好");
+    assert_eq!(commit(&mut s, &mut e, "rupwu0 "), "今天");
+    assert_eq!(commit(&mut s, &mut e, "hkg4"), "測試");
+    assert_eq!(commit(&mut s, &mut e, "w9j0 "), "台灣");
+    // OOV English words stay English.
+    assert_eq!(commit(&mut s, &mut e, "starlink "), "starlink ");
+    assert_eq!(commit(&mut s, &mut e, "antigravity "), "antigravity ");
+    assert_eq!(commit(&mut s, &mut e, "duckdb "), "duckdb ");
+    assert_eq!(commit(&mut s, &mut e, "pydantic "), "pydantic ");
+    // Genuine <English><Chinese> splits are not swallowed by B1.
+    assert_eq!(commit(&mut s, &mut e, "hellosu3"), "hello你");
+    assert_eq!(commit(&mut s, &mut e, "hellowu0 "), "hello天");
+}
+
+#[test]
+fn f1_remembers_mixed_preferences_and_personal_english_words() {
+    let (mut e, mut s) = (engine(), Session::new());
+    // 1. Picking a short English candidate promotes it to slot 1 next time.
+    typ(&mut s, &mut e, "up ");
+    s.handle_key(&mut e, Key::Down, false);
+    let idx = s.page_candidates().iter().position(|(_, t)| t.trim() == "up").unwrap();
+    s.select_row(&mut e, idx);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "up ");
+    assert_eq!(e.mixed_pref("up"), Some(true));
+    typ(&mut s, &mut e, "up ");
+    s.handle_key(&mut e, Key::Down, false);
+    let cands: Vec<String> = s.page_candidates().into_iter().map(|(_, t)| t).collect();
+    assert_eq!(cands[1].trim(), "up", "promoted to slot 1: {cands:?}");
+    s.reset();
+
+    // 2. Committing an OOV English word learns it as a personal English word.
+    typ(&mut s, &mut e, "mycorp ");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "mycorp ");
+    assert!(e.is_known_english("mycorp"));
+    // Learned personal word now protects trailing tone keys and enables 2-key / 1-key Chinese splits.
+    typ(&mut s, &mut e, "mycorp4");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "mycorp4");
+    typ(&mut s, &mut e, "mycorpgj ");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "mycorp輸");
+    typ(&mut s, &mut e, "mycorpg4");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "mycorp是");
+
+    // 3. Converting an English item back to Bopomofo via Down records a Chinese preference.
+    typ(&mut s, &mut e, "so ");
+    s.handle_key(&mut e, Key::Down, false);
+    s.select_row(&mut e, 1); // choose Bopomofo reading
+    s.reset();
+    assert_eq!(e.mixed_pref("so"), Some(false));
+
+    // 4. Persists through last_choice.tsv save/load and clears on forget / reset_learning.
+    let mut buf = Vec::new();
+    e.save_last_choices(&mut buf).unwrap();
+    let mut e2 = engine();
+    e2.load_last_choices(buf.as_slice()).unwrap();
+    assert_eq!(e2.mixed_pref("up"), Some(true));
+    assert_eq!(e2.mixed_pref("mycorp"), Some(true));
+    assert_eq!(e2.mixed_pref("so"), Some(false));
+    e2.forget("mycorp");
+    assert_eq!(e2.mixed_pref("mycorp"), None);
+    e2.reset_learning(true, false);
+    assert_eq!(e2.mixed_pref("up"), None);
+    assert_eq!(e2.mixed_pref("so"), None);
+
+    // 5. Private mode (learning off) records nothing.
+    let mut priv_e = engine();
+    priv_e.set_learning(false);
+    typ(&mut s, &mut priv_e, "secretproj ");
+    s.handle_key(&mut priv_e, Key::Enter, false);
+    let _ = s.take_commit();
+    priv_e.set_learning(true);
+    assert_eq!(priv_e.mixed_pref("secretproj"), None);
 }
 
 #[test]

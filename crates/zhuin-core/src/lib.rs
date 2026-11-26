@@ -2,6 +2,7 @@
 
 pub mod bopomofo;
 pub mod engine;
+pub mod english;
 pub mod emoji;
 pub mod eval;
 pub mod fxhash;

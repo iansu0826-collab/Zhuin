@@ -1,0 +1,347 @@
+# Mixed Chinese-English typing regression & evaluation set (G1).
+# Format: category<TAB>keys<TAB>expected
+# Notes:
+# - Uppercase letters in `keys` mean Shift+letter.
+# - Trailing spaces in `keys` and `expected` are significant.
+# - `en_cand` verifies the preedit stays Chinese and pressing Down offers `expected`.
+
+# --- 1. Pure English words (including words ending in 2-key / 3-key Bopomofo syllables) ---
+en_word	hello 	hello 
+en_word	beautiful 	beautiful 
+en_word	careful 	careful 
+en_word	useful 	useful 
+en_word	wonderful 	wonderful 
+en_word	powerful 	powerful 
+en_word	paul 	paul 
+en_word	haul 	haul 
+en_word	syrup 	syrup 
+en_word	consul 	consul 
+en_word	think 	think 
+en_word	check 	check 
+en_word	back 	back 
+en_word	week 	week 
+en_word	feel 	feel 
+en_word	real 	real 
+en_word	deal 	deal 
+en_word	hotel 	hotel 
+en_word	metal 	metal 
+en_word	normal 	normal 
+en_word	special 	special 
+en_word	global 	global 
+en_word	local 	local 
+en_word	final 	final 
+en_word	signal 	signal 
+en_word	portal 	portal 
+en_word	pixel 	pixel 
+en_word	kernel 	kernel 
+en_word	channel 	channel 
+en_word	model 	model 
+en_word	panel 	panel 
+en_word	level 	level 
+en_word	excel 	excel 
+en_word	intel 	intel 
+en_word	email 	email 
+en_word	gmail 	gmail 
+en_word	install 	install 
+en_word	group 	group 
+en_word	soul 	soul 
+en_word	step 	step 
+en_word	keep 	keep 
+en_word	deep 	deep 
+en_word	sleep 	sleep 
+en_word	speak 	speak 
+en_word	break 	break 
+en_word	black 	black 
+en_word	quick 	quick 
+en_word	click 	click 
+en_word	stack 	stack 
+en_word	block 	block 
+en_word	track 	track 
+en_word	drink 	drink 
+en_word	thank 	thank 
+en_word	bank 	bank 
+en_word	rank 	rank 
+en_word	link 	link 
+en_word	disk 	disk 
+en_word	task 	task 
+en_word	also 	also 
+en_word	ago 	ago 
+en_word	default 	default 
+en_word	backup 	backup 
+en_word	startup 	startup 
+en_word	rustup 	rustup 
+en_word	github 	github 
+en_word	python 	python 
+en_word	docker 	docker 
+en_word	chrome 	chrome 
+en_word	windows 	windows 
+en_word	linux 	linux 
+en_word	android 	android 
+en_word	iphone 	iphone 
+en_word	macbook 	macbook 
+en_word	chatgpt 	chatgpt 
+en_word	claude 	claude 
+en_word	gemini 	gemini 
+en_word	deepseek 	deepseek 
+en_word	typescript 	typescript 
+en_word	kubernetes 	kubernetes 
+en_word	youtube 	youtube 
+en_word	discord 	discord 
+en_word	su3Paul 	你Paul 
+en_word	su3Beautiful 	你Beautiful 
+en_word	iPhone 	iPhone 
+en_word	macOS 	macOS 
+
+# --- 2. English + numbers / versions (must stay English, not split on digit tone keys) ---
+en_num	gpt4	gpt4
+en_num	gpt3	gpt3
+en_num	pixel4	pixel4
+en_num	pixel6	pixel6
+en_num	pixel7	pixel7
+en_num	opus4	opus4
+en_num	claude3	claude3
+en_num	claude4	claude4
+en_num	gemini3	gemini3
+en_num	llama3	llama3
+en_num	deepseek3	deepseek3
+en_num	unreal4	unreal4
+en_num	link4	link4
+en_num	rank4	rank4
+en_num	model4	model4
+en_num	final4	final4
+en_num	local4	local4
+en_num	week4	week4
+en_num	step4	step4
+en_num	group3	group3
+en_num	soul4	soul4
+en_num	check4	check4
+en_num	back4	back4
+en_num	portal4	portal4
+en_num	level4	level4
+en_num	panel4	panel4
+en_num	excel4	excel4
+en_num	intel4	intel4
+en_num	asus4	asus4
+en_num	nexus4	nexus4
+en_num	plus4	plus4
+en_num	prompt4	prompt4
+en_num	script3	script3
+en_num	win10 	win10 
+en_num	win11 	win11 
+en_num	covid19 	covid19 
+en_num	note8 	note8 
+en_num	iphone16 	iphone16 
+en_num	iphone14	iphone14
+en_num	base64	base64
+en_num	utf8 	utf8 
+en_num	html5 	html5 
+en_num	es6	es6
+en_num	h264	h264
+en_num	ipv4	ipv4
+en_num	ipv6	ipv6
+en_num	http2 	http2 
+en_num	a18 	a18 
+en_num	s20 	s20 
+
+# --- 3. Short English words with NO real 1st-tone Chinese syllable (auto-English on Space) ---
+en_short_auto	a 	a 
+en_short_auto	e 	e 
+en_short_auto	so 	so 
+en_short_auto	go 	go 
+en_short_auto	yo 	yo 
+en_short_auto	sup 	sup 
+en_short_auto	hk 	hk 
+en_short_auto	su 	su 
+
+# --- 4. Short English words colliding with real 1st-tone Chinese (offered in Down candidates) ---
+en_cand	i 	i
+en_cand	no 	no
+en_cand	up 	up
+en_cand	ai 	ai
+en_cand	ui 	ui
+en_cand	vm 	vm
+en_cand	dj 	dj
+en_cand	jp 	jp
+en_cand	fm 	fm
+en_cand	ap 	ap
+en_cand	co 	co
+en_cand	el 	el
+en_cand	al 	al
+en_cand	jo 	jo
+en_cand	rm 	rm
+en_cand	cp 	cp
+en_cand	dl 	dl
+en_cand	ru 	ru
+en_cand	mp 	mp
+
+# --- 5. English immediately followed by 3-key 1st-tone Chinese ---
+en_zh_tone1_3k	hellowu0 	hello天
+en_zh_tone1_3k	releaseru8 	release家
+en_zh_tone1_3k	iPhonewu0 	iPhone天
+en_zh_tone1_3k	iPhoneru8 	iPhone家
+en_zh_tone1_3k	pythonvup 	python新
+en_zh_tone1_3k	docker2ji 	docker多
+en_zh_tone1_3k	githubgji 	github說
+en_zh_tone1_3k	chrome5jo 	chrome追
+en_zh_tone1_3k	su3MacBookwu0 	你MacBook天
+en_zh_tone1_3k	gpt4wu0 	gpt4天
+
+# --- 6. English immediately followed by 2-key 1st-tone Chinese ---
+en_zh_tone1_2k	hellogj 	hello書
+en_zh_tone1_2k	iphonegj 	iphone書
+en_zh_tone1_2k	iphoneru 	iphone機
+en_zh_tone1_2k	chromed9 	chrome開
+en_zh_tone1_2k	pythonel 	python高
+en_zh_tone1_2k	dockertk 	docker車
+en_zh_tone1_2k	releaseg. 	release收
+en_zh_tone1_2k	github1; 	github幫
+en_zh_tone1_2k	lineg/ 	line生
+en_zh_tone1_2k	macru 	mac機
+en_zh_tone1_2k	appd9 	app開
+en_zh_tone1_2k	code5p 	code真
+en_zh_tone1_2k	server2/ 	server登
+en_zh_tone1_2k	linuxg/ 	linux生
+en_zh_tone1_2k	iPhonegj 	iPhone書
+en_zh_tone1_2k	su3GitHubd9 	你GitHub開
+
+# --- 7. English immediately followed by toned Chinese (2+ keys) ---
+en_zh_toned	release2jo4187	release對吧
+en_zh_toned	iPhone-4g.3	iPhone二手
+en_zh_toned	hellosu3cl3	hello你好
+en_zh_toned	pythonvu,3t/6g4	python寫程式
+en_zh_toned	dockerql3fu3x96	docker跑起來
+en_zh_toned	github5j0 04	github專案
+en_zh_toned	chromecl3a04	chrome好慢
+en_zh_toned	bugvu. cl3xk7	bug修好了
+en_zh_toned	api5j/ 2j04	api中斷
+en_zh_toned	codeao6jp4wu6	code沒問題
+en_zh_toned	linevmp4vu6	line訊息
+en_zh_toned	mailg. 2l4xk7	mail收到了
+en_zh_toned	app2831j4d9 	app打不開
+
+# --- 8. English immediately followed by 1-key toned Chinese ---
+en_zh_1k_toned	hellog4	hello是
+en_zh_1k_toned	iphoneg4	iphone是
+en_zh_1k_toned	pythong4	python是
+en_zh_1k_toned	dockerg4	docker是
+en_zh_1k_toned	githubg4	github是
+en_zh_1k_toned	chromeg4	chrome是
+en_zh_1k_toned	releaseg4	release是
+en_zh_1k_toned	lineg4	line是
+en_zh_1k_toned	helloy4	hello自
+en_zh_1k_toned	pythong6	python時
+en_zh_1k_toned	iphonen4	iphone四
+en_zh_1k_toned	dockeru3	docker以
+en_zh_1k_toned	iPhoneg4	iPhone是
+en_zh_1k_toned	gpt4g4	gpt4是
+
+# --- 9. Full mixed Chinese-English sentences ---
+zh_en_zh	ji3vu;3a93iphone g.3ru 	我想買iphone 手機
+zh_en_zh	ji3vu;3a93iPhoneg.3ru 	我想買iPhone手機
+zh_en_zh	5k4ek7release 2jo4187	這個release 對吧
+zh_en_zh	1; ji3check u6vu84	幫我check 一下
+zh_en_zh	1; ji3checku6vu84	幫我check一下
+zh_en_zh	au/6wu0 meeting fm3vul 	明天meeting 取消
+zh_en_zh	m/4python vu,3t/6g4	用python 寫程式
+zh_en_zh	m/4pythonvu,3t/6g4	用python寫程式
+zh_en_zh	d04youtube u/3qu04	看youtube 影片
+zh_en_zh	2/ bj4gmail 5;4cl4	登入gmail 帳號
+zh_en_zh	0 5j; docker cj06ru/4	安裝docker 環境
+zh_en_zh	g/ ru6windows vu4wj/3	升級windows 系統
+zh_en_zh	g/ ru6win11 vu4wj/3	升級win11 系統
+zh_en_zh	5 m06typescript m3z83	支援typescript 語法
+zh_en_zh	gk42u/4wifi au4a83	設定wifi 密碼
+zh_en_zh	283d9 chrome xu.6x03fu4	打開chrome 瀏覽器
+zh_en_zh	xu062l4server hk4g4	連到server 測試
+zh_en_zh	ji3ap7m/4gpt4 vu,3code	我們用gpt4 寫code
+
+# --- 10. Out-of-order Bopomofo keys (must still reorder properly) ---
+zh_reordered	us3cl3	你好
+zh_reordered	su3lc3	你好
+zh_reordered	hellous3	hello你
+zh_reordered	pythonlc3	python好
+
+# --- 11. Pure Chinese containing English-looking Dachen keystrokes (0% false English) ---
+zh_pure	so4bj/6	內容
+zh_pure	go65 2l4	誰知道
+zh_pure	up m,4	音樂
+zh_pure	al au 	貓咪
+zh_pure	co nk4	黑色
+zh_pure	ck gjo3	喝水
+zh_pure	ep ji3x96	跟我來
+zh_pure	ek ek7	哥哥
+zh_pure	el vu/4	高興
+zh_pure	ul41j4ul4	要不要
+zh_pure	ful ap6	敲門
+zh_pure	rup wu0 	今天
+zh_pure	vul3sul3	小鳥
+zh_pure	g.3ru 	手機
+zh_pure	d04gj 	看書
+zh_pure	283d9 	打開
+zh_pure	su3cl3	你好
+
+# --- 12. OOV English words not in the 46k lexicon (must stay English, never rescued as Chinese) ---
+en_oov	duckdb 	duckdb 
+en_oov	starlink 	starlink 
+en_oov	langgraph 	langgraph 
+en_oov	langchain 	langchain 
+en_oov	hypervisor 	hypervisor 
+en_oov	supermicro 	supermicro 
+en_oov	antigravity 	antigravity 
+en_oov	fastapi 	fastapi 
+en_oov	pydantic 	pydantic 
+en_oov	kubectl 	kubectl 
+en_oov	ripgrep 	ripgrep 
+en_oov	alacritty 	alacritty 
+en_oov	wezterm 	wezterm 
+en_oov	zellij 	zellij 
+en_oov	polars 	polars 
+en_oov	clickhouse 	clickhouse 
+en_oov	tailscale 	tailscale 
+en_oov	wireguard 	wireguard 
+en_oov	proxmox 	proxmox 
+en_oov	portainer 	portainer 
+en_oov	ollama 	ollama 
+en_oov	vllm 	vllm 
+en_oov	sglang 	sglang 
+en_oov	litellm 	litellm 
+en_oov	coolify 	coolify 
+en_oov	oxlint 	oxlint 
+en_oov	compal 	compal 
+en_oov	liteon 	liteon 
+en_oov	spoonful 	spoonful 
+en_oov	overhaul 	overhaul 
+en_oov	bucketful 	bucketful 
+en_oov	realtek 	realtek 
+en_oov	phison 	phison 
+en_oov	winbond 	winbond 
+en_oov	gogoro 	gogoro 
+en_oov	kymco 	kymco 
+
+# --- 13. Missed-tone Chinese words (B1 recovery at tone/Space boundary) ---
+zh_missed_tone	sucl3	你好
+zh_missed_tone	5kek7	這個
+zh_missed_tone	aou.3	沒有
+zh_missed_tone	hkg4	測試
+zh_missed_tone	g/ru6	升級
+zh_missed_tone	vuwj/3	系統
+zh_missed_tone	jpwu6	問題
+zh_missed_tone	52l4	知道
+zh_missed_tone	rm,2k7	覺得
+zh_missed_tone	vucj0 	喜歡
+zh_missed_tone	w9j0 	台灣
+zh_missed_tone	rupwu0 	今天
+zh_missed_tone	g.ru 	手機
+zh_missed_tone	d0gj 	看書
+zh_missed_tone	28d9 	打開
+zh_missed_tone	d9vup 	開心
+zh_missed_tone	sobj/6	內容
+zh_missed_tone	elvu/4	高興
+zh_missed_tone	ckgjo3	河水
+zh_missed_tone	vulsul3	小鳥
+zh_missed_tone	jivu;3	我想
+zh_missed_tone	epji3	跟我
+zh_missed_tone	au/wu0 	明天
+zh_missed_tone	ru020 	簡單
+zh_missed_tone	fulap6	敲門
+
