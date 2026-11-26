@@ -157,7 +157,16 @@
     </ComponentGroup>
     <?endif?>
 
-    <!-- Neural reranking (GPT2, CKIP gpt2-base-chinese, GPL-3.0) with ONNX Runtime and the Visual C++
+    <!-- Neural reranking (ZLM1 distilled int8 LM, ~10 MB, zero external DLL dependencies, mmap shared
+         across 32/64-bit processes and sandboxed AppContainer apps). -->
+    <?ifdef RerankZlmDir?>
+    <ComponentGroup Id="RerankZlm" Directory="RERANKDIR">
+      <Component Id="RerankZlmModel"><File Id="RerankZlmFile" Source="$(RerankZlmDir)\rerank.zlm" /></Component>
+      <Component Id="RerankZlmVocab"><File Id="RerankZlmVocabFile" Source="$(RerankZlmDir)\vocab.tsv" /></Component>
+    </ComponentGroup>
+    <?endif?>
+
+    <!-- Legacy neural reranking (GPT2, CKIP gpt2-base-chinese, GPL-3.0) with ONNX Runtime and the Visual C++
          runtime it needs, next to it (loaded from this folder: programs may lack the runtime). -->
     <?ifdef RerankDir?>
     <ComponentGroup Id="Rerank" Directory="RERANKDIR">
@@ -176,6 +185,9 @@
       <ComponentGroupRef Id="Bin86" />
       <?ifdef ModelDir?>
       <ComponentGroupRef Id="Model" />
+      <?endif?>
+      <?ifdef RerankZlmDir?>
+      <ComponentGroupRef Id="RerankZlm" />
       <?endif?>
       <?ifdef RerankDir?>
       <ComponentGroupRef Id="Rerank" />

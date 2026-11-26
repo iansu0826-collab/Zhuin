@@ -169,6 +169,13 @@ ZhuinEngine* OpenFrom(const std::wstring& dir, Api& api) {
   return g.zhuin_open_(ToUtf8(model).c_str(), user.c_str());
 }
 
+bool HasZlmRerank(const std::wstring& dir) {
+  if (dir.empty()) return false;
+  std::wstring model = dir + L"\\model";
+  if (GetFileAttributesW((model + L"\\model.bin").c_str()) == INVALID_FILE_ATTRIBUTES) model = dir + L"\\..\\model";
+  return GetFileAttributesW((model + L"\\rerank\\rerank.zlm").c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
 // The folder of the IME DLL registered now (after an upgrade: the new version's), "" if unknown.
 std::wstring RegisteredDir() {
   wchar_t key[128], path[MAX_PATH * 2] = {};
@@ -358,9 +365,9 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_set_light_tone_lenient_(g_engine, s.lightTone ? 1 : 0);
   g.zhuin_session_set_option_(session_, "auto_pair", s.autoPair ? 1 : 0);
   g.zhuin_session_set_option_(session_, "tai", s.tai ? 1 : 0);
-  // The neural model takes ~0.5 GB in each program that loads it: not in sandboxed programs
-  // (Start search, Windows Settings, Store apps), where short text is typed.
-  g.zhuin_session_set_option_(session_, "rerank", s.rerank && !InAppContainer() ? 1 : 0);
+  // ZLM1 (~10 MB mmap, < 1 MB private) runs everywhere including sandboxed AppContainer apps.
+  // Legacy ONNX GPT2 (~500 MB private per process) is skipped inside AppContainer.
+  g.zhuin_session_set_option_(session_, "rerank", s.rerank && (HasZlmRerank(g_dir) || !InAppContainer()) ? 1 : 0);
   // Sandboxed programs (Start search) cannot write user_words.tsv.
   g.zhuin_session_set_option_(session_, "select_to_word", s.selectToWord && !InAppContainer() ? 1 : 0);
   g.zhuin_session_set_option_(session_, "simplified", s.simplified ? 1 : 0);

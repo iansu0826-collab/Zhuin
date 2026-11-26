@@ -52,23 +52,35 @@ fn req(args: &[String], name: &str) -> String {
     flag(args, name).unwrap_or_else(|| die(&format!("missing {}", name)))
 }
 
-#[cfg(feature = "rerank")]
 fn load_rerank(engine: &zhuin_core::Engine, dir: &Path, weight: Option<String>, nbest: Option<String>) {
     let t = std::time::Instant::now();
-    let scorer = zhuin_core::rerank::OnnxScorer::load(dir, 4).unwrap_or_else(|e| die(&format!("rerank: {e}")));
-    let mut r = zhuin_core::rerank::Rerank::new(Box::new(scorer));
+    let (mut r, kind) = if zhuin_core::zlm::ZlmScorer::has_model(dir) {
+        let scorer = zhuin_core::zlm::ZlmScorer::load_dir(dir).unwrap_or_else(|e| die(&format!("rerank (ZLM1): {e}")));
+        let mut r = zhuin_core::rerank::Rerank::new(Box::new(scorer));
+        r.weight = zhuin_core::zlm::ZLM_DEFAULT_WEIGHT;
+        (r, "ZLM1")
+    } else {
+        #[cfg(feature = "rerank")]
+        {
+            let scorer = zhuin_core::rerank::OnnxScorer::load(dir, 4).unwrap_or_else(|e| die(&format!("rerank (ONNX): {e}")));
+            (zhuin_core::rerank::Rerank::new(Box::new(scorer)), "ONNX")
+        }
+        #[cfg(not(feature = "rerank"))]
+        {
+            die(&format!(
+                "no rerank.zlm/best.zlm + vocab.tsv in {} (and ONNX fallback needs `--features rerank`)",
+                dir.display()
+            ));
+        }
+    };
     if let Some(w) = weight.and_then(|s| s.parse().ok()) {
         r.weight = w;
     }
     if let Some(n) = nbest.and_then(|s| s.parse().ok()) {
         r.nbest = n;
     }
-    eprintln!("rerank: loaded in {:.2}s (weight {}, top {})", t.elapsed().as_secs_f64(), r.weight, r.nbest);
+    eprintln!("rerank ({kind}): loaded in {:.2}ms (weight {}, top {})", t.elapsed().as_secs_f64() * 1000.0, r.weight, r.nbest);
     let _ = engine.rerank.set(r);
-}
-#[cfg(not(feature = "rerank"))]
-fn load_rerank(_: &zhuin_core::Engine, _: &Path, _: Option<String>, _: Option<String>) {
-    die("--rerank needs a build with `--features rerank`");
 }
 
 fn main() -> std::io::Result<()> {

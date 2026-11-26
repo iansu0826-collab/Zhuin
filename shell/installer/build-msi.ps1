@@ -2,8 +2,10 @@
 .SYNOPSIS  Build Zhuin.msi with WiX v4.
 .PARAMETER Dist     Folder with x64\ and x86\ builds (the CI artifact "zhuin-windows"). Default: the parent of this script's folder, i.e. the artifact root when run as <artifact>\installer\build-msi.ps1.
 .PARAMETER Model    Folder containing model.bin (from `zhuin train --out <dir>`). Optional: omit to build without a model.
-                    A rerank\ folder next to model.bin (rerank.onnx, rerank_vocab.txt, onnxruntime.dll,
-                    msvcp140.dll, msvcp140_1.dll, vcruntime140.dll, vcruntime140_1.dll) adds neural reranking.
+                    A rerank\ folder next to model.bin adds neural reranking:
+                    - Preferred (ZLM1 int8, ~10 MB, 32/64-bit + sandbox): rerank.zlm, vocab.tsv
+                    - Legacy (GPT2 ONNX, 64-bit only): rerank.onnx, rerank_vocab.txt, onnxruntime.dll,
+                      msvcp140.dll, msvcp140_1.dll, vcruntime140.dll, vcruntime140_1.dll
 .PARAMETER Version  Product version (a.b.c). Must increase for upgrades.
 .PARAMETER Out      Output .msi path.
 Requires the .NET SDK. The WiX tool is installed automatically if missing:  dotnet tool install --global wix --version 4.0.5
@@ -23,11 +25,21 @@ foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe
   if (-not (Test-Path (Join-Path $Dist $f))) { throw "Missing $f in $Dist" }
 }
 if ($Model -and -not (Test-Path (Join-Path $Model 'model.bin'))) { throw "model.bin not found in $Model" }
-$rerankFiles = 'rerank.onnx', 'rerank_vocab.txt', 'onnxruntime.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+$rerankZlm = ''
+$rerankOnnx = ''
 $rerank = if ($Model) { Join-Path $Model 'rerank' } else { '' }
 if ($rerank -and (Test-Path $rerank)) {
-  foreach ($f in $rerankFiles) { if (-not (Test-Path (Join-Path $rerank $f))) { throw "Missing $f in $rerank" } }
-} else { $rerank = '' }
+  if (Test-Path (Join-Path $rerank 'rerank.zlm')) {
+    foreach ($f in 'rerank.zlm', 'vocab.tsv') {
+      if (-not (Test-Path (Join-Path $rerank $f))) { throw "Missing $f in $rerank" }
+    }
+    $rerankZlm = $rerank
+  } elseif (Test-Path (Join-Path $rerank 'rerank.onnx')) {
+    $onnxFiles = 'rerank.onnx', 'rerank_vocab.txt', 'onnxruntime.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll'
+    foreach ($f in $onnxFiles) { if (-not (Test-Path (Join-Path $rerank $f))) { throw "Missing $f in $rerank" } }
+    $rerankOnnx = $rerank
+  }
+}
 
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
   throw 'The .NET SDK is required. Install it with:  winget install Microsoft.DotNet.SDK.8   (then open a new PowerShell window)'
@@ -45,7 +57,8 @@ if (-not ((& wix extension list -g) -match 'WixToolset.UI.wixext')) {
 $args = @('build', (Join-Path $here 'Zhuin.wxs'), '-loc', (Join-Path $here 'Zhuin.zh-TW.wxl'), '-ext', 'WixToolset.UI.wixext', '-arch', 'x64', '-d', "Version=$Version",
           '-d', "DistDir=$((Resolve-Path $Dist).Path)", '-d', "SrcDir=$here", '-culture', 'zh-TW', '-o', $Out)
 if ($Model) { $args += @('-d', "ModelDir=$((Resolve-Path $Model).Path)") }
-if ($rerank) { $args += @('-d', "RerankDir=$((Resolve-Path $rerank).Path)"); Write-Host "with neural reranking from $rerank" }
+if ($rerankZlm) { $args += @('-d', "RerankZlmDir=$((Resolve-Path $rerankZlm).Path)"); Write-Host "with ZLM1 int8 neural reranking from $rerankZlm" }
+elseif ($rerankOnnx) { $args += @('-d', "RerankDir=$((Resolve-Path $rerankOnnx).Path)"); Write-Host "with legacy ONNX neural reranking from $rerankOnnx" }
 & wix @args
 if ($LASTEXITCODE -ne 0) { throw "wix build failed ($LASTEXITCODE)" }
 Write-Host "Built $Out"

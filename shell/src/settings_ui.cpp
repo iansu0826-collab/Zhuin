@@ -607,7 +607,7 @@ void SettingsUI::BuildPages() {
         info(L"操作提示", L"Tab 展開成表格　滾輪或 ‹ › 翻頁\n右鍵點候選字：選用、加入自訂詞彙、清除學習紀錄、複製")}});
 
   pages_.push_back({L"\xEA80", L"智慧輸入",
-                    {toggle(L"神經網路選字", L"用語言模型 GPT2 檢查整句，選字更準（每 100 字約少選 1 成）；每個打字的程式約多用 500 MB 記憶體。只用於 64 位元程式，開始搜尋與市集 App 不使用",
+                    {toggle(L"神經網路選字", L"用精簡神經網路語言模型檢查整句，選字更準（每 100 字約少選 1 成）；模型跨程式共用記憶體，32／64 位元程式與開始搜尋皆可使用",
                             &ZhuinSettings::rerank),
                      toggle(L"中英混打", L"拼不成注音的字母自動變成英文，例如 iPhone、hello", &ZhuinSettings::mixedEnglish),
                      toggle(L"數字鍵自動判斷", L"2025、單按 3、5＋Enter 等輸出數字", &ZhuinSettings::numbers),

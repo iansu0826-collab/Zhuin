@@ -1,6 +1,7 @@
 /target
 /data/raw/
 /data/build/
+/data/distill/
 /model*/
 *.user.tsv
 __pycache__/
@@ -9,3 +10,4 @@ __pycache__/
 /Zhuin-*.msi
 /tools/newword/target/
 /build/
+/runs/

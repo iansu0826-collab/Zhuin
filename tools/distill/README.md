@@ -1,0 +1,120 @@
+# 小型字級神經網路蒸餾實驗（RTX 3050 Ti 4 GB VRAM 版）
+
+目標：以 `ckiplab/gpt2-base-chinese`（102M、473 MB fp32）為老師，蒸餾出 **~10M 參數、~10 MB int8（`.zlm`）** 的字級 Causal Transformer，為後續純 Rust `mmap` 推論引擎做準備。
+
+## 規格與資源預算（RTX 3050 Ti 4 GB）
+
+| Preset | 層數 / 維度 / 頭數 / FFN | 參數量 | `.zlm` int8 大小 | 訓練尖峰 VRAM（online GPT2 FP16） |
+|---|---|---|---|---|
+| `tiny` | 4L / d=256 / 4H / ff=704 | ~5.1M | ~5.2 MB | ~1.0 GB |
+| **`base`（建議）** | **6L / d=320 / 5H / ff=896** | **~10.0M** | **~10.1 MB** | **~1.3 GB** |
+| `medium` | 6L / d=384 / 6H / ff=1024 | ~13.5M | ~13.6 MB | ~1.6 GB |
+
+- 詞表從 BERT 的 21,128 精簡為 **7,424**（完整涵蓋 CKIP GPT2 全部 7,322 個繁中單字＋常用標點＋保留特殊符號，論壇測試集字覆蓋率 99.93%–99.97%），且每個字與老師模型 **1:1 對齊**。
+- 採用 **分塊 KL Loss（每次 512 token）＋FP16 老師推論＋梯度累積**，確保 4 GB VRAM 絕不 OOM。
+
+---
+
+## 一、筆電環境安裝（Python 3.11 / 3.12 建議）
+
+> 注意：PyTorch CUDA wheel 建議用 Python 3.11 或 3.12（若系統為 3.14，請另建 3.12 venv）。
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu124
+pip install transformers huggingface_hub datasets numpy opencc-python-reimplemented
+```
+
+---
+
+## 二、準備詞表與無洩漏訓練語料
+
+### 1. 產生精簡字級詞表（7,424 tokens）
+
+```bash
+python tools/distill/build_vocab.py --out data/distill/vocab.tsv
+```
+（若本機已安裝 Zhuin，會自動讀取 `rerank_vocab.txt`；否則自動從 Hugging Face 下載 `ckiplab/gpt2-base-chinese` 的 `vocab.txt`。）
+
+### 2. 建立訓練與驗證二進位分片（自動剔除所有測試集句子）
+
+`prepare_data.py` 會自動讀入 `data/forum/*.tsv` 與 `data/regress/*.tsv`，嚴格過濾任何重疊子句，確保零洩漏。
+
+```bash
+# 方案 A（最快上手）：直接串流下載 Hugging Face 繁中論壇＋維基語料（約 6,000 萬字）
+python tools/distill/prepare_data.py \
+    --vocab data/distill/vocab.tsv \
+    --out data/distill/shards \
+    --hf-preset all \
+    --max-chars 60000000
+
+# 方案 B：若已有先前建置模型用的本地語料（如 corpus_full.txt、corpus_cc.txt）
+python tools/distill/prepare_data.py \
+    --vocab data/distill/vocab.tsv \
+    --out data/distill/shards \
+    --text data/build/corpus_full.txt data/build/corpus_cc.txt \
+    --max-chars 80000000
+```
+
+---
+
+## 三、啟動第一階段蒸餾訓練（RTX 3050 Ti）
+
+```bash
+python tools/distill/train_distill.py \
+    --vocab data/distill/vocab.tsv \
+    --data data/distill/shards \
+    --out runs/student-base \
+    --preset base \
+    --steps 15000 \
+    --batch-size 16 \
+    --grad-accum 8 \
+    --max-len 64 \
+    --amp fp16 \
+    --alpha 0.7 \
+    --temperature 2.0
+```
+
+- 每次驗證改善時會自動儲存 `best.pt` 並匯出量化後的 `best.zlm`（約 10.1 MB）。
+- 筆電若中途暫停，加上 `--resume` 即可從 `latest.pt` 續訓。
+- 預估時間（RTX 3050 Ti）：`15,000` 步（有效 batch 128、約 3,500 萬～5,000 萬字）約 **1.5–3 小時**；若想先快速看趨勢，先跑 `--steps 3000`（約 20–30 分鐘）即可檢驗。
+- 想做「無 GPT2 老師的純 CE 對照組」（或評估脫離 GPL-3.0 的效果），只需將 `--alpha 0.0`。
+
+---
+
+## 四、在論壇測試集對標 GPT2-base（Top-5 / Top-10 / Top-20）
+
+### 1. 先用現有 Rust 引擎輸出 Top-20 候選
+
+```bash
+mkdir -p data/distill/nbest
+cargo run --release -p zhuin-core --example nbest_dump -- "C:\Program Files\Zhuin\0.14.1\model" data/forum/ptt.tsv    20 > data/distill/nbest/ptt.tsv
+cargo run --release -p zhuin-core --example nbest_dump -- "C:\Program Files\Zhuin\0.14.1\model" data/forum/gossip.tsv 20 > data/distill/nbest/gossip.tsv
+cargo run --release -p zhuin-core --example nbest_dump -- "C:\Program Files\Zhuin\0.14.1\model" data/forum/dcard.tsv  20 > data/distill/nbest/dcard.tsv
+```
+
+### 2. 評測 PyTorch 學生模型（FP32，GPU 幾秒跑完）與量化版 `.zlm`（int8，確認量化掉點）
+
+```bash
+# GPU 快速評測（Top-5 / Top-10 / Top-20 一次掃描權重）
+python tools/distill/eval_student.py \
+    --vocab data/distill/vocab.tsv \
+    --ckpt runs/student-base/best.pt \
+    data/distill/nbest/ptt.tsv data/distill/nbest/gossip.tsv data/distill/nbest/dcard.tsv
+
+# 驗證 int8 量化 `.zlm` 是否有掉點（純 NumPy 參考推論）
+python tools/distill/eval_student.py \
+    --vocab data/distill/vocab.tsv \
+    --zlm runs/student-base/best.zlm \
+    --nbests 5,10 \
+    data/distill/nbest/ptt.tsv data/distill/nbest/gossip.tsv data/distill/nbest/dcard.tsv
+```
+
+### 驗收對照門檻（每百字選字次數，越低越好）
+
+| 模型 | PTT | 八卦板 | Dcard | 模型體積 / 每程式私有記憶體 |
+|---|---|---|---|---|
+| 純 n-gram (`w=0`) | 3.16 | 3.77 | 1.90 | 0 / 0 |
+| 現有 CKIP GPT2-base (Top-5) | 2.91 | 3.43 | 1.66 | 473 MB / ~500 MB |
+| **階段一目標（10M int8）** | **≤ 2.92** | **≤ 3.45** | **≤ 1.67** | **~10 MB / ~1 MB (mmap)** |
+
+達標後即可：(1) 在 `crates/zhuin-core` 實作純 Rust `mmap` `ZLM1` int8 推論器（含前綴共用 KV cache）直接接上 `Rescore` trait；(2) 視需要加跑階段二（用 `Qwen3-1.7B` / `Qwen3-4B-4bit` 對訓練 n-best 打分做同音對比微調，衝刺超越 GPT2-base）。

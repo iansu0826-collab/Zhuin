@@ -1,8 +1,8 @@
 <#
 .SYNOPSIS  Build everything for a release on Windows (the release workflow on msi-download runs
            it from the source commit): engine DLLs (x64, x86), TSF shell, settings program, MSI.
-.PARAMETER Model    folder containing model.bin, and rerank\ for neural reranking (rerank.onnx, rerank_vocab.txt,
-                    onnxruntime.dll and the Visual C++ runtime DLLs; see tools/export_gpt2_onnx.py)
+.PARAMETER Model    folder containing model.bin, and rerank\ for neural reranking (preferred: rerank.zlm + vocab.tsv;
+                    legacy: rerank.onnx, rerank_vocab.txt, onnxruntime.dll and the Visual C++ runtime DLLs)
 .PARAMETER Version  product version (a.b.c)
 .PARAMETER Out      output .msi path
 Run from the repository root. Needs Rust (MSVC), CMake with Visual Studio, and the .NET SDK.

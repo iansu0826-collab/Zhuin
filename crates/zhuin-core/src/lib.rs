@@ -13,6 +13,7 @@ pub mod rerank;
 pub mod session;
 pub mod t2s;
 pub mod train;
+pub mod zlm;
 
 pub use bopomofo::Syllable;
 pub use engine::{Candidate, Engine, Options};

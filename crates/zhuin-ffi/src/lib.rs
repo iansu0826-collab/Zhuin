@@ -17,10 +17,8 @@ pub struct ZhuinEngine {
     engine: Engine,
     user_file: Option<PathBuf>,
     user_words: Option<PathBuf>,
-    #[cfg_attr(not(all(feature = "rerank", target_pointer_width = "64")), allow(dead_code))]
     model_dir: PathBuf,
     /// The reranker was asked for once in this process (see [`start_rerank`]).
-    #[cfg_attr(not(all(feature = "rerank", target_pointer_width = "64")), allow(dead_code))]
     rerank_started: bool,
 }
 
@@ -41,30 +39,43 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
     }
 }
 
-/// GPT2 reranking of the preedit ("rerank" option): `<model dir>/rerank/` holds `rerank.onnx`,
-/// `rerank_vocab.txt` and `onnxruntime.dll` (tools/export_gpt2_onnx.py). Loaded on a background
-/// thread the first time the option is turned on in this process (about 0.8 s and 0.5 GB; typing
-/// goes on with the n-gram result until then). 64-bit only; `ZHUIN_RERANK=0` in the environment
-/// keeps it off.
-#[cfg(all(feature = "rerank", target_pointer_width = "64"))]
+/// Neural reranking of the preedit ("rerank" option):
+/// - Preferred: `<model dir>/rerank/rerank.zlm` + `vocab.tsv` (pure-Rust `mmap` int8 `ZLM1`,
+///   ~10 MB shared across processes, ~1–2 ms load, works on both 32-bit and 64-bit Windows and
+///   in sandboxed AppContainer apps).
+/// - Legacy fallback (64-bit + feature `rerank` only): `<model dir>/rerank/rerank.onnx` +
+///   `rerank_vocab.txt` + `onnxruntime.dll`.
+/// `ZHUIN_RERANK=0` in the environment keeps it off.
 fn start_rerank(e: &mut ZhuinEngine) {
     if e.rerank_started {
         return;
     }
     e.rerank_started = true;
-    let dir = e.model_dir.join("rerank");
-    if std::env::var_os("ZHUIN_RERANK").is_some_and(|v| v == "0") || !dir.join("rerank.onnx").is_file() {
+    if std::env::var_os("ZHUIN_RERANK").is_some_and(|v| v == "0") {
         return;
     }
-    let slot = e.engine.rerank.clone();
-    let _ = std::thread::Builder::new().name("zhuin-rerank".into()).spawn(move || {
-        if let Ok(s) = zhuin_core::rerank::OnnxScorer::load(&dir, 4) {
-            let _ = slot.set(zhuin_core::rerank::Rerank::new(Box::new(s)));
-        }
-    });
+    let dir = e.model_dir.join("rerank");
+    if zhuin_core::zlm::ZlmScorer::has_model(&dir) {
+        let slot = e.engine.rerank.clone();
+        let _ = std::thread::Builder::new().name("zhuin-rerank".into()).spawn(move || {
+            if let Ok(s) = zhuin_core::zlm::ZlmScorer::load_dir(&dir) {
+                let mut r = zhuin_core::rerank::Rerank::new(Box::new(s));
+                r.weight = zhuin_core::zlm::ZLM_DEFAULT_WEIGHT;
+                let _ = slot.set(r);
+            }
+        });
+        return;
+    }
+    #[cfg(all(feature = "rerank", target_pointer_width = "64"))]
+    if dir.join("rerank.onnx").is_file() {
+        let slot = e.engine.rerank.clone();
+        let _ = std::thread::Builder::new().name("zhuin-rerank".into()).spawn(move || {
+            if let Ok(s) = zhuin_core::rerank::OnnxScorer::load(&dir, 4) {
+                let _ = slot.set(zhuin_core::rerank::Rerank::new(Box::new(s)));
+            }
+        });
+    }
 }
-#[cfg(not(all(feature = "rerank", target_pointer_width = "64")))]
-fn start_rerank(_: &mut ZhuinEngine) {}
 
 /// Open a model directory (containing `model.bin`). `user_file` may be NULL.
 /// Returns NULL on failure.
