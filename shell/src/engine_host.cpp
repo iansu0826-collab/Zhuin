@@ -361,6 +361,7 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_session_set_emoji_(session_, s.emoji ? 1 : 0);
   g.zhuin_session_set_mixed_english_(session_, s.mixedEnglish ? 1 : 0);
   g.zhuin_session_set_numbers_(session_, s.numbers ? 1 : 0);
+  g.zhuin_session_set_option_(session_, "numbers_first", s.numbersFirst ? 1 : 0);
   g.zhuin_session_set_assoc_(session_, s.assoc ? 1 : 0);
   g.zhuin_set_light_tone_lenient_(g_engine, s.lightTone ? 1 : 0);
   g.zhuin_session_set_option_(session_, "auto_pair", s.autoPair ? 1 : 0);

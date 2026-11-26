@@ -64,9 +64,9 @@ class TextService : public ITfTextInputProcessorEx,
   STDMETHODIMP OnCompositionTerminated(TfEditCookie ec, ITfComposition* comp) override;
 
   // ModeController (language-bar menu and hotkeys)
-  bool IsChinese() const override { return chinese_; }
+  bool IsChinese() const override { return field_ == Field::English ? fieldOverride_ : chinese_; }
   bool IsChinesePunct() const override { return settings_.chinesePunct; }
-  bool IsFullWidth() const override { return chinese_ ? fullWidthZh_ : fullWidthEn_; }
+  bool IsFullWidth() const override { return IsChinese() ? fullWidthZh_ : fullWidthEn_; }
   void ToggleChinese() override;
   void TogglePunct() override;
   void ToggleFullWidth() override;
@@ -103,9 +103,11 @@ class TextService : public ITfTextInputProcessorEx,
   ITfContext* FocusContext();          // AddRef'd context to edit outside a key event, or nullptr
   void HideCandidates();               // close the candidate window and its UI element
   void OnListAbort();                  // the program closed the list (UI-less mode)
-  // Password and PIN fields get every key as typed; private fields (IS_PRIVATE) are not learned from.
-  enum class Field { Normal, Secure, Private };
+  // Password/PIN fields get every key as typed; Private fields (IS_PRIVATE) are not learned from;
+  // English fields (E1: URL, Email, Login, full file path) default to English until Shift overrides.
+  enum class Field { Normal, Secure, Private, English };
   Field CheckField(ITfContext* ctx);
+  void RefreshField(ITfContext* ctx);
   bool TextBeforeCaret(ITfContext* ctx, std::wstring* out);  // up to 64 characters; false if unreadable
   bool StartReconversion(ITfContext* ctx);        // Ctrl+Alt+R: the selection (or last word) back into the composition
   void SetChinese(bool on, bool remember);
@@ -136,6 +138,7 @@ class TextService : public ITfTextInputProcessorEx,
   CandidateUIElement* uiElement_ = nullptr;
   CandidateList shownList_;                  // what the candidate window shows (for UI element Show)
   Field field_ = Field::Normal;
+  bool fieldOverride_ = false;  // user manually tapped Shift to type Chinese inside a Field::English input
   std::wstring exe_;                         // this program, for the per-program Chinese / English
   bool chinese_ = true;
   bool fullWidthZh_ = false;  // Chinese mode: all printable keys full-width

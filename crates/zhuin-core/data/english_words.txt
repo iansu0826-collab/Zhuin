@@ -43372,7 +43372,7 @@ uhn 1
 uhtred 2
 uhuh 2
 uhura 2
-ui 5
+ui 6
 uk 4
 ukip 1
 ukraine 3
@@ -44100,7 +44100,7 @@ utterly 4
 utw 2
 uuh 1
 uv 6
-ux 5
+ux 6
 uzbekistan 1
 uzi 2
 vac 1
@@ -44765,7 +44765,7 @@ vlado 2
 vlasta 1
 vlm 6
 vlog 6
-vm 5
+vm 6
 vocabulary 3
 vocal 3
 vocalist 2

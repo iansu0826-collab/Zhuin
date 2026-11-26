@@ -86,7 +86,8 @@ const TF_PRESERVEDKEY kReconvertKey = {'R', TF_MOD_CONTROL | TF_MOD_ALT};
 const GUID kCompartmentKeyboardDisabled = {0x71A5B253, 0x1951, 0x466B, {0x9F, 0xBC, 0x9C, 0x88, 0x08, 0xFA, 0x84, 0xF2}};
 const GUID kCompartmentEmptyContext = {0xD7487DBF, 0x804E, 0x41C5, {0x89, 0x4D, 0xAD, 0x96, 0xFD, 0x4E, 0xEA, 0x13}};
 
-// InputScope values (inputscope.h): passwords and PINs, and fields that must not be learned from.
+// InputScope values (inputscope.h): passwords/PINs, private fields, and English-first fields (E1).
+constexpr int kScopeUrl = 1, kScopeFullFilePath = 2, kScopeEmailUser = 4, kScopeEmailSmtp = 5, kScopeLoginName = 6;
 constexpr int kScopePassword = 31, kScopePrivate = 61, kScopeNumericPassword = 63, kScopeNumericPin = 64,
               kScopeAlphanumericPin = 65, kScopeAlphanumericPinSet = 66;
 
@@ -272,12 +273,22 @@ STDMETHODIMP TextService::Deactivate() {
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev) {
   if (focus != prev) {
     if (engine_.Composing()) AbortAndReset();
-    field_ = Field::Normal;  // checked again with the next key
+    field_ = Field::Normal;  // checked again on focus context and with the next key
+    fieldOverride_ = false;
     autoClosed_ = 0;
     Trace(L"focus %p immersive=%d", static_cast<void*>(focus), Immersive() ? 1 : 0);
     engine_.SetPrivate(false);
     CheckReload();
-    if (focus && chinese_) engine_.Preload();  // the first key then finds the model loaded
+    if (focus) {
+      ITfContext* top = nullptr;
+      if (SUCCEEDED(focus->GetTop(&top)) && top) {
+        RefreshField(top);
+        top->Release();
+      }
+      if (IsChinese()) engine_.Preload();  // the first key then finds the model loaded
+    } else if (langBar_) {
+      langBar_->Update();
+    }
     EngineHost::CheckUpgrade();  // a newer version was installed: its engine, without a restart
   }
   return S_OK;
@@ -342,8 +353,9 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
   if (field_ == Field::Secure) return Act::None;  // password: every key as typed
 
   if (shift && !ctrl && !alt && !win && vk == VK_SPACE) return Act::ToggleWidth;
+  const bool zh = IsChinese();
   // Ctrl(+Shift)+punctuation key: Chinese punctuation (ASUS Smart Input style).
-  if (chinese_ && ctrl && !alt && !win) {
+  if (zh && ctrl && !alt && !win) {
     KeyInfo k;
     if (TranslateKey(vk, &k) && k.code >= 0x20 && k.code < 0x7f && engine_.WouldHandleCtrl(k.code, k.shift)) {
       *key = k;
@@ -353,7 +365,7 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
   }
   if (ctrl || alt || win) return Act::None;
 
-  if (!chinese_) {
+  if (!zh) {
     // Brackets and double quotes in pairs, like the Chinese mode's（）「」: ( [ { " and their
     // full-width forms. Not ' (the apostrophe of don't), not in IMM32 programs.
     if (settings_.autoPair && !transitory_) {
@@ -411,9 +423,11 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, B
   transitory_ = Transitory(ctx);
   // The caret moved away from the pairs inserted before: closing keys type as usual again.
   if ((wp >= VK_PRIOR && wp <= VK_DOWN) || wp == VK_RETURN || wp == VK_TAB || wp == VK_ESCAPE) autoClosed_ = 0;
-  // Keys pass straight through a password field, so OnKeyDown would never see that the focus
-  // moved on to an ordinary field of the same document: look again here.
-  if (field_ == Field::Secure) field_ = CheckField(ctx);
+  // Re-check InputScope between words (covers password fields and switching between HTML inputs
+  // such as <input type="email"> -> <textarea> within the same ITfDocumentMgr).
+  if (field_ == Field::Secure || field_ == Field::English || (!engine_.Composing() && !engine_.Choosing())) {
+    RefreshField(ctx);
+  }
   KeyInfo k;
   wchar_t w = 0;
   *eaten = (wp != VK_SHIFT && Decide(wp, lp, &k, &w) != Act::None) ? TRUE : FALSE;
@@ -438,8 +452,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   const bool fresh = !engine_.Composing() && !engine_.Choosing();
   if (fresh) EngineHost::CheckUpgrade();  // switches to a newly installed engine between words
   if (fresh) {  // a new word: what kind of field is this?
-    field_ = CheckField(ctx);
-    engine_.SetPrivate(field_ == Field::Private);
+    RefreshField(ctx);
   }
   KeyInfo k;
   wchar_t wide = 0;
@@ -507,7 +520,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
 STDMETHODIMP TextService::OnPreservedKey(ITfContext* ctx, REFGUID guid, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
   *eaten = FALSE;
-  if (!IsEqualGUID(guid, kGuidReconvertKey) || !chinese_ || engine_.Composing() || !ctx) return S_OK;
+  if (!IsEqualGUID(guid, kGuidReconvertKey) || !IsChinese() || engine_.Composing() || !ctx) return S_OK;
   if (engine_.Choosing()) {  // associated phrases
     engine_.Reset();
     HideCandidates();
@@ -539,7 +552,13 @@ STDMETHODIMP TextService::OnKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
 
 // ----------------------------------------------------------------- modes
 
-void TextService::ToggleChinese() { SetChinese(!chinese_, true); }
+void TextService::ToggleChinese() {
+  if (field_ == Field::English) {
+    SetChinese(!fieldOverride_, false);
+    return;
+  }
+  SetChinese(!chinese_, true);
+}
 
 void TextService::SetChinese(bool on, bool remember) {
   if (engine_.Composing()) AbortAndReset(true);
@@ -547,8 +566,12 @@ void TextService::SetChinese(bool on, bool remember) {
     engine_.Reset();
     HideCandidates();
   }
-  chinese_ = on;
-  if (remember && settings_.appModes) SaveAppMode(exe_, on);
+  if (field_ == Field::English) {
+    fieldOverride_ = on;
+  } else {
+    chinese_ = on;
+    if (remember && settings_.appModes) SaveAppMode(exe_, on);
+  }
   if (langBar_) langBar_->Update();
 }
 
@@ -591,6 +614,10 @@ TextService::Field TextService::CheckField(ITfContext* ctx) {
               found = Field::Secure;
             else if (x == kScopePrivate && found == Field::Normal)
               found = Field::Private;
+            else if ((x == kScopeUrl || x == kScopeFullFilePath || x == kScopeEmailUser || x == kScopeEmailSmtp ||
+                      x == kScopeLoginName) &&
+                     found == Field::Normal)
+              found = Field::English;
           }
           CoTaskMemFree(list);
         }
@@ -608,6 +635,15 @@ TextService::Field TextService::CheckField(ITfContext* ctx) {
   }
   prop->Release();
   return ran ? found : field_;
+}
+
+void TextService::RefreshField(ITfContext* ctx) {
+  const Field prev = field_;
+  const bool prevZh = IsChinese();
+  field_ = CheckField(ctx);
+  if (field_ != prev) fieldOverride_ = false;
+  engine_.SetPrivate(field_ == Field::Private);
+  if (IsChinese() != prevZh && langBar_) langBar_->Update();
 }
 
 bool TextService::Transitory(ITfContext* ctx) {

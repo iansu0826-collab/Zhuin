@@ -1033,6 +1033,102 @@ fn number_keys_type_digits_when_they_cannot_be_bopomofo() {
 }
 
 #[test]
+fn plan_a_top_row_digits_display_merge_and_seven() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let commit = |s: &mut Session, e: &mut Engine, keys: &str| {
+        typ(s, e, keys);
+        s.handle_key(e, Key::Enter, false);
+        s.take_commit()
+    };
+    // Plan A1: pure-digit pending shows digits until a non-digit Bopomofo key joins it.
+    typ(&mut s, &mut e, "1");
+    assert_eq!(s.preedit(), "1");
+    typ(&mut s, &mut e, "j");
+    assert_eq!(s.preedit(), "ㄅㄨ");
+    typ(&mut s, &mut e, "4");
+    assert_eq!(s.preedit(), "不");
+    s.reset();
+    typ(&mut s, &mut e, "20");
+    assert_eq!(s.preedit(), "20");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "20");
+
+    // Plan A2: 7 + digits / tone keys produce numbers while prefix light-tone 7a8 still works.
+    typ(&mut s, &mut e, "7");
+    assert_eq!(s.preedit(), "7");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "7");
+    assert_eq!(commit(&mut s, &mut e, "7 "), "7");
+    assert_eq!(commit(&mut s, &mut e, "753"), "753");
+    assert_eq!(commit(&mut s, &mut e, "784"), "784");
+    assert_eq!(commit(&mut s, &mut e, "7a8"), "嗎");
+
+    // Plan A3: lone pure-digit syllable before a stray tone key or dangling digit merges back.
+    assert_eq!(commit(&mut s, &mut e, "1043"), "1043");
+    assert_eq!(commit(&mut s, &mut e, "944"), "944");
+    assert_eq!(commit(&mut s, &mut e, "1045"), "1045");
+    assert_eq!(commit(&mut s, &mut e, "10424"), "10424");
+    // Chinese phrases containing digits after Chinese syllables are untouched (我愛3 -> 我愛3).
+    assert_eq!(commit(&mut s, &mut e, "ji3943"), "我愛3");
+}
+
+#[test]
+fn plan_b_numbers_first_toggle() {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { numbers_first: true, ..Options::default() });
+    let commit = |s: &mut Session, e: &mut Engine, keys: &str| {
+        typ(s, e, keys);
+        s.handle_key(e, Key::Enter, false);
+        s.take_commit()
+    };
+    // Standalone top-row digits + Space default to numbers when numbers_first is on.
+    assert_eq!(commit(&mut s, &mut e, "10 "), "10");
+    assert_eq!(commit(&mut s, &mut e, "5 "), "5");
+    // In-sentence Chinese after a Chinese syllable stays Chinese (上班 = g;410 ).
+    assert_eq!(commit(&mut s, &mut e, "g;410 "), "上班");
+    // Tone-keyed words stay Chinese (愛 = 94, 不 = 1j4).
+    assert_eq!(commit(&mut s, &mut e, "94"), "愛");
+    assert_eq!(commit(&mut s, &mut e, "1j4"), "不");
+    // Down on a standalone number offers both Chinese number forms and its 1st-tone Bopomofo char.
+    typ(&mut s, &mut e, "10 ");
+    s.handle_key(&mut e, Key::Down, false);
+    let list: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    assert!(list.contains(&"十".to_string()), "{list:?}");
+    let bop_idx = list.iter().position(|t| t == "班").expect("1st-tone Bopomofo offered");
+    s.select_row(&mut e, bop_idx);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "班");
+
+    // Picking a Chinese number form (十) replaces the number item cleanly.
+    typ(&mut s, &mut e, "10 ");
+    s.handle_key(&mut e, Key::Down, false);
+    let ten_idx = s.page_candidates().iter().position(|(_, t)| t == "十").expect("十 offered");
+    s.select_row(&mut e, ten_idx);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "十");
+}
+
+#[test]
+fn d2_continuous_english_keeps_short_words_english() {
+    let (mut e, mut s) = (engine(), Session::new());
+    let commit = |s: &mut Session, e: &mut Engine, keys: &str| {
+        typ(s, e, keys);
+        s.handle_key(e, Key::Enter, false);
+        s.take_commit()
+    };
+    assert_eq!(commit(&mut s, &mut e, "sign up "), "sign up ");
+    assert_eq!(commit(&mut s, &mut e, "sign up"), "sign up");
+    assert_eq!(commit(&mut s, &mut e, "oh no "), "oh no ");
+    assert_eq!(commit(&mut s, &mut e, "yes or no"), "yes or no");
+    assert_eq!(commit(&mut s, &mut e, "hello i am up"), "hello i am up");
+    assert_eq!(commit(&mut s, &mut e, "open ai "), "open ai ");
+    assert_eq!(commit(&mut s, &mut e, "new ui"), "new ui");
+    assert_eq!(commit(&mut s, &mut e, "linux vm"), "linux vm");
+    // Toned Chinese right after space-terminated English still stays Chinese.
+    assert_eq!(commit(&mut s, &mut e, "hello su3cl3"), "hello 你好");
+}
+
+#[test]
 fn digits_that_spell_a_syllable_offer_the_number_in_the_list() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "1j4"); // ㄅㄨˋ: 不 ...

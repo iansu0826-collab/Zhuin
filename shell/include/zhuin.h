@@ -131,7 +131,7 @@ void zhuin_reload_learning(ZhuinEngine*);
 /* Switch a session option by name: "auto_pair" (brackets closed automatically, default 1),
    "simplified" (Simplified Chinese output, default 0), "tai" (台 for 臺, default 1), "rerank" (neural
    reranking of the preedit, default 0; the model loads in the background), "half_width_full_punct"
-   (keep Ctrl Chinese punctuation full-width in half-width mode, default 1), "numbers", "assoc", "emoji",
+   (keep Ctrl Chinese punctuation full-width in half-width mode, default 1), "numbers", "numbers_first", "assoc", "emoji",
    "mixed_english". Returns 1 if the name is known. */
 int32_t zhuin_session_set_option(ZhuinSession*, const char* name, int32_t on);
 /* Re-read quick_text.tsv (lines `code<TAB>text`; typing the code as English offers the text). */

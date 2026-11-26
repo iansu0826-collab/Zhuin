@@ -21,6 +21,7 @@ struct ZhuinSettings {
   bool startFullWidthEnglish = false;      // English mode starts full-width (every printable key)
   int fontSize = 14;                       // candidate window font size (pt)
   bool numbers = true;                     // number keys type digits where they cannot be Bopomofo
+  bool numbersFirst = false;               // standalone top-row digits + Space prefer digits over 1st-tone Chinese
   bool lightTone = true;                   // light-tone syllables may be typed with the character's own tone
   // Fuzzy sounds (off by default): either sound of the pair finds words with the other.
   bool fuzzyEnEng = false;                 // ㄣ / ㄥ

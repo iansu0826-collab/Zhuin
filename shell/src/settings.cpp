@@ -114,6 +114,7 @@ ZhuinSettings LoadSettings() {
   s.mixedEnglish = GetInt(L"MixedEnglish", 1, path) != 0;
   s.fontSize = GetInt(L"FontSize", s.fontSize, path);
   s.numbers = GetInt(L"Numbers", 1, path) != 0;
+  s.numbersFirst = GetInt(L"NumbersFirst", 0, path) != 0;
   s.lightTone = GetInt(L"LightTone", 1, path) != 0;
   s.fuzzyEnEng = GetInt(L"FuzzyEnEng", 0, path) != 0;
   s.fuzzyZhZ = GetInt(L"FuzzyZhZ", 0, path) != 0;
@@ -214,6 +215,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"MixedEnglish", s.mixedEnglish);
   putInt(L"FontSize", s.fontSize);
   putInt(L"Numbers", s.numbers);
+  putInt(L"NumbersFirst", s.numbersFirst);
   putInt(L"LightTone", s.lightTone);
   putInt(L"FuzzyEnEng", s.fuzzyEnEng);
   putInt(L"FuzzyZhZ", s.fuzzyZhZ);

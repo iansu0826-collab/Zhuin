@@ -345,3 +345,18 @@ zh_missed_tone	au/wu0 	明天
 zh_missed_tone	ru020 	簡單
 zh_missed_tone	fulap6	敲門
 
+# --- 14. Continuous English phrases (D2: short colliding words stay English after English + Space) ---
+en_continuous	sign up 	sign up 
+en_continuous	sign up	sign up
+en_continuous	wake up 	wake up 
+en_continuous	oh no 	oh no 
+en_continuous	yes or no	yes or no
+en_continuous	hello i am up	hello i am up
+en_continuous	open ai 	open ai 
+en_continuous	new ui 	new ui 
+en_continuous	linux vm	linux vm
+en_continuous	hello su3cl3	hello 你好
+en_continuous	iphone ru 	iphone 機
+en_continuous	python el g.3	python 高手
+
+

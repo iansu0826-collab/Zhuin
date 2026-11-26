@@ -259,7 +259,7 @@ pub unsafe extern "C" fn zhuin_session_reconvert(s: *mut ZhuinSession, text: *co
     })
 }
 
-/// Switch an option by name: "auto_pair", "simplified", "tai" (台 for 臺), "numbers", "assoc", "emoji",
+/// Switch an option by name: "auto_pair", "simplified", "tai" (台 for 臺), "numbers", "numbers_first", "assoc", "emoji",
 /// "emoji_unnumbered" (emoji take no select key), "mixed_english", "rerank" (neural reranking of the preedit, see [`start_rerank`]), and the fuzzy sounds "fuzzy_en_eng" (ㄣ/ㄥ), "fuzzy_zh_z" (ㄓ/ㄗ),
 /// "fuzzy_ch_c" (ㄔ/ㄘ), "fuzzy_sh_s" (ㄕ/ㄙ), and "typo_adjacent" (adjacent-key typos: ㄎㄧˇ finds 你).
 /// Returns 1 if the name is known.
@@ -317,6 +317,7 @@ pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *c
             "simplified" => o.simplified = on,
             "tai" => o.tai = on,
             "numbers" => o.numbers = on,
+            "numbers_first" => o.numbers_first = on,
             "assoc" => o.assoc = on,
             "emoji" => o.emoji = on,
             "emoji_unnumbered" => o.emoji_unnumbered = on,

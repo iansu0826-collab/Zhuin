@@ -73,7 +73,7 @@ zsh bash fish powershell pwsh cmd wsl ubuntu debian fedora arch manjaro nixos al
 linux windows win macos ios ipados watchos tvos android
 html css scss sass json yaml yml toml xml csv tsv ini env sql nosql regex markdown mermaid
 oauth jwt cors csrf xss ddos cdn dns vpn ssh ssl tls http https tcp udp ipv
-sdk api cli gui tui ide orm dom spa ssr pwa seo cms crm erp saas paas iaas
+sdk api cli gui tui ui ux vm ide orm dom spa ssr pwa seo cms crm erp saas paas iaas
 localhost hostname username filename pathname codebase workflow workflows
 frontend backend fullstack monorepo microservice microservices serverless
 container containers webhook webhooks websocket websockets endpoint endpoints

@@ -61,6 +61,10 @@ pub struct Options {
     pub mixed_english: bool,
     /// Number keys type digits where they cannot be Bopomofo (2025, a lone 3, 5 + Enter).
     pub numbers: bool,
+    /// When `numbers` is on, standalone top-row digits followed by Space (e.g. `5 `, `10 `, `20 `)
+    /// default to digits instead of first-tone Chinese characters (still offered via Down);
+    /// digits typed after Chinese syllables (e.g. 上班 `g;410 `) remain Chinese. Off by default.
+    pub numbers_first: bool,
     /// After a word is committed, offer the words that usually follow it (picked with Shift+key).
     pub assoc: bool,
     /// Typing an opening bracket also adds the closing one, with the cursor between them.
@@ -91,6 +95,7 @@ impl Default for Options {
             emoji: true,
             mixed_english: true,
             numbers: true,
+            numbers_first: false,
             assoc: false, // off by default (switched on in the settings)
             auto_pair: true,
             select_to_word: false,
@@ -195,8 +200,8 @@ struct PunctMenu {
     cands: Vec<String>,
     page: usize,
     sel: usize,
-    /// For an English word: its keys, so the second choice can turn it back into Bopomofo.
-    english_keys: Option<String>,
+    /// For an English/number item: (index in `cands`, raw keys) of the Bopomofo conversion choice.
+    english_keys: Option<(usize, String)>,
     /// For an English word that ends with keys spelling a first-tone syllable: (index of that
     /// choice in `cands`, byte position where the syllable starts) — release + ru = release雞.
     english_split: Option<(usize, usize)>,
@@ -1869,21 +1874,30 @@ impl Session {
                 }
                 if self.pending.is_empty() {
                     self.open_choosing(eng);
-                } else if self.opts.numbers && is_digits(&self.pending) && !real_syllable(eng, &format!("{} ", self.pending)) {
-                    // e.g. '1' + Space: ㄅ alone is not a syllable -> the number 1
+                } else if self.opts.numbers
+                    && is_digits(&self.pending)
+                    && ((self.opts.numbers_first
+                        && (self.cursor == 0 || !matches!(self.items.get(self.cursor - 1), Some(Item::Syl(_)))))
+                        || !real_syllable(eng, &format!("{} ", self.pending)))
+                {
+                    // e.g. '1' + Space (ㄅ alone is not a syllable -> 1), or standalone '10' + Space
+                    // when `numbers_first` is enabled -> 10 (no trailing space added for numbers).
                     let t = std::mem::take(&mut self.pending);
-                    self.to_english(t);
+                    self.to_number(t);
                     self.eng_item = None;
                 } else if self.opts.mixed_english
                     && eng.mixed_pref(&self.pending) != Some(false)
                     && (looks_english(eng, &self.pending, true)
                         || (self.pending.chars().all(|c| c.is_ascii_alphabetic())
-                            && !real_syllable(eng, &format!("{} ", self.pending))
-                            && (self.pending.len() == 1
-                                || crate::english::is_short_candidate(&self.pending)
-                                || eng.mixed_pref(&self.pending) == Some(true))))
+                            && ((!real_syllable(eng, &format!("{} ", self.pending))
+                                && (self.pending.len() == 1
+                                    || crate::english::is_short_candidate(&self.pending)
+                                    || eng.mixed_pref(&self.pending) == Some(true)))
+                                || (self.after_english_space()
+                                    && (crate::english::is_common_word(&self.pending, 6)
+                                        || eng.mixed_pref(&self.pending) == Some(true))))))
                 {
-                    // e.g. 'e' + Space (ㄍ has no 1st-tone char), 'so' + Space (ㄋㄟ has no 1st-tone char)
+                    // e.g. 'e' + Space, 'so' + Space, or D2 continuous English ('sign up ', 'oh no ', 'hello i ')
                     let t = std::mem::take(&mut self.pending);
                     self.to_english(t + " ");
                     self.eng_item = None;
@@ -2042,19 +2056,28 @@ impl Session {
         }
         if self.pending.is_empty() && matches!(c, '3' | '4' | '6') {
             if self.opts.numbers {
-                // A tone key with no Bopomofo before it types the digit (starts a number).
-                self.to_english(c.to_string());
+                // A tone key with no Bopomofo before it types the digit (starts a number, or
+                // merges with a lone preceding pure-digit syllable such as 104 + 3 -> 1043).
+                self.to_number(c.to_string());
             }
             return; // otherwise a stray tone with nothing to attach to
         }
         let mut test = self.pending.clone();
         test.push(c);
         if (self.opts.mixed_english || (self.opts.numbers && is_digits(&test))) && !is_terminator(c) && c != '7' && looks_english(eng, &test, false) {
-            self.to_english(test); // 2025, 100: digits that cannot be one syllable are a number
+            if is_digits(&test) {
+                self.to_number(test); // 2025, 100, 10424: digits that cannot be one syllable are a number
+            } else {
+                self.to_english(test);
+            }
             return;
         }
-        if self.opts.numbers && matches!(c, '3' | '4' | '6' | '7') && is_digits(&self.pending) && !real_syllable(eng, &test) {
-            self.to_english(test); // 13, 24: Bopomofo digits + a tone that make no syllable
+        if self.opts.numbers
+            && matches!(c, '3' | '4' | '6' | '7')
+            && is_digits(&self.pending)
+            && (self.pending.starts_with('7') || !real_syllable(eng, &test))
+        {
+            self.to_number(test); // 13, 24, 753, 784: digits + tone that make no valid syllable
             return;
         }
         if is_terminator(c) && self.join_reordered(eng, c) {
@@ -2094,6 +2117,14 @@ impl Session {
         true
     }
 
+    /// True when the item immediately before the cursor is a space-terminated alphabetic English
+    /// word (D2 continuous English: `sign up `, `oh no `, `hello i `, `open ai `, `new ui `).
+    fn after_english_space(&self) -> bool {
+        self.cursor > 0
+            && matches!(self.items.get(self.cursor - 1), Some(Item::Eng(prev))
+                if prev.ends_with(' ') && prev.trim_end().chars().any(|c| c.is_ascii_alphabetic()))
+    }
+
     /// Replace the pending keys with an English word being typed at the cursor.
     fn to_english(&mut self, text: String) {
         self.pending.clear();
@@ -2102,6 +2133,26 @@ impl Session {
         self.items.insert(pos, Item::Eng(text));
         self.cursor = pos + 1;
         self.eng_item = Some(pos);
+    }
+
+    /// Like [`Session::to_english`], for a digit run: if the item immediately before the cursor
+    /// is an unpinned lone pure-digit syllable (not preceded by another Chinese syllable — e.g.
+    /// `104` before `3` or `5`+Enter, `284` before `0`+Enter, `94` before `4`), merge its digits
+    /// back in front so `1043`, `1045`, `2840`, `944` stay one complete number.
+    fn to_number(&mut self, mut text: String) {
+        if self.opts.numbers && self.cursor > 0 {
+            let prev = self.cursor - 1;
+            let pinned = self.pins.iter().any(|p| p.start <= prev && prev < p.end);
+            let after_syl = prev > 0 && matches!(self.items.get(prev - 1), Some(Item::Syl(_)));
+            if !pinned && !after_syl && matches!(self.items.get(prev), Some(Item::Syl(k)) if is_digits(k)) {
+                if let Item::Syl(k) = self.items.remove(prev) {
+                    self.pins_remove(prev);
+                    self.cursor -= 1;
+                    text.insert_str(0, &k);
+                }
+            }
+        }
+        self.to_english(text);
     }
 
     /// Turn the end of English item `i` (from byte `at`) into a first-tone Chinese syllable.
@@ -2278,11 +2329,26 @@ impl Session {
             }
         }
         if is_bopomofo_keys(&word) {
-            let syl = parse_stream(&keys_to_bopomofo(&word), 0);
-            if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
-                if c.text != word {
-                    cands.push(c.text);
-                    keys = Some(word.clone());
+            if is_digits(&word) {
+                // For a pure-digit number (e.g. 5, 10, 20 under `numbers_first`), offer its
+                // first-tone Bopomofo character when one exists.
+                let k = format!("{word} ");
+                if real_syllable(eng, &k) {
+                    let syl = parse_stream(&keys_to_bopomofo(&k), 0);
+                    if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
+                        if c.text != word && !cands.contains(&c.text) {
+                            keys = Some((cands.len(), k));
+                            cands.push(c.text);
+                        }
+                    }
+                }
+            } else {
+                let syl = parse_stream(&keys_to_bopomofo(&word), 0);
+                if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
+                    if c.text != word {
+                        keys = Some((cands.len(), word.clone()));
+                        cands.push(c.text);
+                    }
                 }
             }
         }
@@ -2346,9 +2412,20 @@ impl Session {
     }
 
     /// Like [`Session::finalize_pending`], but keys that are only digits (typed without a tone)
-    /// become a number: 5 + Enter types 5.
-    fn finalize_pending_or_number(&mut self) {
+    /// become a number (`5` + Enter -> `5`), and D2 short high-frequency English words typed right
+    /// after an English word (`sign up` + Enter, `oh no` + Enter) stay English.
+    fn finalize_pending_or_number(&mut self, eng: &Engine) {
         if self.opts.numbers && is_digits(&self.pending) {
+            let t = std::mem::take(&mut self.pending);
+            self.to_number(t);
+            self.eng_item = None;
+        } else if self.opts.mixed_english
+            && !self.pending.is_empty()
+            && self.after_english_space()
+            && self.pending.chars().all(|c| c.is_ascii_alphabetic())
+            && eng.mixed_pref(&self.pending) != Some(false)
+            && (crate::english::is_common_word(&self.pending, 6) || eng.mixed_pref(&self.pending) == Some(true))
+        {
             let t = std::mem::take(&mut self.pending);
             self.to_english(t);
             self.eng_item = None;
@@ -2378,7 +2455,7 @@ impl Session {
             self.commit.push_str(p);
             return;
         }
-        self.finalize_pending_or_number();
+        self.finalize_pending_or_number(eng);
         self.pins_insert(self.cursor);
         self.items.insert(self.cursor, Item::Punct(p.to_string()));
         self.cursor += 1;
@@ -2431,7 +2508,7 @@ impl Session {
 
     fn commit_all_ex(&mut self, eng: &mut Engine, exit_nonempty_pair: bool) {
         self.reconverted = None; // committed: Esc on a later composition must not bring it back
-        self.finalize_pending_or_number();
+        self.finalize_pending_or_number(eng);
         // A single character chosen from the list becomes the default for that syllable typed alone.
         for p in &self.pins {
             // A word chosen from the list is used for that reading from now on, in any sentence.
@@ -2532,23 +2609,35 @@ impl Session {
                 return;
             }
         }
-        if let Some(keys) = m.english_keys.as_ref().or(None) {
-            // English word: the second choice turns it back into Bopomofo syllables.
-            if chosen.is_some() && chosen.as_deref() == m.cands.get(1).map(|s| s.as_str()) {
-                eng.record_mixed_pref(keys, false);
+        if let Some((idx, keys)) = m.english_keys.as_ref() {
+            // English/number item: the Bopomofo option turns it back into syllables.
+            if chosen.is_some() && chosen.as_deref() == m.cands.get(*idx).map(|s| s.as_str()) {
+                if !is_digits(keys.trim_end()) {
+                    eng.record_mixed_pref(keys, false);
+                }
                 self.items.remove(m.item);
                 self.pins_remove(m.item);
-                let parts = split_syllable_keys(keys);
+                let parts = if keys.ends_with(' ') && split_syllable_keys(keys.trim_end()).len() == 1 {
+                    vec![keys.clone()]
+                } else {
+                    split_syllable_keys(keys)
+                };
                 for (j, k) in parts.iter().enumerate() {
                     self.pins_insert(m.item + j);
                     self.items.insert(m.item + j, Item::Syl(k.clone()));
                 }
                 self.cursor = m.item + parts.len();
+                return;
             }
-            return;
         }
         if matches!(self.items.get(m.item), Some(Item::Eng(_))) {
-            return; // English word kept as is
+            // Other number forms (e.g. 一萬二千三百四十五, 壹拾, 12,345, １０) replace the item.
+            if let Some(t) = chosen {
+                if m.cands.first().map(|s| s.as_str()) != Some(t.as_str()) {
+                    self.items[m.item] = Item::Punct(t);
+                }
+            }
+            return;
         }
         if let Some(t) = chosen {
             if let Some(Item::Punct(p)) = self.items.get_mut(m.item) {
@@ -3102,7 +3191,13 @@ impl Session {
             }
         }
         let (before, after) = (self.shown(&before), self.shown(&after));
-        let pend = keys_to_bopomofo(&self.pending);
+        // Plan A: while typing pure top-row digits with `numbers` on, display digits directly
+        // until a non-digit Bopomofo key or tone combines them into a Chinese syllable.
+        let pend = if self.opts.numbers && is_digits(&self.pending) {
+            if self.opts.full_width { to_full_str(&self.pending) } else { self.pending.clone() }
+        } else {
+            keys_to_bopomofo(&self.pending)
+        };
         let cursor_u16 = before.encode_utf16().count() + pend.encode_utf16().count();
         View { text: format!("{before}{pend}{after}"), cursor_u16, runs, units }
     }
