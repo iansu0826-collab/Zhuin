@@ -364,6 +364,7 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_session_set_option_(session_, "numbers_first", s.numbersFirst ? 1 : 0);
   g.zhuin_session_set_assoc_(session_, s.assoc ? 1 : 0);
   g.zhuin_set_light_tone_lenient_(g_engine, s.lightTone ? 1 : 0);
+  g.zhuin_session_set_option_(session_, "toneless", s.toneless ? 1 : 0);
   g.zhuin_session_set_option_(session_, "auto_pair", s.autoPair ? 1 : 0);
   g.zhuin_session_set_option_(session_, "tai", s.tai ? 1 : 0);
   // ZLM1 (~10 MB mmap, < 1 MB private) runs everywhere including sandboxed AppContainer apps.

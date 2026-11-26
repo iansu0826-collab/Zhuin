@@ -323,6 +323,7 @@ pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *c
             "emoji_unnumbered" => o.emoji_unnumbered = on,
             "mixed_english" => o.mixed_english = on,
             "half_width_full_punct" => o.half_width_full_punct = on,
+            "toneless" => o.toneless = on,
             _ => return 0,
         }
         s.session.set_options(o);
@@ -1455,6 +1456,26 @@ mod tests {
             let _ = zhuin_result_text(r, u32::MAX);
             let _ = zhuin_commit(e, r, u32::MAX);
             zhuin_result_free(r);
+            zhuin_session_free(s);
+            zhuin_close(e);
+        }
+    }
+
+    #[test]
+    fn ffi_toneless_option_works() {
+        unsafe {
+            let dir = model_dir();
+            let e = zhuin_open(dir.as_ptr(), std::ptr::null());
+            assert!(!e.is_null());
+            let s = zhuin_session_new(e);
+            assert!(!s.is_null());
+            assert_eq!(zhuin_session_set_option(s, c"toneless".as_ptr(), 1), 1);
+            assert_eq!(zhuin_session_would_handle(s, 'm' as u32, 1), 1);
+            for c in "sucl".bytes() {
+                assert_eq!(zhuin_session_key(s, c as u32, 0), 1);
+            }
+            let pre = CStr::from_ptr(zhuin_session_preedit(s)).to_str().unwrap();
+            assert!(!pre.is_ascii(), "expected Chinese preedit in toneless mode, got {pre:?}");
             zhuin_session_free(s);
             zhuin_close(e);
         }

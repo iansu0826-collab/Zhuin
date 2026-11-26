@@ -16,10 +16,10 @@ USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
                 [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--join <words file>] [--list-only <rare chars file>] [--primary <char readings file>]
   zhuin count-words --words <file> --corpus <segmented text>...   (occurrences, single or adjacent tokens joined)
-  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--typo [--typo-penalty P] [--typo-penalty-invalid P]] [--inject-typos R [--seed N]] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N]] [--verbose]
+  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone | --toneless-stream] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--typo [--typo-penalty P] [--typo-penalty-invalid P]] [--inject-typos R [--seed N]] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N]] [--verbose]
   zhuin eval-mixed --model <dir> [--test <mixed.tsv>] [--zh-test <zh.tsv>...] [--en-words <words.txt> [--en-top N]] [--verbose]
-  zhuin candidates --model <dir> --keys <dachen keys>   (candidate list for the word at the end; uppercase = Shift+letter)
-  zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
+  zhuin candidates --model <dir> --keys <dachen keys> [--toneless]   (candidate list for the word at the end; uppercase = Shift+letter)
+  zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--toneless] [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
 ";
 
 fn die(msg: &str) -> ! {
@@ -277,12 +277,18 @@ fn main() -> std::io::Result<()> {
             }
             // --learn: as a user correcting and committing each sentence in order (learning on);
             // --no-last-words: without using corrected words anywhere (0.12.2 behaviour).
+            let t0 = std::time::Instant::now();
             let rep = if has(rest, "--learn") {
                 engine.use_last_words = !has(rest, "--no-last-words");
                 if let Some(v) = flag(rest, "--learned-loss").and_then(|s| s.parse().ok()) {
                     engine.opts.learned_max_loss = v;
                 }
                 zhuin_core::eval::evaluate_learning(&mut engine, &cases, has(rest, "--verbose"))
+            } else if has(rest, "--toneless-stream") {
+                let tai = |t: &str| t.replace('臺', "台");
+                let same = |t: &str| t.to_string();
+                let shown: &dyn Fn(&str) -> String = if has(rest, "--tai") { &tai } else { &same };
+                zhuin_core::eval::evaluate_toneless_stream(&engine, &cases, nbest, has(rest, "--verbose"), shown)
             } else {
                 // --tai: 臺 shown as 台, as the session does by default
                 let tai = |t: &str| t.replace('臺', "台");
@@ -290,7 +296,11 @@ fn main() -> std::io::Result<()> {
                 let shown: &dyn Fn(&str) -> String = if has(rest, "--tai") { &tai } else { &same };
                 zhuin_core::eval::evaluate_shown(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"), shown)
             };
+            let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
             println!("{}", rep);
+            if rep.sentences > 0 {
+                println!("elapsed                  : {:.1} ms ({:.2} ms/sent)", elapsed, elapsed / rep.sentences as f64);
+            }
         }
         "eval-mixed" => {
             let mut engine = load_model(Path::new(&req(rest, "--model")))?;
@@ -330,6 +340,11 @@ fn main() -> std::io::Result<()> {
             let mut engine = load_model(Path::new(&req(rest, "--model")))?;
             let keys = req(rest, "--keys");
             let mut s = zhuin_core::Session::new();
+            if has(rest, "--toneless") {
+                let mut o = s.options().clone();
+                o.toneless = true;
+                s.set_options(o);
+            }
             // An uppercase letter is typed as Shift+letter.
             for c in keys.chars() {
                 let shift = c.is_ascii_uppercase();
@@ -357,19 +372,37 @@ fn main() -> std::io::Result<()> {
             if let Some(w) = flag(rest, "--words") {
                 engine.load_user_words(BufReader::new(File::open(&w)?))?;
             }
-            let input = if let Some(k) = flag(rest, "--keys") {
-                keys_to_syllables(&k)
-            } else if let Some(z) = flag(rest, "--zhuyin") {
-                parse_reading(&z)
-            } else {
-                die("need --keys or --zhuyin")
-            };
             if let Some(g) = flag(rest, "--gamma").and_then(|s| s.parse().ok()) {
                 engine.opts.prior_gamma = g;
             }
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
-            for (i, c) in engine.convert(&input, nbest).iter().enumerate() {
-                println!("{}. {}  ({:.2})", i + 1, c.text, c.score);
+            if has(rest, "--toneless") {
+                let bopo = if let Some(k) = flag(rest, "--keys") {
+                    zhuin_core::keyboard::keys_to_bopomofo(&k)
+                } else if let Some(z) = flag(rest, "--zhuyin") {
+                    z
+                } else {
+                    die("need --keys or --zhuyin")
+                };
+                let tokens = zhuin_core::engine::bopomofo_to_stream_tokens(&bopo);
+                for (i, c) in engine
+                    .convert_stream_in_context(&tokens, nbest, &[], false, &zhuin_core::engine::Context::bos())
+                    .iter()
+                    .enumerate()
+                {
+                    println!("{}. {}  ({:.2})", i + 1, c.text, c.score);
+                }
+            } else {
+                let input = if let Some(k) = flag(rest, "--keys") {
+                    keys_to_syllables(&k)
+                } else if let Some(z) = flag(rest, "--zhuyin") {
+                    parse_reading(&z)
+                } else {
+                    die("need --keys or --zhuyin")
+                };
+                for (i, c) in engine.convert(&input, nbest).iter().enumerate() {
+                    println!("{}. {}  ({:.2})", i + 1, c.text, c.score);
+                }
             }
         }
         _ => die("unknown command"),

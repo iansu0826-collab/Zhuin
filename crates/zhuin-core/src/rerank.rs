@@ -75,7 +75,12 @@ impl Rerank {
     /// Like [`Rerank::reorder`], scoring each candidate conditioned on up to 64 characters of
     /// preceding document text (`prefix`).
     pub fn reorder_with_prefix(&self, prefix: &str, cands: &mut [Candidate]) {
-        let n = cands.len().min(self.nbest);
+        self.reorder_with_prefix_limit(prefix, cands, self.nbest);
+    }
+
+    /// Like [`Rerank::reorder_with_prefix`], rescoring up to `limit` candidates.
+    pub fn reorder_with_prefix_limit(&self, prefix: &str, cands: &mut [Candidate], limit: usize) {
+        let n = cands.len().min(limit);
         if n < 2 {
             return;
         }

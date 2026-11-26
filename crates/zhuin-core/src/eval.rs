@@ -146,6 +146,125 @@ pub fn evaluate_shown(engine: &Engine, cases: &[Case], n_best: usize, strip_tone
     rep
 }
 
+/// Evaluate end-to-end unsegmented toneless Bopomofo streams through the symbol-level lattice
+/// (`Engine::convert_stream_in_context` + optional neural reranking).
+///
+/// Each case's syllables have all tones stripped and are concatenated with NO spaces or syllable
+/// boundaries, measuring real-world toneless continuous typing accuracy including boundary
+/// disambiguation.
+pub fn evaluate_toneless_stream(
+    engine: &Engine,
+    cases: &[Case],
+    n_best: usize,
+    verbose: bool,
+    shown: &dyn Fn(&str) -> String,
+) -> Report {
+    let mut rep = Report { n_best, ..Default::default() };
+    for case in cases {
+        let expected = shown(&case.text);
+        let gold: Vec<char> = expected.chars().collect();
+        if gold.len() != case.reading.len() {
+            rep.skipped += 1;
+            continue;
+        }
+        let raw_bopomofo: String = case.reading.iter().map(|s| s.with_tone(0).to_string()).collect();
+        let tokens = crate::engine::bopomofo_to_stream_tokens(&raw_bopomofo);
+        if tokens.is_empty() {
+            rep.skipped += 1;
+            continue;
+        }
+        let rerank = engine.rerank.get().filter(|_| gold.len() >= 2);
+        let limit = rerank.map_or(0, |r| r.nbest.max(8));
+        let mut cands = engine.convert_stream_in_context(
+            &tokens,
+            n_best.max(1).max(limit),
+            &[],
+            false,
+            &crate::engine::Context::bos(),
+        );
+        if rerank.is_some() {
+            engine.rerank_stream_candidates_in_context(&mut cands, "", limit);
+        }
+        for c in cands.iter_mut() {
+            c.text = shown(&c.text);
+            for seg in c.segments.iter_mut() {
+                seg.text = shown(&seg.text);
+            }
+        }
+        let Some(top) = cands.first() else {
+            rep.skipped += 1;
+            continue;
+        };
+        let pred: Vec<char> = top.text.chars().collect();
+        let (ok_chars, sels) = if pred.len() == gold.len() {
+            let mut in_run = false;
+            let mut ok = 0;
+            let mut sel = 0;
+            for (g, p) in gold.iter().zip(&pred) {
+                if g == p {
+                    ok += 1;
+                    in_run = false;
+                } else {
+                    if !in_run {
+                        sel += 1;
+                    }
+                    in_run = true;
+                }
+            }
+            (ok, sel)
+        } else {
+            // Length mismatch (boundary merge/split): align via LCS to count matched chars and wrong runs.
+            let (gl, pl) = (gold.len(), pred.len());
+            let mut dp = vec![vec![0usize; pl + 1]; gl + 1];
+            for i in (0..gl).rev() {
+                for j in (0..pl).rev() {
+                    dp[i][j] = if gold[i] == pred[j] {
+                        dp[i + 1][j + 1] + 1
+                    } else {
+                        dp[i + 1][j].max(dp[i][j + 1])
+                    };
+                }
+            }
+            let mut matched = vec![false; gl];
+            let (mut i, mut j) = (0, 0);
+            while i < gl && j < pl {
+                if gold[i] == pred[j] {
+                    matched[i] = true;
+                    i += 1;
+                    j += 1;
+                } else if dp[i + 1][j] >= dp[i][j + 1] {
+                    i += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            let mut in_run = false;
+            let mut sel = 0;
+            for &m in &matched {
+                if !m && !in_run {
+                    sel += 1;
+                }
+                in_run = !m;
+            }
+            (dp[0][0], sel.max(1))
+        };
+        rep.sentences += 1;
+        rep.chars += gold.len();
+        rep.correct_chars += ok_chars;
+        rep.selections += sels;
+        if top.text == expected {
+            rep.top1_sentences += 1;
+        }
+        if cands.iter().any(|c| c.text == expected) {
+            rep.topn_sentences += 1;
+        }
+        if verbose && top.text != expected {
+            println!("MISS  expected: {}\n      got     : {}", expected, top.text);
+        }
+    }
+    rep
+}
+
 /// Like [`evaluate`], but as a user typing the cases in order: each wrongly converted word is
 /// corrected by choosing it from the list (a pick, and for 2+ characters the word chosen for its
 /// reading), and every sentence is committed (learned). Shows how learning changes the number of

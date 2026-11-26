@@ -79,29 +79,46 @@ impl fmt::Display for Syllable {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Sym {
-    Body(u8, u8), // slot (0 initial, 1 medial, 2 final), value (1-based)
+/// Classification of a single Bopomofo symbol character.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BopomofoSym {
+    /// Body symbol: `(slot, value)` where `slot` is `0` (initial), `1` (medial), or `2` (final),
+    /// and `value` is 1-based into [`INITIALS`] / [`MEDIALS`] / [`FINALS`].
+    Body(u8, u8),
+    /// Marked tone `2..=5` (`ˊ`, `ˇ`, `ˋ`, `˙`).
     Tone(u8),
+    /// Whitespace (first tone / syllable boundary).
     Space,
 }
 
-fn classify(c: char) -> Option<Sym> {
+/// Classify a Bopomofo Unicode symbol (body, tone mark, or whitespace).
+pub fn classify_sym(c: char) -> Option<BopomofoSym> {
     if let Some(i) = INITIALS.iter().position(|&x| x == c) {
-        return Some(Sym::Body(0, i as u8 + 1));
+        return Some(BopomofoSym::Body(0, i as u8 + 1));
     }
     if let Some(i) = MEDIALS.iter().position(|&x| x == c) {
-        return Some(Sym::Body(1, i as u8 + 1));
+        return Some(BopomofoSym::Body(1, i as u8 + 1));
     }
     if let Some(i) = FINALS.iter().position(|&x| x == c) {
-        return Some(Sym::Body(2, i as u8 + 1));
+        return Some(BopomofoSym::Body(2, i as u8 + 1));
     }
     match c {
-        TONE2 => Some(Sym::Tone(2)),
-        TONE3 => Some(Sym::Tone(3)),
-        TONE4 => Some(Sym::Tone(4)),
-        TONE5 => Some(Sym::Tone(5)),
-        c if c.is_whitespace() => Some(Sym::Space),
+        TONE2 => Some(BopomofoSym::Tone(2)),
+        TONE3 => Some(BopomofoSym::Tone(3)),
+        TONE4 => Some(BopomofoSym::Tone(4)),
+        TONE5 => Some(BopomofoSym::Tone(5)),
+        c if c.is_whitespace() => Some(BopomofoSym::Space),
+        _ => None,
+    }
+}
+
+/// Convert a `(slot, val)` body symbol back to its Bopomofo character.
+pub fn body_char(slot: u8, val: u8) -> Option<char> {
+    let idx = (val as usize).checked_sub(1)?;
+    match slot {
+        0 => INITIALS.get(idx).copied(),
+        1 => MEDIALS.get(idx).copied(),
+        2 => FINALS.get(idx).copied(),
         _ => None,
     }
 }
@@ -139,9 +156,9 @@ pub fn parse_stream(s: &str, unset_tone: u8) -> Vec<Syllable> {
     let mut out = Vec::new();
     let mut cur = Builder::new();
     for c in s.chars() {
-        match classify(c) {
+        match classify_sym(c) {
             None => {}
-            Some(Sym::Body(slot, v)) => {
+            Some(BopomofoSym::Body(slot, v)) => {
                 if cur.has_body && (slot as i8) <= cur.last_slot {
                     cur.flush(&mut out, unset_tone);
                 }
@@ -149,7 +166,7 @@ pub fn parse_stream(s: &str, unset_tone: u8) -> Vec<Syllable> {
                 cur.last_slot = slot as i8;
                 cur.has_body = true;
             }
-            Some(Sym::Tone(t)) => {
+            Some(BopomofoSym::Tone(t)) => {
                 if cur.has_body {
                     cur.tone = t;
                     cur.flush(&mut out, unset_tone);
@@ -157,7 +174,7 @@ pub fn parse_stream(s: &str, unset_tone: u8) -> Vec<Syllable> {
                     cur.tone = 5; // prefix light tone
                 }
             }
-            Some(Sym::Space) => {
+            Some(BopomofoSym::Space) => {
                 if cur.has_body {
                     if cur.tone == 0 {
                         cur.tone = 1;

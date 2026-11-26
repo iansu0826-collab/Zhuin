@@ -116,6 +116,7 @@ ZhuinSettings LoadSettings() {
   s.numbers = GetInt(L"Numbers", 1, path) != 0;
   s.numbersFirst = GetInt(L"NumbersFirst", 0, path) != 0;
   s.lightTone = GetInt(L"LightTone", 1, path) != 0;
+  s.toneless = GetInt(L"Toneless", 0, path) != 0;
   s.fuzzyEnEng = GetInt(L"FuzzyEnEng", 0, path) != 0;
   s.fuzzyZhZ = GetInt(L"FuzzyZhZ", 0, path) != 0;
   s.fuzzyChC = GetInt(L"FuzzyChC", 0, path) != 0;
@@ -217,6 +218,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"Numbers", s.numbers);
   putInt(L"NumbersFirst", s.numbersFirst);
   putInt(L"LightTone", s.lightTone);
+  putInt(L"Toneless", s.toneless);
   putInt(L"FuzzyEnEng", s.fuzzyEnEng);
   putInt(L"FuzzyZhZ", s.fuzzyZhZ);
   putInt(L"FuzzyChC", s.fuzzyChC);

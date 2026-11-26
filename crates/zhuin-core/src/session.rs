@@ -13,7 +13,7 @@
 //! behaviour unit-testable on any platform.
 
 use crate::bopomofo::{parse_stream, Syllable, FINALS, INITIALS, MEDIALS};
-use crate::engine::{Engine, Segment};
+use crate::engine::{bopomofo_to_stream_tokens, Engine, Segment, StreamSegment, StreamToken};
 use crate::keyboard::{dachen_key, keys_to_bopomofo};
 use crate::lexicon::UNK;
 
@@ -80,6 +80,10 @@ pub struct Options {
     /// Emoji in the candidate list take no select key: the keys number the words only, and an
     /// emoji is picked with the arrow keys or the mouse. Off by default (the shell turns it on).
     pub emoji_unnumbered: bool,
+    /// Toneless Zhuyin mode: users can type continuous Bopomofo without tone keys (optional tone
+    /// keys and Space still lock tones/boundaries), decoded jointly via a symbol-level lattice.
+    /// Disables lowercase auto-English while keeping Shift+letter uppercase English. Off by default.
+    pub toneless: bool,
 }
 
 impl Default for Options {
@@ -102,6 +106,7 @@ impl Default for Options {
             simplified: false,
             tai: true,
             emoji_unnumbered: false,
+            toneless: false,
         }
     }
 }
@@ -110,6 +115,10 @@ impl Default for Options {
 enum Item {
     /// Typed keys of one finished syllable, e.g. `"su3"`.
     Syl(String),
+    /// One Bopomofo body key in toneless mode (optionally with prefix `'7'` or suffix tone/Space),
+    /// e.g. `"g"`, `"j"`, `"g4"`, `"u "`, `"7a"`. Adjacent `Sym` items are jointly segmented and
+    /// decoded via the engine's symbol-level lattice.
+    Sym(String),
     Punct(String),
     /// English typed in Chinese mode (mixed input), shown and committed as is.
     Eng(String),
@@ -184,12 +193,29 @@ struct RunView {
     best: Vec<Segment>,
 }
 
+struct StreamRunView {
+    first: usize,
+    tokens: Vec<StreamToken>,
+    best: Vec<StreamSegment>,
+}
+
+struct Unit {
+    start: usize,
+    end: usize,
+    text: String,
+    /// Exclusive item-index end of each character in `text` (one per char for Chinese words).
+    syl_ends: Vec<usize>,
+}
+
 struct View {
     text: String,
     cursor_u16: usize,
     runs: Vec<RunView>,
-    /// Display units in item order: (first item, end item, text as shown).
-    units: Vec<(usize, usize, String)>,
+    stream_runs: Vec<StreamRunView>,
+    /// Display units in item order.
+    units: Vec<Unit>,
+    /// Sorted item indices corresponding to decoded character boundaries (for 1-char cursor steps).
+    char_stops: Vec<usize>,
 }
 
 /// The list opened by Ctrl+[ / Ctrl+]: the default bracket is already in the buffer at `item`;
@@ -840,6 +866,22 @@ fn item_syllable(keys: &str) -> Syllable {
     parse_stream(&keys_to_bopomofo(keys), 0).first().copied().unwrap_or_default()
 }
 
+fn sym_has_suffix_tone(keys: &str) -> bool {
+    keys.ends_with(|c| matches!(c, ' ' | '3' | '4' | '6' | '7'))
+}
+
+fn sym_to_token(keys: &str) -> Option<StreamToken> {
+    bopomofo_to_stream_tokens(&keys_to_bopomofo(keys)).into_iter().next()
+}
+
+fn sym_body_char(keys: &str) -> Option<char> {
+    keys.chars().find(|&c| !matches!(c, ' ' | '3' | '4' | '6' | '7'))
+}
+
+fn sym_is_digit_untoned(keys: &str) -> bool {
+    !sym_has_suffix_tone(keys) && !keys.starts_with('7') && sym_body_char(keys).is_some_and(|c| c.is_ascii_digit())
+}
+
 impl Session {
     pub fn new() -> Self {
         Session { opts: Options::default(), ..Default::default() }
@@ -1396,7 +1438,7 @@ impl Session {
         let mut actions = vec![CandAction::Use];
         if eng.is_user_word(&c.text) {
             actions.push(CandAction::Unpin);
-        } else if self.pin_reading(ch.first_item, c).is_some() {
+        } else if self.pin_reading(eng, ch.first_item, c).is_some() {
             actions.push(CandAction::Pin);
         }
         actions.extend([CandAction::Forget, CandAction::Copy]);
@@ -1407,14 +1449,41 @@ impl Session {
     }
 
     /// The reading to store a candidate as a user word: the syllables typed for it, when it is
-    /// a Chinese word with one character per syllable.
-    fn pin_reading(&self, first: usize, c: &Cand) -> Option<String> {
-        if c.english || c.text.chars().count() != c.len {
+    /// a Chinese word with one character per syllable. Untoned syllables are resolved to real
+    /// dictionary tones via [`Engine::resolve_word_reading`].
+    fn pin_reading(&self, eng: &Engine, first: usize, c: &Cand) -> Option<String> {
+        if c.english || c.text.is_empty() {
             return None;
         }
         let first = first.saturating_sub(c.back);
         let is_han = |ch: char| matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
         if !c.text.chars().all(is_han) {
+            return None;
+        }
+        if matches!(self.items.get(first), Some(Item::Sym(_))) {
+            let mut tokens = Vec::with_capacity(c.len);
+            for i in first..first + c.len {
+                match self.items.get(i) {
+                    Some(Item::Sym(k)) => tokens.push(sym_to_token(k)?),
+                    _ => return None,
+                }
+            }
+            let nchars = c.text.chars().count();
+            let raw_syls = eng
+                .stream_word_candidates(&tokens, 0, &crate::engine::Context::bos())
+                .into_iter()
+                .find(|(l, t, _, s)| *l == tokens.len() && self.shown(t) == self.shown(&c.text) && s.len() == nchars)
+                .map(|(_, _, _, s)| s);
+            let resolved = match raw_syls {
+                Some(s) => eng.resolve_word_reading(&c.text, &s),
+                None => eng.lex.auto_reading(&c.text)?,
+            };
+            if resolved.len() != nchars {
+                return None;
+            }
+            return Some(crate::bopomofo::format_reading(&resolved));
+        }
+        if c.text.chars().count() != c.len {
             return None;
         }
         let mut syl = Vec::new();
@@ -1424,7 +1493,8 @@ impl Session {
                 _ => return None,
             }
         }
-        Some(crate::bopomofo::format_reading(&syl))
+        let resolved = eng.resolve_word_reading(&c.text, &syl);
+        Some(crate::bopomofo::format_reading(&resolved))
     }
 
     fn run_cand_action(&mut self, eng: &mut Engine, row: usize) {
@@ -1437,7 +1507,7 @@ impl Session {
         match action {
             CandAction::Use | CandAction::Pin => {
                 if action == CandAction::Pin {
-                    if let Some(reading) = self.pin_reading(m.back.first_item, &cand) {
+                    if let Some(reading) = self.pin_reading(eng, m.back.first_item, &cand) {
                         self.new_user_word = Some(format!("{}\t{}", cand.text, reading));
                     }
                 }
@@ -1502,33 +1572,87 @@ impl Session {
 
     /// The selection as a user word line ("word<TAB>reading"): Chinese characters only, one per
     /// typed syllable, at most [`MAX_SELECTION_WORD`] of them.
-    fn selection_word(&self) -> Option<String> {
+    fn selection_word(&self, eng: &Engine) -> Option<String> {
         if !self.opts.select_to_word {
             return None;
         }
         let (s, e) = self.selection()?;
-        if e - s > MAX_SELECTION_WORD {
-            return None;
-        }
         let view = self.view.as_ref()?;
         let mut text = String::new();
         let mut syl = Vec::new();
-        for i in s..e {
-            let Some(Item::Syl(k)) = self.items.get(i) else { return None };
-            syl.push(item_syllable(k));
-            // the character shown for this syllable
-            let (us, ue, t) = view.units.iter().find(|(us, ue, _)| *us <= i && i < *ue)?;
-            let chars: Vec<char> = t.chars().collect();
-            if chars.len() != ue - us {
+        let is_sym = matches!(self.items.get(s), Some(Item::Sym(_)));
+        if is_sym {
+            if !(s..e).all(|i| matches!(self.items.get(i), Some(Item::Sym(_)))) {
                 return None;
             }
-            text.push(chars[i - us]);
+            for sr in &view.stream_runs {
+                for seg in &sr.best {
+                    let gstart = sr.first + seg.start;
+                    let gend = sr.first + seg.end;
+                    if gend <= s || gstart >= e {
+                        continue;
+                    }
+                    if seg.unk || seg.text.chars().count() != seg.syls.len() || seg.syls.len() != seg.syl_ends.len() {
+                        return None;
+                    }
+                    let mut cstart = gstart;
+                    for ((ch, &sy), &cend_local) in seg.text.chars().zip(&seg.syls).zip(&seg.syl_ends) {
+                        let cend = sr.first + cend_local;
+                        if cstart >= s && cend <= e {
+                            text.push(ch);
+                            syl.push(sy);
+                        } else if cend > s && cstart < e {
+                            return None; // partial syllable selected
+                        }
+                        cstart = cend;
+                    }
+                }
+            }
+            if text.is_empty() || text.chars().count() > MAX_SELECTION_WORD {
+                return None;
+            }
+        } else {
+            if e - s > MAX_SELECTION_WORD {
+                return None;
+            }
+            for i in s..e {
+                let Some(Item::Syl(k)) = self.items.get(i) else { return None };
+                syl.push(item_syllable(k));
+                // the character shown for this syllable
+                let u = view.units.iter().find(|u| u.start <= i && i < u.end)?;
+                let chars: Vec<char> = u.text.chars().collect();
+                if chars.len() != u.end - u.start {
+                    return None;
+                }
+                text.push(chars[i - u.start]);
+            }
         }
         let is_han = |ch: char| matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
         if !text.chars().all(is_han) {
             return None;
         }
-        Some(format!("{}\t{}", text, crate::bopomofo::format_reading(&syl)))
+        let resolved = eng.resolve_word_reading(&text, &syl);
+        Some(format!("{}\t{}", text, crate::bopomofo::format_reading(&resolved)))
+    }
+
+    /// Previous decoded-character boundary `< pos` (steps 1 Chinese char at a time in toneless mode).
+    fn prev_char_stop(&self, pos: usize) -> usize {
+        if let Some(view) = &self.view {
+            if let Some(&prev) = view.char_stops.iter().rev().find(|&&x| x < pos) {
+                return prev;
+            }
+        }
+        pos.saturating_sub(1)
+    }
+
+    /// Next decoded-character boundary `> pos` (steps 1 Chinese char at a time in toneless mode).
+    fn next_char_stop(&self, pos: usize) -> usize {
+        if let Some(view) = &self.view {
+            if let Some(&next) = view.char_stops.iter().find(|&&x| x > pos) {
+                return next;
+            }
+        }
+        (pos + 1).min(self.items.len())
     }
 
     /// The selection in the preedit, in UTF-16 units: (start, end).
@@ -1552,16 +1676,24 @@ impl Session {
         };
         match self.items.get(f)? {
             Item::Eng(_) => return Some((self.item_utf16(f)?, self.item_utf16(f + 1)?)),
-            Item::Punct(_) if f > 0 && matches!(self.items[f - 1], Item::Syl(_)) => f -= 1,
+            Item::Punct(_) if f > 0 && matches!(self.items[f - 1], Item::Syl(_) | Item::Sym(_)) => f -= 1,
             Item::Punct(_) => return None,
-            Item::Syl(_) => {}
+            Item::Syl(_) | Item::Sym(_) => {}
         }
         let view = self.view.as_ref()?;
-        let run = view.runs.iter().find(|r| r.first <= f && f < r.first + r.input.len())?;
-        let local = f - run.first;
-        let seg = run.best.iter().find(|s| s.start <= local && local < s.end)?;
-        let (a, b) = (self.item_utf16(run.first + seg.start)?, self.item_utf16(run.first + seg.end)?);
-        (a < b).then_some((a, b))
+        if let Some(run) = view.runs.iter().find(|r| r.first <= f && f < r.first + r.input.len()) {
+            let local = f - run.first;
+            let seg = run.best.iter().find(|s| s.start <= local && local < s.end)?;
+            let (a, b) = (self.item_utf16(run.first + seg.start)?, self.item_utf16(run.first + seg.end)?);
+            return (a < b).then_some((a, b));
+        }
+        if let Some(run) = view.stream_runs.iter().find(|r| r.first <= f && f < r.first + r.tokens.len()) {
+            let local = f - run.first;
+            let seg = run.best.iter().find(|s| s.start <= local && local < s.end)?;
+            let (a, b) = (self.item_utf16(run.first + seg.start)?, self.item_utf16(run.first + seg.end)?);
+            return (a < b).then_some((a, b));
+        }
+        None
     }
 
     /// Where item `item` starts in the preedit, in UTF-16 units.
@@ -1569,13 +1701,14 @@ impl Session {
         let view = self.view.as_ref()?;
         let at = |item: usize| -> usize {
             let mut n = 0;
-            for (us, ue, t) in &view.units {
-                if *ue <= item {
-                    n += self.shown(t).encode_utf16().count();
-                } else if *us < item {
-                    let chars: Vec<char> = t.chars().collect();
-                    if chars.len() == ue - us {
-                        n += self.shown(&chars[..item - us].iter().collect::<String>()).encode_utf16().count();
+            for u in &view.units {
+                if u.end <= item {
+                    n += self.shown(&u.text).encode_utf16().count();
+                } else if u.start < item {
+                    let chars: Vec<char> = u.text.chars().collect();
+                    if chars.len() == u.syl_ends.len() {
+                        let k = u.syl_ends.iter().filter(|&&se| se <= item).count();
+                        n += self.shown(&chars[..k].iter().collect::<String>()).encode_utf16().count();
                     }
                 }
             }
@@ -1619,6 +1752,7 @@ impl Session {
             Key::Char('`') if !shift => true, // opens the symbol menu
             Key::Char(c) => {
                 (!shift && dachen_key(c).is_some())
+                    || (shift && c.is_ascii_alphabetic() && self.opts.toneless && self.opts.mixed_english)
                     || (self.opts.full_width && (symbol_key(c, shift).is_some() || (shift && c.is_ascii_alphabetic())))
                     || (!self.opts.full_width && self.opts.auto_pair && symbol_key(c, shift).is_some_and(|ch| {
                         half_pair_key(ch) && closer_for(&ch.to_string()).is_some()
@@ -1872,6 +2006,10 @@ impl Session {
                     }
                     return false;
                 }
+                if self.opts.toneless {
+                    self.space_toneless(eng);
+                    return true;
+                }
                 if self.pending.is_empty() {
                     self.open_choosing(eng);
                 } else if self.opts.numbers
@@ -1913,14 +2051,22 @@ impl Session {
             }
             Key::Char(c) => {
                 if !shift && dachen_key(c).is_some() {
-                    self.type_key(eng, c);
+                    if self.opts.toneless {
+                        self.type_key_toneless(eng, c);
+                    } else {
+                        self.type_key(eng, c);
+                    }
                     return true;
                 }
-                // Shift+letter while composing starts an English word (capitalised). Keys typed
-                // just before it without a tone belong to the same word (iPhone, eBay): a Chinese
-                // syllable always ends with a tone key or Space.
-                if shift && c.is_ascii_alphabetic() && composing && self.opts.mixed_english {
-                    let mut word = std::mem::take(&mut self.pending);
+                // Shift+letter starts an English word (capitalised). In toneless mode this also
+                // works when idle so `MacBook` / `Hello` can be typed directly without switching.
+                if shift && c.is_ascii_alphabetic() && self.opts.mixed_english && (composing || self.opts.toneless) {
+                    let mut word = if self.opts.toneless {
+                        self.pending.clear();
+                        String::new()
+                    } else {
+                        std::mem::take(&mut self.pending)
+                    };
                     word.push(c.to_ascii_uppercase());
                     self.to_english(word);
                     return true;
@@ -1966,7 +2112,7 @@ impl Session {
             }
             _ if !composing => false,
             Key::Enter => {
-                if let Some(line) = self.selection_word() {
+                if let Some(line) = self.selection_word(eng) {
                     self.notice = Some(format!("已加入自訂詞彙：{}", line.split('\t').next().unwrap_or("")));
                     self.new_user_word = Some(line);
                 }
@@ -1986,6 +2132,34 @@ impl Session {
                 if !self.pending.is_empty() {
                     self.pending.pop();
                 } else if self.cursor > 0 {
+                    if matches!(self.items.get(self.cursor - 1), Some(Item::Sym(_))) {
+                        let at_run_end = !matches!(self.items.get(self.cursor), Some(Item::Sym(_)));
+                        if at_run_end {
+                            // At the end of a toneless run: strip attached tone first, else pop 1 key.
+                            let mut stripped = false;
+                            if let Some(Item::Sym(s)) = self.items.get_mut(self.cursor - 1) {
+                                if sym_has_suffix_tone(s) {
+                                    s.pop();
+                                    stripped = true;
+                                }
+                            }
+                            if !stripped {
+                                self.items.remove(self.cursor - 1);
+                                self.pins_remove(self.cursor - 1);
+                                self.cursor -= 1;
+                            }
+                        } else {
+                            // Inside a toneless run: delete the whole preceding decoded syllable.
+                            let prev = self.prev_char_stop(self.cursor);
+                            let count = self.cursor.saturating_sub(prev).max(1);
+                            for _ in 0..count {
+                                self.items.remove(prev);
+                                self.pins_remove(prev);
+                            }
+                            self.cursor = prev;
+                        }
+                        return true;
+                    }
                     // an empty auto-paired 「」: both go
                     let empty_pair = self.auto_close == Some(self.cursor)
                         && matches!(self.items.get(self.cursor - 1), Some(Item::Punct(o)) if closer_for(o).is_some());
@@ -2001,8 +2175,17 @@ impl Session {
             }
             Key::Delete => {
                 if self.pending.is_empty() && self.cursor < self.items.len() {
-                    self.items.remove(self.cursor);
-                    self.pins_remove(self.cursor);
+                    if matches!(self.items.get(self.cursor), Some(Item::Sym(_))) {
+                        let next = self.next_char_stop(self.cursor);
+                        let count = next.saturating_sub(self.cursor).max(1);
+                        for _ in 0..count {
+                            self.items.remove(self.cursor);
+                            self.pins_remove(self.cursor);
+                        }
+                    } else {
+                        self.items.remove(self.cursor);
+                        self.pins_remove(self.cursor);
+                    }
                 }
                 true
             }
@@ -2012,17 +2195,17 @@ impl Session {
                 if self.sel_anchor.is_none() {
                     self.sel_anchor = Some(self.cursor);
                 }
-                self.cursor = if key == Key::Left { self.cursor.saturating_sub(1) } else { (self.cursor + 1).min(self.items.len()) };
+                self.cursor = if key == Key::Left { self.prev_char_stop(self.cursor) } else { self.next_char_stop(self.cursor) };
                 true
             }
             Key::Left => {
                 self.finalize_pending();
-                self.cursor = self.cursor.saturating_sub(1);
+                self.cursor = self.prev_char_stop(self.cursor);
                 true
             }
             Key::Right => {
                 self.finalize_pending();
-                self.cursor = (self.cursor + 1).min(self.items.len());
+                self.cursor = self.next_char_stop(self.cursor);
                 true
             }
             Key::Home => {
@@ -2093,6 +2276,145 @@ impl Session {
         if is_terminator(c) || (c == '7' && self.pending.len() > 1) {
             self.finalize_pending();
         }
+    }
+
+    /// Return `(start, digits)` if the items immediately before `self.cursor` form an unpinned,
+    /// untoned pure-digit `Item::Sym` run not preceded by any Chinese syllable/symbol.
+    fn pure_digit_sym_run(&self) -> Option<(usize, String)> {
+        if self.cursor == 0 || !self.pending.is_empty() {
+            return None;
+        }
+        let mut s = self.cursor;
+        while s > 0 {
+            match self.items.get(s - 1) {
+                Some(Item::Sym(k)) if sym_is_digit_untoned(k) => s -= 1,
+                _ => break,
+            }
+        }
+        if s == self.cursor {
+            return None;
+        }
+        if s > 0 && matches!(self.items.get(s - 1), Some(Item::Sym(_) | Item::Syl(_))) {
+            return None; // digits inside a Chinese run (e.g. 上班 g;10) stay Bopomofo
+        }
+        if self.pins.iter().any(|p| p.start < self.cursor && s < p.end) {
+            return None;
+        }
+        let digits: String = self.items[s..self.cursor]
+            .iter()
+            .filter_map(|it| match it {
+                Item::Sym(k) => sym_body_char(k),
+                _ => None,
+            })
+            .collect();
+        (!digits.is_empty()).then_some((s, digits))
+    }
+
+    /// Collapse `start..self.cursor` of `Item::Sym` into a number `Item::Eng(text)`.
+    fn collapse_syms_to_number(&mut self, start: usize, text: String) {
+        let count = self.cursor.saturating_sub(start);
+        for _ in 0..count {
+            self.items.remove(start);
+            self.pins_remove(start);
+        }
+        self.cursor = start;
+        self.to_number(text);
+    }
+
+    /// Space key in toneless mode: locks first tone (and syllable boundary) when preceded by an
+    /// untoned `Item::Sym`; otherwise opens the candidate list.
+    fn space_toneless(&mut self, eng: &mut Engine) {
+        if !self.pending.is_empty() {
+            return; // lone prefix light tone '7'
+        }
+        if self.cursor > 0 && matches!(self.items.get(self.cursor - 1), Some(Item::Sym(s)) if !sym_has_suffix_tone(s)) {
+            if self.opts.numbers {
+                if let Some((start, digits)) = self.pure_digit_sym_run() {
+                    if self.opts.numbers_first || !real_syllable(eng, &format!("{digits} ")) {
+                        self.collapse_syms_to_number(start, digits);
+                        self.eng_item = None;
+                        return;
+                    }
+                }
+            }
+            if let Some(Item::Sym(s)) = self.items.get_mut(self.cursor - 1) {
+                s.push(' ');
+            }
+        } else {
+            self.open_choosing(eng);
+        }
+    }
+
+    /// Handle a Dachen Bopomofo key in toneless mode (`self.opts.toneless == true`).
+    fn type_key_toneless(&mut self, eng: &Engine, c: char) {
+        if c == ' ' {
+            return; // handled by space_toneless
+        }
+        if self.items.len() >= self.opts.max_items * 3 {
+            return;
+        }
+        if matches!(c, '3' | '4' | '6' | '7') {
+            let after_untoned_sym = self.cursor > 0
+                && self.pending.is_empty()
+                && matches!(self.items.get(self.cursor - 1), Some(Item::Sym(s)) if !sym_has_suffix_tone(s));
+            if after_untoned_sym {
+                if self.opts.numbers {
+                    if let Some((start, digits)) = self.pure_digit_sym_run() {
+                        let test = format!("{digits}{c}");
+                        if !real_syllable(eng, &test) {
+                            self.collapse_syms_to_number(start, test);
+                            return;
+                        }
+                    }
+                    // Also handle `7` + digit + tone (e.g. 753, 784) when invalid syllable.
+                    if self.cursor > 0 {
+                        if let Some(Item::Sym(prev)) = self.items.get(self.cursor - 1) {
+                            if prev.starts_with('7') && prev[1..].chars().all(|x| x.is_ascii_digit()) {
+                                let after_zh = self.cursor >= 2
+                                    && matches!(self.items.get(self.cursor - 2), Some(Item::Sym(_) | Item::Syl(_)));
+                                if !after_zh {
+                                    let test = format!("{prev}{c}");
+                                    self.collapse_syms_to_number(self.cursor - 1, test);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(Item::Sym(s)) = self.items.get_mut(self.cursor - 1) {
+                    s.push(c);
+                }
+                return;
+            }
+            if c == '7' {
+                if self.pending.is_empty() {
+                    self.pending.push('7');
+                }
+                return;
+            }
+            if self.opts.numbers {
+                self.to_number(c.to_string());
+            }
+            return;
+        }
+
+        // Pure-digit run at the start of input (e.g. `2025`, `100`, `11`): becomes a number when
+        // it can no longer be a single valid syllable or prefix.
+        if self.opts.numbers && c.is_ascii_digit() && self.pending.is_empty() {
+            if let Some((start, digits)) = self.pure_digit_sym_run() {
+                let test = format!("{digits}{c}");
+                if looks_english(eng, &test, false) {
+                    self.collapse_syms_to_number(start, test);
+                    return;
+                }
+            }
+        }
+
+        let mut key = std::mem::take(&mut self.pending);
+        key.push(c);
+        self.pins_insert(self.cursor);
+        self.items.insert(self.cursor, Item::Sym(key));
+        self.cursor += 1;
     }
 
     /// Tone key `c` ending pending keys that are no syllable with that tone, right after a
@@ -2192,6 +2514,7 @@ impl Session {
             Key::Char(c)
                 if !shift
                     && matches!(c, '3' | '4' | '6' | '7')
+                    && !self.opts.toneless
                     && (self.opts.mixed_english
                         || (self.opts.numbers && matches!(self.items.get(i), Some(Item::Eng(t)) if is_number_word(t)))) =>
             {
@@ -2248,10 +2571,25 @@ impl Session {
                 Some(true)
             }
             Key::Char(c) => {
+                // In toneless mode, typing a non-digit lowercase Bopomofo letter immediately after
+                // a number (e.g. `2025su0` = 2025年, `100djo` = 100塊) ends the number and starts
+                // toneless Chinese directly.
+                if self.opts.toneless
+                    && !shift
+                    && c != ' '
+                    && c != '.'
+                    && c != ','
+                    && !c.is_ascii_digit()
+                    && dachen_key(c).is_some()
+                    && matches!(self.items.get(i), Some(Item::Eng(t)) if is_number_word(t))
+                {
+                    self.eng_item = None;
+                    return None;
+                }
                 // Space after keys that spell a first-tone character: Chinese typed straight after
                 // an English word (release + ru8 + Space = release家, hello + gj + Space = hello書),
                 // or a missed-tone Chinese word rescued as a whole (rupwu0 + Space = 今天).
-                if c == ' ' && self.opts.mixed_english {
+                if c == ' ' && self.opts.mixed_english && !self.opts.toneless {
                     if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
                         if !is_number_word(&t) {
                             let split_at = first_tone_split(eng, &t, 2, true);
@@ -2287,7 +2625,12 @@ impl Session {
                     t.pop();
                     if t.is_empty() {
                         remove = true;
-                    } else if self.opts.mixed_english && !is_digits(t) && is_bopomofo_keys(t) && !looks_english(eng, t, false) {
+                    } else if !self.opts.toneless
+                        && self.opts.mixed_english
+                        && !is_digits(t)
+                        && is_bopomofo_keys(t)
+                        && !looks_english(eng, t, false)
+                    {
                         revert = Some(t.clone()); // what is left can be Bopomofo again
                     }
                 }
@@ -2482,6 +2825,13 @@ impl Session {
             }
             match self.items.get(i) {
                 Some(Item::Syl(k)) => out.push_str(&keys_as_bopomofo(k)),
+                Some(Item::Sym(k)) => {
+                    if let Some(tok) = sym_to_token(k) {
+                        out.push_str(&tok.display_str());
+                    } else {
+                        out.push_str(&keys_as_bopomofo(k));
+                    }
+                }
                 Some(Item::Punct(p)) => out.push_str(p),
                 Some(Item::Eng(t)) => {
                     let w = t.trim_end();
@@ -2508,9 +2858,40 @@ impl Session {
 
     fn commit_all_ex(&mut self, eng: &mut Engine, exit_nonempty_pair: bool) {
         self.reconverted = None; // committed: Esc on a later composition must not bring it back
+        if self.opts.toneless && self.opts.numbers {
+            if let Some((start, digits)) = self.pure_digit_sym_run() {
+                if self.cursor == self.items.len() {
+                    self.collapse_syms_to_number(start, digits);
+                    self.eng_item = None;
+                }
+            }
+        }
         self.finalize_pending_or_number(eng);
-        // A single character chosen from the list becomes the default for that syllable typed alone.
+        self.refresh(eng);
+        // A single character / word chosen from the list becomes remembered for future typing.
         for p in &self.pins {
+            if matches!(self.items.get(p.start), Some(Item::Sym(_))) {
+                let seg_syls = self.view.as_ref().and_then(|v| {
+                    v.stream_runs.iter().find_map(|sr| {
+                        sr.best
+                            .iter()
+                            .find(|seg| sr.first + seg.start == p.start && sr.first + seg.end == p.end && seg.text == p.text)
+                            .map(|seg| seg.syls.clone())
+                    })
+                });
+                if let Some(syls) = seg_syls {
+                    let nchars = p.text.chars().count();
+                    if syls.len() >= 2 && nchars == syls.len() {
+                        eng.record_last_word(&syls, &p.text);
+                    } else if syls.len() == 1
+                        && nchars == 1
+                        && p.text.chars().all(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF))
+                    {
+                        eng.record_last_choice(syls[0], &p.text);
+                    }
+                }
+                continue;
+            }
             // A word chosen from the list is used for that reading from now on, in any sentence.
             if p.end >= p.start + 2 && p.text.chars().count() == p.end - p.start {
                 let syls: Option<Vec<Syllable>> = (p.start..p.end)
@@ -2545,7 +2926,6 @@ impl Session {
                 }
             }
         }
-        self.refresh(eng);
         // Committed inside an auto-paired bracket/quote:
         // - Pressing Enter after typing text inside (`（你好|）`) finishes the pair and places
         //   the caret AFTER the closing symbol (`（你好）|`).
@@ -2573,6 +2953,13 @@ impl Session {
                 eng.learn(&words);
                 // The sentence ends with this run's last word (not punctuation or English).
                 if run.first + run.input.len() == self.items.len() {
+                    last_word = run.best.last().filter(|s| !s.unk).map(|s| s.text.clone());
+                }
+            }
+            for run in &v.stream_runs {
+                let words: Vec<&str> = run.best.iter().map(|s| s.text.as_str()).collect();
+                eng.learn(&words);
+                if run.first + run.tokens.len() == self.items.len() {
                     last_word = run.best.last().filter(|s| !s.unk).map(|s| s.text.clone());
                 }
             }
@@ -2810,11 +3197,15 @@ impl Session {
             return;
         }
         if matches!(self.items[f], Item::Punct(_)) {
-            if f > 0 && matches!(self.items[f - 1], Item::Syl(_)) {
+            if f > 0 && matches!(self.items[f - 1], Item::Syl(_) | Item::Sym(_)) {
                 f -= 1;
             } else {
                 return;
             }
+        }
+        if matches!(self.items[f], Item::Sym(_)) {
+            self.open_choosing_stream(eng, f);
+            return;
         }
         let Some(view) = &self.view else { return };
         let Some(run) = view.runs.iter().find(|r| r.first <= f && f < r.first + r.input.len()) else {
@@ -2934,6 +3325,120 @@ impl Session {
                 cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, back: 0 });
             }
         }
+        if cands.is_empty() {
+            return;
+        }
+        self.choosing = Some(Choosing { cands, page: 0, sel: 0, first_item: run.first + seg.start, expanded: false, reading });
+    }
+
+    /// Open the candidate list for a toneless symbol-stream word covering item `f`.
+    /// Lists homophones of the current span plus alternative syllable segmentations starting here
+    /// (e.g. `是我` or `是` when `gji` was decoded as `說`).
+    fn open_choosing_stream(&mut self, eng: &mut Engine, f: usize) {
+        let Some(view) = &self.view else { return };
+        let Some(run) = view.stream_runs.iter().find(|r| r.first <= f && f < r.first + r.tokens.len()) else {
+            return;
+        };
+        let local = f - run.first;
+        let Some(k) = run.best.iter().position(|s| s.start <= local && local < s.end) else {
+            return;
+        };
+        let seg = &run.best[k];
+        let reading = if seg.syls.is_empty() {
+            String::new()
+        } else {
+            crate::bopomofo::format_reading(&seg.syls)
+        };
+        let word_id = |s: &StreamSegment| eng.lex.word_id(&s.text).filter(|&id| id > UNK).unwrap_or(UNK);
+        let ctx = if run.first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
+        let mut before = vec![ctx.u, ctx.v];
+        before.extend(run.best[..k].iter().map(word_id));
+        let (u, v) = (before[before.len() - 2], before[before.len() - 1]);
+        let here = if k == 0 { ctx } else { crate::engine::Context::words(u, v) };
+        let cur_len = seg.end - seg.start;
+
+        let mut raw: Vec<(usize, String, f64)> = eng
+            .stream_word_candidates(&run.tokens, seg.start, &here)
+            .into_iter()
+            .map(|(len, text, score, _)| {
+                let s = score + eng.pick_bonus(&text);
+                (len, text, s)
+            })
+            .collect();
+        // Current token span first, then longer spans, then shorter spans (allowing cross-boundary
+        // re-segmentation such as picking `是` on `說` to yield `是我`); best score first within each.
+        raw.sort_by(|a, b| {
+            let rank = |len: usize| if len == cur_len { (0, 0) } else if len > cur_len { (1, usize::MAX - len) } else { (2, usize::MAX - len) };
+            rank(a.0).cmp(&rank(b.0)).then(b.2.total_cmp(&a.2))
+        });
+
+        let mut user: Vec<(usize, usize, String, f64)> = Vec::new();
+        let max_back = (eng.lex.max_len().saturating_sub(1) * 3).min(seg.start);
+        for s in seg.start.saturating_sub(max_back)..=seg.start {
+            let back = seg.start - s;
+            let ctx = if s == seg.start { here.clone() } else { crate::engine::Context::bos() };
+            for (len, text, score, _) in eng.stream_word_candidates(&run.tokens, s, &ctx) {
+                if s + len > local && eng.is_user_word(&text) && !user.iter().any(|x| x.0 == back && x.1 == len && x.2 == text) {
+                    user.push((back, len, text, score));
+                }
+            }
+        }
+        user.sort_by(|a, b| b.1.cmp(&a.1).then(b.3.total_cmp(&a.3)));
+
+        let mut seen = std::collections::HashSet::new();
+        let mut cands: Vec<Cand> = user
+            .into_iter()
+            .filter(|(back, len, text, _)| seen.insert((*back, *len, self.shown(text))))
+            .map(|(back, len, text, _)| Cand { text, len, english: false, back })
+            .collect();
+        cands.extend(
+            raw.into_iter()
+                .filter(|(len, text, _)| seen.insert((0, *len, self.shown(text))))
+                .map(|(len, text, _)| Cand { text, len, english: false, back: 0 }),
+        );
+
+        // Bopomofo digits that also spell a syllable (94 = 愛, 0 = 安, 10 = 班): offer the number too.
+        {
+            let typed: String = (run.first + seg.start..run.first + seg.end)
+                .filter_map(|i| match self.items.get(i) {
+                    Some(Item::Sym(k)) => Some(k.as_str()),
+                    _ => None,
+                })
+                .collect();
+            let digits = typed.trim_end_matches(' ');
+            if self.opts.numbers && is_digits(digits) {
+                let shown_digits = if self.opts.full_width { to_full_str(digits) } else { digits.to_string() };
+                cands.insert(cands.len().min(1), Cand { text: digits.to_string(), len: cur_len, english: true, back: 0 });
+                let forms = number_forms(digits);
+                for (j, f) in forms.into_iter().filter(|f| f != digits && *f != shown_digits).enumerate() {
+                    let at = if j == 0 { cands.len().min(2) } else { cands.len() };
+                    cands.insert(at, Cand { text: f, len: cur_len, english: true, back: 0 });
+                }
+            }
+        }
+
+        if self.opts.emoji {
+            let mut order: Vec<usize> = (0..run.best.len()).collect();
+            order.sort_by_key(|&i| (i as isize - k as isize).abs());
+            let mut emojis: Vec<&str> = Vec::new();
+            for i in order {
+                for e in crate::emoji::lookup(&run.best[i].text) {
+                    if !emojis.contains(e) {
+                        emojis.push(e);
+                    }
+                }
+                if emojis.len() >= 6 {
+                    break;
+                }
+            }
+            emojis.truncate(6);
+            emojis.sort_by_key(|e| std::cmp::Reverse(eng.pick_count(e)));
+            let at = cands.len().min(5);
+            for (j, e) in emojis.into_iter().enumerate() {
+                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, back: 0 });
+            }
+        }
+
         if cands.is_empty() {
             return;
         }
@@ -3114,8 +3619,9 @@ impl Session {
     }
 
     fn render(&self, eng: &Engine) -> View {
-        // Split into runs of syllables separated by punctuation.
+        // Split into runs of syllables (`Item::Syl`) and toneless symbol streams (`Item::Sym`).
         let mut runs: Vec<RunView> = Vec::new();
+        let mut stream_runs: Vec<StreamRunView> = Vec::new();
         let mut i = 0;
         while i < self.items.len() {
             if let Item::Syl(_) = self.items[i] {
@@ -3147,46 +3653,116 @@ impl Session {
                     .map(|c| c.segments)
                     .unwrap_or_default();
                 runs.push(RunView { first, input, best });
+            } else if let Item::Sym(_) = self.items[i] {
+                let first = i;
+                let mut tokens = Vec::new();
+                while let Some(Item::Sym(k)) = self.items.get(i) {
+                    if let Some(tok) = sym_to_token(k) {
+                        tokens.push(tok);
+                    }
+                    i += 1;
+                }
+                let pins: Vec<(usize, usize, String)> = self
+                    .pins
+                    .iter()
+                    .filter(|p| p.start >= first && p.end <= i)
+                    .map(|p| (p.start - first, p.end - first, p.text.clone()))
+                    .collect();
+                let after_number = self.opts.numbers
+                    && matches!(first.checked_sub(1).and_then(|j| self.items.get(j)), Some(Item::Eng(t)) if is_number_word(t.trim_end()));
+                let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
+                let mut best = eng
+                    .convert_stream_best_in_context(&tokens, &pins, after_number, &ctx)
+                    .map(|c| c.segments)
+                    .unwrap_or_default();
+                // A single decoded syllable typed alone defaults to user_char / last_choice.
+                if pins.is_empty()
+                    && best.len() == 1
+                    && !best[0].unk
+                    && best[0].syls.len() == 1
+                    && best[0].start == 0
+                    && best[0].end == tokens.len()
+                {
+                    let syl = best[0].syls[0];
+                    if let Some(t) = eng.user_char(syl).or_else(|| eng.last_choice(syl)) {
+                        let single_pin = [(0usize, tokens.len(), t.to_string())];
+                        if let Some(c) = eng.convert_stream_best_in_context(&tokens, &single_pin, after_number, &ctx) {
+                            best = c.segments;
+                        }
+                    }
+                }
+                stream_runs.push(StreamRunView { first, tokens, best });
             } else {
                 i += 1;
             }
         }
 
-        // Display units: (first item, end item, text) in order.
-        let mut units: Vec<(usize, usize, String)> = Vec::new();
+        // Display units in item order, with per-character item end boundaries.
+        let mut units: Vec<Unit> = Vec::new();
         for run in &runs {
             for s in &run.best {
-                units.push((run.first + s.start, run.first + s.end, s.text.clone()));
+                let start = run.first + s.start;
+                let end = run.first + s.end;
+                let syl_ends = if s.text.chars().count() == end - start {
+                    (start + 1..=end).collect()
+                } else {
+                    vec![end]
+                };
+                units.push(Unit { start, end, text: s.text.clone(), syl_ends });
+            }
+        }
+        for run in &stream_runs {
+            for s in &run.best {
+                let start = run.first + s.start;
+                let end = run.first + s.end;
+                let syl_ends = if !s.syl_ends.is_empty() && s.text.chars().count() == s.syl_ends.len() {
+                    s.syl_ends.iter().map(|&e| run.first + e).collect()
+                } else {
+                    vec![end]
+                };
+                units.push(Unit { start, end, text: s.text.clone(), syl_ends });
             }
         }
         for (idx, it) in self.items.iter().enumerate() {
             match it {
-                Item::Punct(p) => units.push((idx, idx + 1, p.clone())),
+                Item::Punct(p) => units.push(Unit { start: idx, end: idx + 1, text: p.clone(), syl_ends: vec![idx + 1] }),
                 Item::Eng(p) => {
                     let text = if self.opts.full_width { to_full_str(p) } else { p.clone() };
-                    units.push((idx, idx + 1, text));
+                    units.push(Unit { start: idx, end: idx + 1, text, syl_ends: vec![idx + 1] });
                 }
-                Item::Syl(_) => {}
+                Item::Syl(_) | Item::Sym(_) => {}
             }
         }
-        units.sort_by_key(|u| u.0);
+        units.sort_by_key(|u| u.start);
 
-        // Text before the cursor.
+        let mut char_stops = Vec::with_capacity(self.items.len() + 1);
+        char_stops.push(0);
+        for u in &units {
+            char_stops.push(u.start);
+            char_stops.extend_from_slice(&u.syl_ends);
+            char_stops.push(u.end);
+        }
+        char_stops.push(self.items.len());
+        char_stops.sort_unstable();
+        char_stops.dedup();
+
+        // Text before / after the cursor.
         let mut before = String::new();
         let mut after = String::new();
-        for (s, e, t) in &units {
-            if *e <= self.cursor {
-                before.push_str(t);
-            } else if *s >= self.cursor {
-                after.push_str(t);
+        for u in &units {
+            if u.end <= self.cursor {
+                before.push_str(&u.text);
+            } else if u.start >= self.cursor {
+                after.push_str(&u.text);
             } else {
-                // cursor inside a multi-syllable word
-                let chars: Vec<char> = t.chars().collect();
-                if chars.len() == e - s {
-                    before.extend(&chars[..self.cursor - s]);
-                    after.extend(&chars[self.cursor - s..]);
+                // cursor inside a multi-character word
+                let chars: Vec<char> = u.text.chars().collect();
+                if chars.len() == u.syl_ends.len() {
+                    let k = u.syl_ends.iter().filter(|&&se| se <= self.cursor).count();
+                    before.extend(&chars[..k]);
+                    after.extend(&chars[k..]);
                 } else {
-                    before.push_str(t);
+                    before.push_str(&u.text);
                 }
             }
         }
@@ -3199,6 +3775,6 @@ impl Session {
             keys_to_bopomofo(&self.pending)
         };
         let cursor_u16 = before.encode_utf16().count() + pend.encode_utf16().count();
-        View { text: format!("{before}{pend}{after}"), cursor_u16, runs, units }
+        View { text: format!("{before}{pend}{after}"), cursor_u16, runs, stream_runs, units, char_stops }
     }
 }

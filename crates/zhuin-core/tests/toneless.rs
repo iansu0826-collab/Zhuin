@@ -1,0 +1,361 @@
+use zhuin_core::bopomofo::parse_reading;
+use zhuin_core::engine::Engine;
+use zhuin_core::lexicon::Lexicon;
+use zhuin_core::lm::LmBuilder;
+use zhuin_core::session::{Key, Session};
+
+fn build_engine() -> Engine {
+    let mut lex = Lexicon::new();
+    let entries: &[(&str, &str, f64)] = &[
+        // Sentences & common words
+        ("今天", "ㄐㄧㄣ ㄊㄧㄢ", 5000.0),
+        ("今", "ㄐㄧㄣ", 500.0),
+        ("天", "ㄊㄧㄢ", 3000.0),
+        ("天氣", "ㄊㄧㄢ ㄑㄧˋ", 4000.0),
+        ("氣", "ㄑㄧˋ", 800.0),
+        ("很好", "ㄏㄣˇ ㄏㄠˇ", 5000.0),
+        ("很", "ㄏㄣˇ", 4000.0),
+        ("好", "ㄏㄠˇ", 4000.0),
+        ("你好", "ㄋㄧˇ ㄏㄠˇ", 5000.0),
+        ("你", "ㄋㄧˇ", 3000.0),
+        ("好用", "ㄏㄠˇ ㄩㄥˋ", 3000.0),
+        ("用", "ㄩㄥˋ", 1000.0),
+        // Ambiguous boundaries
+        ("是", "ㄕˋ", 10000.0),
+        ("詩", "ㄕ", 400.0),
+        ("師", "ㄕ", 400.0),
+        ("說", "ㄕㄨㄛ", 6000.0),
+        ("我", "ㄨㄛˇ", 10000.0),
+        ("我們", "ㄨㄛˇ ˙ㄇㄣ", 9000.0),
+        ("們", "˙ㄇㄣ", 500.0),
+        ("未來", "ㄨㄟˋ ㄌㄞˊ", 5000.0),
+        ("水", "ㄕㄨㄟˇ", 2000.0),
+        ("來", "ㄌㄞˊ", 3000.0),
+        ("意料", "ㄧˋ ㄌㄧㄠˋ", 3000.0),
+        ("之外", "ㄓ ㄨㄞˋ", 4000.0),
+        ("拽", "ㄓㄨㄞˋ", 20.0),
+        ("十萬", "ㄕˊ ㄨㄢˋ", 4000.0),
+        ("人", "ㄖㄣˊ", 8000.0),
+        ("栓", "ㄕㄨㄢ", 30.0),
+        ("不是", "ㄅㄨˊ ㄕˋ", 8000.0),
+        ("不", "ㄅㄨˋ", 8000.0),
+        ("要", "ㄧㄠˋ", 8000.0),
+        ("電子", "ㄉㄧㄢˋ ㄗˇ", 5000.0),
+        ("菸", "ㄧㄢ", 2000.0),
+        ("煙", "ㄧㄢ", 1500.0),
+        ("第二", "ㄉㄧˋ ㄦˋ", 5000.0),
+        ("輛", "ㄌㄧㄤˋ", 2000.0),
+        // English collision Chinese words
+        ("黑貓", "ㄏㄟ ㄇㄠ", 3000.0),
+        ("即使", "ㄐㄧˊ ㄕˇ", 4000.0),
+        // Mixed uppercase / numbers / light tone
+        ("我想", "ㄨㄛˇ ㄒㄧㄤˇ", 6000.0),
+        ("買", "ㄇㄞˇ", 4000.0),
+        ("年", "ㄋㄧㄢˊ", 5000.0),
+        ("塊", "ㄎㄨㄞˋ", 4000.0),
+        ("上班", "ㄕㄤˋ ㄅㄢ", 5000.0),
+        ("上", "ㄕㄤˋ", 4000.0),
+        ("班", "ㄅㄢ", 1000.0),
+        ("嗎", "˙ㄇㄚ", 5000.0),
+        ("媽", "ㄇㄚ", 2000.0),
+        ("提", "ㄊㄧˊ", 1000.0),
+        ("案", "ㄢˋ", 1000.0),
+        ("提案", "ㄊㄧˊ ㄢˋ", 4000.0),
+        ("再", "ㄗㄞˋ", 3000.0),
+        ("再次", "ㄗㄞˋ ㄘˋ", 4000.0),
+        ("測試", "ㄘㄜˋ ㄕˋ", 4000.0),
+        ("一", "ㄧ", 8000.0),
+        ("個", "˙ㄍㄜ", 9000.0),
+        ("一個", "ㄧˊ ˙ㄍㄜ", 8000.0),
+        ("書", "ㄕㄨ", 3000.0),
+    ];
+    for &(w, r, c) in entries {
+        lex.add(w, parse_reading(r), c);
+    }
+    lex.finalize();
+
+    let mut b = LmBuilder::new();
+    let corpus: &[(&[&str], f64)] = &[
+        (&["今天", "天氣", "很好"], 200.0),
+        (&["是", "我們"], 300.0),
+        (&["是", "未來"], 250.0),
+        (&["意料", "之外"], 250.0),
+        (&["十萬", "人"], 250.0),
+        (&["不是", "要"], 250.0),
+        (&["電子", "菸"], 250.0),
+        (&["第二", "輛"], 250.0),
+        (&["我想", "買"], 200.0),
+        (&["再次", "提案"], 200.0),
+        (&["是", "我"], 120.0),
+        (&["說"], 200.0),
+        (&["媽"], 100.0),
+        (&["嗎"], 100.0),
+        (&["你好"], 200.0),
+        (&["好用"], 200.0),
+        (&["黑貓"], 150.0),
+        (&["即使"], 150.0),
+        (&["上班"], 200.0),
+        (&["測試"], 200.0),
+        (&["年"], 150.0),
+        (&["塊"], 150.0),
+    ];
+    for &(sent, n) in corpus {
+        let ids: Vec<u32> = sent.iter().filter_map(|w| lex.word_id(w)).collect();
+        for _ in 0..(n as usize) {
+            b.add_clause(&ids);
+        }
+    }
+    let lm = b.build(&lex, Default::default());
+    Engine::new(lex, lm)
+}
+
+fn toneless_session() -> Session {
+    let mut s = Session::new();
+    let mut o = s.options().clone();
+    o.toneless = true;
+    s.set_options(o);
+    s
+}
+
+fn type_str(s: &mut Session, eng: &mut Engine, keys: &str) {
+    for c in keys.chars() {
+        let shift = c.is_ascii_uppercase();
+        s.handle_key(eng, Key::Char(c.to_ascii_lowercase()), shift);
+    }
+}
+
+fn type_and_commit(s: &mut Session, eng: &mut Engine, keys: &str) -> String {
+    type_str(s, eng, keys);
+    s.handle_key(eng, Key::Enter, false);
+    s.take_commit()
+}
+
+#[test]
+fn toneless_basic_sentence_and_live_prefix() {
+    let mut eng = build_engine();
+    let mut s = toneless_session();
+
+    // Incomplete initial `r` (ㄐ) shows raw Bopomofo until completed.
+    type_str(&mut s, &mut eng, "r");
+    assert_eq!(s.preedit(), "ㄐ");
+    type_str(&mut s, &mut eng, "upwu0wu0fucpcl");
+    assert_eq!(s.preedit(), "今天天氣很好");
+    s.handle_key(&mut eng, Key::Enter, false);
+    assert_eq!(s.take_commit(), "今天天氣很好");
+}
+
+#[test]
+fn toneless_resolves_ambiguous_syllable_boundaries() {
+    let mut eng = build_engine();
+
+    let cases = [
+        ("gjiap", "是我們"),       // ㄕ+ㄨㄛ+ㄇㄣ vs ㄕㄨㄛ+ㄇㄣ (說們)
+        ("gjox9", "是未來"),       // ㄕ+ㄨㄟ+ㄌㄞ vs ㄕㄨㄟ+ㄌㄞ (水來)
+        ("uxul5j9", "意料之外"),    // ㄓ+ㄨㄞ vs ㄓㄨㄞ (拽)
+        ("gj0bp", "十萬人"),       // ㄕ+ㄨㄢ+ㄖㄣ vs ㄕㄨㄢ+ㄖㄣ (栓人)
+        ("1jgul", "不是要"),       // ㄕ+ㄧㄠ (invalid ㄕㄧㄠ)
+        ("2u0yu0", "電子菸"),      // ㄗ+ㄧㄢ (invalid ㄗㄧㄢ)
+        ("2u-xu;", "第二輛"),      // ㄉㄧ+ㄦ (invalid ㄉㄧㄦ)
+        ("y9hwu0", "再次提案"),     // ㄊㄧ+ㄢ vs ㄊㄧㄢ (天)
+    ];
+    for (keys, expected) in cases {
+        let mut s = toneless_session();
+        let got = type_and_commit(&mut s, &mut eng, keys);
+        assert_eq!(got, expected, "keys={keys}");
+    }
+}
+
+#[test]
+fn toneless_mixed_optional_tones_and_prefix_light_tone() {
+    let mut eng = build_engine();
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "g4jiap"), "是我們");
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "rupwu0 wu0fu4cpcl"), "今天天氣很好");
+
+    // Prefix light tone `7a8` (˙ㄇㄚ) -> 嗎
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "7a8"), "嗎");
+
+    // Explicit first tone `a8 ` (ㄇㄚ ) -> 媽
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "a8 "), "媽");
+}
+
+#[test]
+fn toneless_space_locks_tone1_then_opens_candidates() {
+    let mut eng = build_engine();
+    let mut s = toneless_session();
+
+    type_str(&mut s, &mut eng, "a8");
+    // 1st Space locks tone 1 (`ㄇㄚ ` -> 媽) without opening candidate list.
+    s.handle_key(&mut eng, Key::Char(' '), false);
+    assert!(!s.is_choosing());
+    assert_eq!(s.preedit(), "媽");
+
+    // 2nd Space opens candidate list because trailing syllable is already locked.
+    s.handle_key(&mut eng, Key::Char(' '), false);
+    assert!(s.is_choosing());
+    assert!(s.page_candidates().iter().any(|(_, t)| t == "媽"));
+
+    // Explicit Space also forces a boundary split: `g ` (ㄕ tone 1 -> 詩/師) + `ji` (ㄨㄛ -> 我).
+    let mut s2 = toneless_session();
+    type_str(&mut s2, &mut eng, "g ji");
+    let pre = s2.preedit().to_string();
+    assert!(pre.ends_with('我') && pre.chars().count() == 2, "expected 2 chars ending in 我, got {pre:?}");
+}
+
+#[test]
+fn toneless_cross_boundary_candidate_selection() {
+    let mut eng = build_engine();
+    let mut s = toneless_session();
+
+    // `gji` alone defaults to `說` (1 syllable ㄕㄨㄛ), but Down also offers `是` (len=1 token)
+    // so picking `是` splits `說` into `是我`!
+    type_str(&mut s, &mut eng, "gji");
+    assert_eq!(s.preedit(), "說");
+    s.handle_key(&mut eng, Key::Down, false);
+    assert!(s.is_choosing());
+    let mut found_shi = None;
+    let pages = s.page_count().max(1);
+    for p in 0..pages {
+        if let Some((row, _)) = s.page_candidates().iter().enumerate().find(|(_, (_, t))| t == "是") {
+            found_shi = Some((p, row));
+            break;
+        }
+        s.handle_key(&mut eng, Key::PageDown, false);
+    }
+    let (_, row) = found_shi.expect("candidate list for `gji` (說) should include cross-boundary `是`");
+    s.select_row(&mut eng, row);
+    assert_eq!(s.preedit(), "是我");
+}
+
+#[test]
+fn toneless_uppercase_mixed_english_and_lowercase_stays_chinese() {
+    let mut eng = build_engine();
+
+    // Lowercase strings colliding with English words must stay Chinese in toneless mode.
+    for (keys, expected) in [("sucl", "你好"), ("coal", "黑貓"), ("rug", "即使")] {
+        let mut s = toneless_session();
+        assert_eq!(type_and_commit(&mut s, &mut eng, keys), expected, "keys={keys}");
+    }
+
+    // Idle Shift+letter starts English directly (would_handle must be true).
+    let mut s = toneless_session();
+    assert!(s.would_handle(Key::Char('m'), true));
+    assert_eq!(type_and_commit(&mut s, &mut eng, "MacBook clm/"), "MacBook 好用");
+
+    // Mid-sentence Shift+letter switches to English, Space returns to toneless Chinese.
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "jivu;a9MacBook clm/"), "我想買MacBook 好用");
+}
+
+#[test]
+fn toneless_numbers_and_digits_in_chinese() {
+    let mut eng = build_engine();
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "2025su0"), "2025年");
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "100dj9"), "100塊");
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "5"), "5");
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "13"), "13");
+
+    // Digits inside a Chinese sentence stay Bopomofo (`g;10` = ㄕㄤ ㄅㄢ = 上班).
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "g;10"), "上班");
+}
+
+#[test]
+fn toneless_cursor_navigation_backspace_delete_and_bopomofo_commit() {
+    let mut eng = build_engine();
+    let mut s = toneless_session();
+
+    type_str(&mut s, &mut eng, "gjiap"); // 是我們 (3 chars, 5 Sym items)
+    assert_eq!(s.preedit(), "是我們");
+    assert_eq!(s.cursor_utf16(), 3);
+
+    // Left / Right move 1 Chinese character at a time.
+    s.handle_key(&mut eng, Key::Left, false);
+    assert_eq!(s.cursor_utf16(), 2);
+    s.handle_key(&mut eng, Key::Left, false);
+    assert_eq!(s.cursor_utf16(), 1);
+    s.handle_key(&mut eng, Key::Left, false);
+    assert_eq!(s.cursor_utf16(), 0);
+    s.handle_key(&mut eng, Key::Right, false);
+    assert_eq!(s.cursor_utf16(), 1);
+
+    // Mid-sentence Backspace deletes the preceding whole syllable (`是`).
+    s.handle_key(&mut eng, Key::Backspace, false);
+    assert_eq!(s.preedit(), "我們");
+    assert_eq!(s.cursor_utf16(), 0);
+
+    // Delete removes the next whole syllable (`我`).
+    s.handle_key(&mut eng, Key::Delete, false);
+    assert_eq!(s.preedit(), "們");
+
+    // Tail Backspace strips an attached tone first, then deletes 1 raw key.
+    let mut s2 = toneless_session();
+    type_str(&mut s2, &mut eng, "a8 ");
+    assert_eq!(s2.preedit(), "媽");
+    s2.handle_key(&mut eng, Key::Backspace, false); // strips Space (tone 1), leaving `a8` (ㄇㄚ)
+    assert!(s2.is_composing());
+    s2.handle_key(&mut eng, Key::Backspace, false); // pops `8`, leaving `a` (ㄇ)
+    assert_eq!(s2.preedit(), "ㄇ");
+
+    // Up commits raw Bopomofo.
+    let mut s3 = toneless_session();
+    type_str(&mut s3, &mut eng, "gjiap");
+    s3.handle_key(&mut eng, Key::Up, false);
+    assert_eq!(s3.take_commit(), "ㄕㄨㄛㄇㄣ");
+}
+
+#[test]
+fn toneless_select_to_word_and_pin_resolve_real_tones() {
+    let mut eng = build_engine();
+    let mut s = toneless_session();
+    let mut o = s.options().clone();
+    o.select_to_word = true;
+    s.set_options(o);
+
+    type_str(&mut s, &mut eng, "sucl"); // 你好 (typed with zero tones)
+    assert_eq!(s.preedit(), "你好");
+    s.handle_key(&mut eng, Key::Left, true);
+    s.handle_key(&mut eng, Key::Left, true);
+    s.handle_key(&mut eng, Key::Enter, false);
+    let line = s.take_new_user_word().expect("should emit user word line");
+    assert_eq!(line, "你好\tㄋㄧˇ ㄏㄠˇ", "must resolve real dictionary tones, not tone 0/1");
+
+    // Right-click candidate Pin also resolves real tones.
+    let mut s2 = toneless_session();
+    type_str(&mut s2, &mut eng, "sucl");
+    s2.handle_key(&mut eng, Key::Down, false);
+    let row = s2.page_candidates().iter().position(|(_, t)| t == "你好").expect("你好 in candidates");
+    assert!(s2.open_candidate_menu(&mut eng, row));
+    let pin_row = s2
+        .page_candidates()
+        .iter()
+        .position(|(_, t)| t.contains("加入自訂詞彙"))
+        .expect("Pin action");
+    s2.select_row(&mut eng, pin_row);
+    let pinned = s2.take_new_user_word().expect("pinned user word");
+    assert_eq!(pinned, "你好\tㄋㄧˇ ㄏㄠˇ");
+}
+
+#[test]
+fn toneless_off_keeps_default_behavior() {
+    let mut eng = build_engine();
+    let mut s = Session::new();
+    assert!(!s.options().toneless);
+    assert!(!s.would_handle(Key::Char('m'), true));
+    // With default mixed_english=true and toneless=false, `sucl` without tone stays English.
+    type_str(&mut s, &mut eng, "sucl");
+    assert_eq!(s.preedit(), "sucl");
+}

@@ -190,6 +190,117 @@ pub struct Candidate {
     pub score: f64,
 }
 
+/// A single Bopomofo body symbol in a raw keystream for joint syllable segmentation + decoding.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StreamToken {
+    /// 0 = initial, 1 = medial, 2 = final.
+    pub slot: u8,
+    /// 1-based index into `INITIALS` / `MEDIALS` / `FINALS`.
+    pub val: u8,
+    /// Prefix light tone (`5` = `˙`) immediately preceding this symbol (forces a syllable start).
+    pub prefix_tone: u8,
+    /// Explicit tone (`1..=5`) immediately following this symbol (forces a syllable end).
+    pub suffix_tone: u8,
+}
+
+impl StreamToken {
+    pub fn body_char(self) -> char {
+        crate::bopomofo::body_char(self.slot, self.val).unwrap_or('?')
+    }
+
+    /// Bopomofo representation of this raw token (including any attached tone mark).
+    pub fn display_str(self) -> String {
+        let mut s = String::new();
+        if self.prefix_tone == 5 {
+            s.push(crate::bopomofo::TONE5);
+        }
+        s.push(self.body_char());
+        match self.suffix_tone {
+            2 => s.push(crate::bopomofo::TONE2),
+            3 => s.push(crate::bopomofo::TONE3),
+            4 => s.push(crate::bopomofo::TONE4),
+            5 => s.push(crate::bopomofo::TONE5),
+            _ => {}
+        }
+        s
+    }
+}
+
+/// Parse a Bopomofo symbol string (with optional tone marks / spaces) into [`StreamToken`]s.
+pub fn bopomofo_to_stream_tokens(s: &str) -> Vec<StreamToken> {
+    use crate::bopomofo::{classify_sym, BopomofoSym};
+    let mut out: Vec<StreamToken> = Vec::new();
+    let mut pending_prefix: u8 = 0;
+    for c in s.chars() {
+        match classify_sym(c) {
+            Some(BopomofoSym::Body(slot, val)) => {
+                out.push(StreamToken { slot, val, prefix_tone: pending_prefix, suffix_tone: 0 });
+                pending_prefix = 0;
+            }
+            Some(BopomofoSym::Tone(t)) => {
+                if let Some(last) = out.last_mut().filter(|tok| tok.suffix_tone == 0 && (tok.prefix_tone == 0 || t == 5)) {
+                    last.suffix_tone = t;
+                } else if t == 5 {
+                    pending_prefix = 5;
+                }
+            }
+            Some(BopomofoSym::Space) => {
+                if let Some(last) = out.last_mut().filter(|tok| tok.suffix_tone == 0 && tok.prefix_tone == 0) {
+                    last.suffix_tone = 1;
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// A decoded word segment inside a [`StreamCandidate`], indexed by token offsets `[start, end)`.
+#[derive(Clone, Debug)]
+pub struct StreamSegment {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    /// Decoded syllables covered by this segment (one per character for normal lexicon words).
+    pub syls: Vec<Syllable>,
+    /// Token end index (exclusive, in `[start + 1 ..= end]`) of each syllable in `syls`.
+    pub syl_ends: Vec<usize>,
+    /// True when no lexicon word matched and raw Bopomofo is shown.
+    pub unk: bool,
+    pub typo: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamCandidate {
+    pub text: String,
+    pub segments: Vec<StreamSegment>,
+    pub score: f64,
+}
+
+/// Cap on non-user single-character nodes per untoned syllable edge during symbol-level decoding,
+/// keeping beam search fast while `stream_word_candidates` still exposes the full lexicon.
+const TOP_K_TONELESS_CHAR: usize = 48;
+/// Cap on DFS paths explored from one token position in the symbol-level syllable DAG.
+const MAX_STREAM_PATHS: usize = 256;
+
+#[derive(Clone, Copy, Debug)]
+struct SylEdge {
+    end: usize,
+    syl: Syllable,
+}
+
+struct StreamNode {
+    start: usize,
+    end: usize,
+    word: u32,
+    emit: f64,
+    text: Option<String>,
+    custom: bool,
+    chain: Option<Vec<u32>>,
+    syls: Vec<Syllable>,
+    syl_ends: Vec<usize>,
+}
+
 struct Node {
     start: usize,
     end: usize,
@@ -1854,6 +1965,690 @@ impl Engine {
             }
         }
         Ok(lines)
+    }
+
+    // ------------------------------------------------- symbol-level lattice (toneless stream)
+
+    /// Build the symbol-level syllable DAG over `tokens`: at each token position `i`, list all
+    /// valid 1–3 symbol syllables starting at `i` that respect strict slot order (`initial <
+    /// medial < final`), explicit tone boundaries, and lexicon/Mandarin syllable validity.
+    fn build_syllable_dag(&self, tokens: &[StreamToken]) -> Vec<Vec<SylEdge>> {
+        let m = tokens.len();
+        let mut dag = vec![Vec::new(); m];
+        for i in 0..m {
+            let mut parts = [0u8; 3];
+            let mut prev_slot: i8 = -1;
+            let pt = tokens[i].prefix_tone;
+            for k in 1..=3 {
+                if i + k > m {
+                    break;
+                }
+                let tok = tokens[i + k - 1];
+                if k > 1 && tok.prefix_tone != 0 {
+                    break; // prefix light tone forces a new syllable start
+                }
+                if (tok.slot as i8) <= prev_slot {
+                    break; // slot order violated
+                }
+                parts[tok.slot as usize] = tok.val;
+                prev_slot = tok.slot as i8;
+                let st = tok.suffix_tone;
+                let tone_ok = pt == 0 || st == 0 || pt == st;
+                if tone_ok {
+                    let tone = if st != 0 { st } else { pt };
+                    let syl = Syllable::from_parts(parts[0], parts[1], parts[2], tone);
+                    let valid = self.is_valid_syllable(syl)
+                        || (self.opts.fuzzy != 0
+                            && self.fuzzy_alts(syl).into_iter().skip(1).any(|a| self.is_valid_syllable(a)));
+                    if valid {
+                        dag[i].push(SylEdge { end: i + k, syl });
+                    }
+                }
+                if st != 0 {
+                    break; // explicit suffix tone forces syllable end here
+                }
+            }
+        }
+        dag
+    }
+
+    /// Minimum number of syllables (or UNK fallback steps) needed to cover `tokens[0..m]`.
+    fn min_stream_syllables(dag: &[Vec<SylEdge>]) -> usize {
+        let m = dag.len();
+        let mut dp = vec![usize::MAX / 2; m + 1];
+        dp[0] = 0;
+        for i in 0..m {
+            let cur = dp[i];
+            if cur >= usize::MAX / 4 {
+                continue;
+            }
+            if dag[i].is_empty() {
+                dp[i + 1] = dp[i + 1].min(cur + 1);
+            } else {
+                for e in &dag[i] {
+                    dp[e.end] = dp[e.end].min(cur + 1);
+                }
+                dp[i + 1] = dp[i + 1].min(cur + 1);
+            }
+        }
+        dp[m]
+    }
+
+    /// Enumerate all lexicon entries matching any valid syllable path in `dag` starting at `start`.
+    /// When `prune_single` is true (during beam search), untoned single-character entries are
+    /// pruned to [`TOP_K_TONELESS_CHAR`] highest-frequency entries (always retaining user/builtin/
+    /// measure entries) to keep decoding latency low.
+    fn matches_at_stream(
+        &self,
+        dag: &[Vec<SylEdge>],
+        start: usize,
+        after_number: bool,
+        prune_single: bool,
+    ) -> Vec<(usize, u32, f64, Vec<Syllable>, Vec<usize>)> {
+        let mut out = Vec::new();
+        let max_depth = self.lex.max_len();
+        // DFS state: (cur_pos, toneless_key, typed_syls, syl_ends, fuzzy_cost)
+        let mut stack: Vec<(usize, Vec<u16>, Vec<Syllable>, Vec<usize>, f64)> =
+            vec![(start, Vec::new(), Vec::new(), Vec::new(), 0.0)];
+        let mut explored = 0usize;
+
+        while let Some((pos, key, syls, ends, cost)) = stack.pop() {
+            if pos >= dag.len() {
+                continue;
+            }
+            for &edge in &dag[pos] {
+                let alts = self.fuzzy_alts(edge.syl);
+                for (ai, alt) in alts.into_iter().enumerate() {
+                    if explored >= MAX_STREAM_PATHS {
+                        return out;
+                    }
+                    let fcost = if ai > 0 { FUZZY_PENALTY } else { 0.0 };
+                    let mut next_key = key.clone();
+                    next_key.push(alt.toneless().raw());
+                    if !self.lex.has_prefix(&next_key) {
+                        continue;
+                    }
+                    explored += 1;
+                    let mut next_syls = syls.clone();
+                    next_syls.push(edge.syl);
+                    let mut next_ends = ends.clone();
+                    next_ends.push(edge.end);
+                    let next_cost = cost + fcost;
+                    let slen = next_syls.len();
+
+                    let eids = self.lex.lookup(&next_key);
+                    if !eids.is_empty() {
+                        let mut matched: Vec<(u32, f64)> = Vec::new();
+                        for eid in eids {
+                            let e = self.lex.entry(eid);
+                            if self.hidden_entries.contains(&e.source(eid)) || self.hidden.contains(&e.word) {
+                                continue;
+                            }
+                            let mut pen = next_cost;
+                            let ok = (0..slen).all(|j| match self.tone_match_at(&next_syls, 0, e, j, slen) {
+                                Some(p) => {
+                                    pen += p;
+                                    true
+                                }
+                                None => false,
+                            });
+                            if ok {
+                                matched.push((eid, pen));
+                            }
+                        }
+
+                        if prune_single && slen == 1 && edge.syl.tone() == 0 && matched.len() > TOP_K_TONELESS_CHAR {
+                            let mut must_keep = Vec::new();
+                            let mut scored = Vec::new();
+                            let mut fallback_zero = Vec::new();
+                            for (eid, pen) in matched {
+                                let e = self.lex.entry(eid);
+                                let src = e.source(eid);
+                                let special = self.user_entries.contains(&src)
+                                    || self.builtin_entries.contains(&src)
+                                    || (start == 0 && after_number && MEASURE_WORDS.contains(&self.lex.word_str(e.word)));
+                                if special {
+                                    must_keep.push((eid, pen));
+                                } else if self.lm.count(e.word) > 0.0 {
+                                    let rank = self.lm.log_freq(e.word) + e.lp_reading + pen;
+                                    scored.push((eid, pen, rank));
+                                } else {
+                                    fallback_zero.push((eid, pen));
+                                }
+                            }
+                            scored.sort_by(|a, b| b.2.total_cmp(&a.2));
+                            scored.truncate(TOP_K_TONELESS_CHAR);
+                            for (eid, pen) in must_keep {
+                                out.push((edge.end, eid, pen, next_syls.clone(), next_ends.clone()));
+                            }
+                            if scored.is_empty() {
+                                for (eid, pen) in fallback_zero.into_iter().take(TOP_K_TONELESS_CHAR) {
+                                    out.push((edge.end, eid, pen, next_syls.clone(), next_ends.clone()));
+                                }
+                            } else {
+                                for (eid, pen, _) in scored {
+                                    out.push((edge.end, eid, pen, next_syls.clone(), next_ends.clone()));
+                                }
+                            }
+                        } else {
+                            for (eid, pen) in matched {
+                                out.push((edge.end, eid, pen, next_syls.clone(), next_ends.clone()));
+                            }
+                        }
+                    }
+
+                    if slen < max_depth && edge.end < dag.len() {
+                        stack.push((edge.end, next_key, next_syls, next_ends, next_cost));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn build_stream_nodes(
+        &self,
+        tokens: &[StreamToken],
+        dag: &[Vec<SylEdge>],
+        after_number: bool,
+    ) -> Vec<StreamNode> {
+        let m = tokens.len();
+        let min_syls = Self::min_stream_syllables(dag);
+        let gamma = if min_syls <= self.opts.short_len { self.opts.prior_gamma_short } else { self.opts.prior_gamma };
+        let mut nodes: Vec<StreamNode> = Vec::new();
+        for s in 0..m {
+            // Deduplicate identical (end, word) keeping the highest emit score.
+            let mut best_for: HashMap<(usize, u32), usize> = HashMap::new();
+            for (end, eid, penalty, syls, syl_ends) in self.matches_at_stream(dag, s, after_number, true) {
+                let e = self.lex.entry(eid);
+                let (prior, chain) = self.user_prior_chain(eid, e.word);
+                let emit = e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading);
+                if let Some(&idx) = best_for.get(&(end, e.word)) {
+                    if emit > nodes[idx].emit {
+                        nodes[idx].emit = emit;
+                        nodes[idx].chain = chain;
+                        nodes[idx].syls = syls;
+                        nodes[idx].syl_ends = syl_ends;
+                    }
+                } else {
+                    let idx = nodes.len();
+                    best_for.insert((end, e.word), idx);
+                    nodes.push(StreamNode {
+                        start: s,
+                        end,
+                        word: e.word,
+                        emit,
+                        text: None,
+                        custom: false,
+                        chain,
+                        syls,
+                        syl_ends,
+                    });
+                }
+            }
+            // Fallback so every input token can advance, even mid-typing prefixes (e.g. lone ㄐ).
+            let mut parts = [0u8; 3];
+            parts[tokens[s].slot as usize] = tokens[s].val;
+            let raw_tone = if tokens[s].suffix_tone != 0 { tokens[s].suffix_tone } else { tokens[s].prefix_tone };
+            nodes.push(StreamNode {
+                start: s,
+                end: s + 1,
+                word: UNK,
+                emit: -self.opts.unk_penalty,
+                text: Some(tokens[s].display_str()),
+                custom: false,
+                chain: None,
+                syls: vec![Syllable::from_parts(parts[0], parts[1], parts[2], raw_tone)],
+                syl_ends: vec![s + 1],
+            });
+        }
+        nodes
+    }
+
+    /// Find any valid syllable path in `dag` covering `[ps, pe)` (for reconstructing syllables of
+    /// a pinned rare word or custom pin).
+    fn find_dag_path(dag: &[Vec<SylEdge>], ps: usize, pe: usize) -> Option<(Vec<Syllable>, Vec<usize>)> {
+        let mut stack = vec![(ps, Vec::new(), Vec::new())];
+        let mut visited = vec![false; dag.len() + 1];
+        while let Some((pos, syls, ends)) = stack.pop() {
+            if pos == pe {
+                return Some((syls, ends));
+            }
+            if pos >= dag.len() || pos > pe || visited[pos] {
+                continue;
+            }
+            visited[pos] = true;
+            for &e in &dag[pos] {
+                if e.end <= pe {
+                    let mut ns = syls.clone();
+                    ns.push(e.syl);
+                    let mut ne = ends.clone();
+                    ne.push(e.end);
+                    stack.push((e.end, ns, ne));
+                }
+            }
+        }
+        None
+    }
+
+    fn user_spans_stream(&self, dag: &[Vec<SylEdge>]) -> Vec<(usize, usize, String, bool)> {
+        let mut out = Vec::new();
+        for s in 0..dag.len() {
+            for (end, eid, penalty, _, _) in self.matches_at_stream(dag, s, false, true) {
+                let e = self.lex.entry(eid);
+                if penalty == 0.0 && self.user_entries.contains(&e.source(eid)) && !self.hidden.contains(&e.word) {
+                    out.push((s, end, self.lex.word_str(e.word).to_string(), false));
+                }
+            }
+        }
+        out.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+        out.dedup();
+        out.truncate(MAX_USER_SPANS);
+        if self.learning && self.use_last_words && !self.last_words.is_empty() {
+            let mut learned = Vec::new();
+            for s in 0..dag.len() {
+                for (end, eid, penalty, syls, _) in self.matches_at_stream(dag, s, false, true) {
+                    if syls.len() < 2 || penalty != 0.0 {
+                        continue;
+                    }
+                    let key: Vec<u16> = syls.iter().map(|x| x.toneless().raw()).collect();
+                    let e = self.lex.entry(eid);
+                    let text = self.lex.word_str(e.word);
+                    if self.last_words.get(&key).is_some_and(|t| t == text) && !self.hidden.contains(&e.word) {
+                        let span = (s, end, text.to_string(), true);
+                        if !out.iter().any(|o| o.0 == span.0 && o.1 == span.1 && o.2 == span.2) && !learned.contains(&span) {
+                            learned.push(span);
+                        }
+                    }
+                }
+            }
+            learned.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+            learned.truncate(MAX_USER_SPANS);
+            out.extend(learned);
+        }
+        out
+    }
+
+    fn context_support_stream(&self, cand: &StreamCandidate, start: usize, end: usize, ctx: &Context) -> f64 {
+        let (mut u, mut v) = ctx.pair();
+        let (mut total, mut after) = (0.0, 0);
+        for g in &cand.segments {
+            let w = self.lex.word_id(&g.text).filter(|&id| id > UNK).unwrap_or(UNK);
+            if g.start <= start && g.end > start {
+                let neutral = (u, v) == (BOS, BOS) || w == UNK || (self.is_user_word(&g.text) && self.lm.count(w) < USER_SEEN_COUNT);
+                if !neutral {
+                    total += self.lm.log_prob_unboosted(u, v, w) - self.lm.log_freq(w);
+                }
+            } else if g.start >= end && after < 2 {
+                total += self.lm.log_prob_unboosted(u, v, w);
+                after += 1;
+            }
+            u = v;
+            v = w;
+        }
+        total
+    }
+
+    fn decode_stream(
+        &self,
+        tokens: &[StreamToken],
+        dag: &[Vec<SylEdge>],
+        n_best: usize,
+        pins: &[(usize, usize, String)],
+        excludes: &[(usize, usize, u32)],
+        after_number: bool,
+        ctx: &Context,
+    ) -> Vec<StreamCandidate> {
+        let m = tokens.len();
+        if m == 0 || n_best == 0 {
+            return Vec::new();
+        }
+        let mut nodes = self.build_stream_nodes(tokens, dag, after_number);
+        if !excludes.is_empty() {
+            nodes.retain(|nd| nd.text.is_some() || !excludes.iter().any(|&(s, e, w)| nd.start == s && nd.end == e && nd.word == w));
+        }
+        if after_number {
+            for nd in nodes.iter_mut().filter(|nd| nd.start == 0 && nd.text.is_none()) {
+                if MEASURE_WORDS.contains(&self.lex.word_str(nd.word)) {
+                    nd.emit += MEASURE_BONUS;
+                }
+            }
+        }
+        if !pins.is_empty() {
+            nodes.retain(|nd| {
+                pins.iter().all(|(ps, pe, pt)| {
+                    let overlap = nd.start < *pe && *ps < nd.end;
+                    if !overlap {
+                        return true;
+                    }
+                    let text = nd.text.as_deref().unwrap_or_else(|| self.lex.word_str(nd.word));
+                    nd.start == *ps && nd.end == *pe && text == pt && nd.text.is_none()
+                })
+            });
+            for (ps, pe, pt) in pins {
+                let have = nodes.iter().any(|nd| nd.start == *ps && nd.end == *pe);
+                if !have && *pe <= m && ps < pe {
+                    let wid = self.lex.word_id(pt).unwrap_or(UNK);
+                    let (syls, syl_ends) = Self::find_dag_path(dag, *ps, *pe)
+                        .unwrap_or_else(|| (Vec::new(), vec![*pe]));
+                    nodes.push(StreamNode {
+                        start: *ps,
+                        end: *pe,
+                        word: wid,
+                        emit: 0.0,
+                        text: Some(pt.clone()),
+                        custom: true,
+                        chain: None,
+                        syls,
+                        syl_ends,
+                    });
+                }
+            }
+        }
+
+        let mut starts: Vec<Vec<u32>> = vec![Vec::new(); m + 1];
+        for (i, nd) in nodes.iter().enumerate() {
+            starts[nd.start].push(i as u32);
+        }
+
+        let mut hyps: Vec<Hyp> = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE }];
+        let mut beams: Vec<Vec<u32>> = vec![Vec::new(); m + 1];
+        beams[0].push(0);
+
+        let word_of = |hyps: &[Hyp], h: u32| -> u32 {
+            if h == NO_NODE {
+                return ctx.u;
+            }
+            let nd = hyps[h as usize].node;
+            if nd == NO_NODE { ctx.v } else { nodes[nd as usize].word }
+        };
+        let ctx_of = |hyps: &[Hyp], h: u32| -> (u32, u32) {
+            let prev = hyps[h as usize].prev;
+            (word_of(hyps, prev), word_of(hyps, h))
+        };
+
+        let is_lone = Self::min_stream_syllables(dag) == 1 && m <= 3;
+
+        for pos in 0..=m {
+            let mut list = std::mem::take(&mut beams[pos]);
+            list.sort_by(|&a, &b| hyps[b as usize].score.total_cmp(&hyps[a as usize].score));
+            let per_state = if pos == m { usize::MAX } else { self.opts.per_state };
+            let limit = if pos == m { self.opts.beam.max(n_best * 8) } else { self.opts.beam };
+            let mut seen: HashMap<(u32, u32), usize> = HashMap::new();
+            list.retain(|&h| {
+                let c = seen.entry(ctx_of(&hyps, h)).or_default();
+                *c += 1;
+                *c <= per_state
+            });
+            list.truncate(limit);
+            if pos == m {
+                beams[pos] = list;
+                break;
+            }
+            for &h in &list {
+                let hy = hyps[h as usize];
+                let (pw2, pw1) = ctx_of(&hyps, h);
+                for &ni in &starts[pos] {
+                    let nd = &nodes[ni as usize];
+                    let lm = match &nd.chain {
+                        Some(chars) => self.user_lm(pw2, pw1, nd.word, chars),
+                        None if pos == 0 => self.lm_first(ctx, nd.word, is_lone && nd.end == m),
+                        None => self.lm.log_prob(pw2, pw1, nd.word),
+                    };
+                    let score = hy.score + lm + nd.emit;
+                    let id = hyps.len() as u32;
+                    hyps.push(Hyp { score, node: ni, prev: h });
+                    beams[nd.end].push(id);
+                }
+            }
+        }
+
+        let mut out: Vec<StreamCandidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for &h in &beams[m] {
+            let mut segs = Vec::new();
+            let mut cur = h;
+            while hyps[cur as usize].node != NO_NODE {
+                let nd = &nodes[hyps[cur as usize].node as usize];
+                let text = nd.text.clone().unwrap_or_else(|| self.lex.word_str(nd.word).to_string());
+                segs.push(StreamSegment {
+                    start: nd.start,
+                    end: nd.end,
+                    text,
+                    syls: nd.syls.clone(),
+                    syl_ends: nd.syl_ends.clone(),
+                    unk: nd.text.is_some() && !nd.custom,
+                    typo: false,
+                });
+                cur = hyps[cur as usize].prev;
+            }
+            segs.reverse();
+            let text: String = segs.iter().map(|s| s.text.as_str()).collect();
+            if seen.insert(text.clone()) {
+                out.push(StreamCandidate { text, segments: segs, score: hyps[h as usize].score });
+                if out.len() == n_best {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// Jointly segment and convert a raw Bopomofo symbol stream `tokens` into up to `n_best`
+    /// candidates, respecting user words, learned words, pins, and preceding `ctx`.
+    pub fn convert_stream_in_context(
+        &self,
+        tokens: &[StreamToken],
+        n_best: usize,
+        pins: &[(usize, usize, String)],
+        after_number: bool,
+        ctx: &Context,
+    ) -> Vec<StreamCandidate> {
+        let dag = self.build_syllable_dag(tokens);
+        let out = self.decode_stream(tokens, &dag, n_best, pins, &[], after_number, ctx);
+        if (self.user_entries.is_empty() && (self.last_words.is_empty() || !self.learning || !self.use_last_words)) || out.is_empty() {
+            return out;
+        }
+        let mut pins = pins.to_vec();
+        let mut excludes: Vec<(usize, usize, u32)> = Vec::new();
+        let mut best = out;
+        let mut changed = false;
+        for (start, end, text, learned) in self.user_spans_stream(&dag) {
+            if pins.iter().any(|(ps, pe, _)| *ps < end && start < *pe) {
+                continue;
+            }
+            let Some(wid) = self.lex.word_id(&text) else { continue };
+            let top = &best[0];
+            if learned {
+                if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
+                    continue;
+                }
+                let mut with = pins.clone();
+                with.push((start, end, text.clone()));
+                let Some(forced) = self.decode_stream(tokens, &dag, 1, &with, &excludes, after_number, ctx).into_iter().next() else {
+                    continue;
+                };
+                if top.score - forced.score < self.opts.learned_max_loss {
+                    pins = with;
+                    changed = true;
+                    best = vec![forced];
+                }
+                continue;
+            }
+            if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
+                let mut ex = excludes.clone();
+                ex.push((start, end, wid));
+                let Some(alt) = self.decode_stream(tokens, &dag, 1, &pins, &ex, after_number, ctx).into_iter().next() else {
+                    continue;
+                };
+                if alt.text == top.text {
+                    continue;
+                }
+                let context = self.context_support_stream(&alt, start, end, ctx) - self.context_support_stream(top, start, end, ctx);
+                if context >= self.opts.user_margin {
+                    excludes = ex;
+                    changed = true;
+                    best = vec![alt];
+                }
+            } else {
+                let mut with = pins.clone();
+                with.push((start, end, text.clone()));
+                let Some(forced) = self.decode_stream(tokens, &dag, 1, &with, &excludes, after_number, ctx).into_iter().next() else {
+                    continue;
+                };
+                if forced.text == top.text {
+                    continue;
+                }
+                let context = self.context_support_stream(top, start, end, ctx) - self.context_support_stream(&forced, start, end, ctx);
+                if context < self.opts.user_margin {
+                    pins = with;
+                    changed = true;
+                    best = vec![forced];
+                }
+            }
+        }
+        if changed {
+            let mut again = self.decode_stream(tokens, &dag, n_best, &pins, &excludes, after_number, ctx);
+            if again.is_empty() {
+                again = best;
+            }
+            return again;
+        }
+        best
+    }
+
+    /// Rerank an n-best list of [`StreamCandidate`]s with the neural model (same protection rules
+    /// as [`Engine::rerank_candidates_in_context`]).
+    pub fn rerank_stream_candidates_in_context(&self, cands: &mut Vec<StreamCandidate>, prefix: &str, limit: usize) {
+        let Some(r) = self.rerank.get() else { return };
+        if cands.len() < 2 {
+            return;
+        }
+        let keep: Vec<(usize, usize, String)> = cands[0]
+            .segments
+            .iter()
+            .filter(|g| self.rerank_keep.contains(&g.text) || self.user_word_texts.contains(&g.text) || self.last_words.values().any(|w| *w == g.text))
+            .map(|g| (g.start, g.end, g.text.clone()))
+            .collect();
+        let ok = |c: &StreamCandidate| {
+            keep.iter().all(|(a, b, t)| c.segments.iter().any(|g| g.start == *a && g.end == *b && g.text == *t))
+        };
+        let mut allowed = Vec::with_capacity(cands.len());
+        let mut rest = Vec::new();
+        for (i, c) in cands.drain(..).enumerate() {
+            if i == 0 || ok(&c) {
+                allowed.push(c);
+            } else {
+                rest.push(c);
+            }
+        }
+        let first = allowed[0].text.clone();
+        let mut proxy: Vec<Candidate> = allowed
+            .iter()
+            .map(|c| Candidate { text: c.text.clone(), segments: Vec::new(), score: c.score })
+            .collect();
+        r.reorder_with_prefix_limit(prefix, &mut proxy, limit);
+        let mut by_text: HashMap<String, StreamCandidate> = allowed.into_iter().map(|c| (c.text.clone(), c)).collect();
+        let mut ordered: Vec<StreamCandidate> = proxy.into_iter().filter_map(|p| by_text.remove(&p.text)).collect();
+        let pron = |t: &str| t.chars().map(|c| if c == '她' || c == '它' { '他' } else { c }).collect::<String>();
+        if ordered.len() >= 2 && ordered[0].text != first && pron(&ordered[0].text) == pron(&first) {
+            if let Some(i) = ordered.iter().position(|c| c.text == first) {
+                let c = ordered.remove(i);
+                ordered.insert(0, c);
+            }
+        }
+        ordered.extend(rest);
+        *cands = ordered;
+    }
+
+    /// Best conversion of a raw Bopomofo symbol stream `tokens`, with neural reranking when
+    /// enabled and loaded (for inputs with at least 2 characters / syllables).
+    pub fn convert_stream_best_in_context(
+        &self,
+        tokens: &[StreamToken],
+        pins: &[(usize, usize, String)],
+        after_number: bool,
+        ctx: &Context,
+    ) -> Option<StreamCandidate> {
+        match self.rerank.get().filter(|_| self.use_rerank) {
+            Some(r) if tokens.len() >= 2 => {
+                let limit = r.nbest.max(8);
+                let mut out = self.convert_stream_in_context(tokens, limit, pins, after_number, ctx);
+                if out.first().is_some_and(|c| c.text.chars().count() >= 2) {
+                    self.rerank_stream_candidates_in_context(&mut out, &ctx.neural, limit);
+                }
+                out.into_iter().next()
+            }
+            _ => self.convert_stream_in_context(tokens, 1, pins, after_number, ctx).into_iter().next(),
+        }
+    }
+
+    /// All lexicon words starting at token index `start` across every valid syllable segmentation
+    /// of `tokens`, scored in `ctx`. Returns `(token_len, text, score, syls)`.
+    pub fn stream_word_candidates(
+        &self,
+        tokens: &[StreamToken],
+        start: usize,
+        ctx: &Context,
+    ) -> Vec<(usize, String, f64, Vec<Syllable>)> {
+        let dag = self.build_syllable_dag(tokens);
+        let min_syls = Self::min_stream_syllables(&dag);
+        let gamma = if min_syls <= self.opts.short_len { self.opts.prior_gamma_short } else { self.opts.prior_gamma };
+        let is_lone = min_syls == 1 && tokens.len() <= 3;
+        let mut out = Vec::new();
+        for (end, eid, penalty, syls, _) in self.matches_at_stream(&dag, start, false, false) {
+            let e = self.lex.entry(eid);
+            let (prior, chain) = self.user_prior_chain(eid, e.word);
+            let lm = match &chain {
+                Some(chars) => self.user_lm(ctx.u, ctx.v, e.word, chars),
+                None => self.lm_first(ctx, e.word, is_lone && end == tokens.len()),
+            };
+            let score = lm + e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading);
+            out.push((end - start, self.lex.word_str(e.word).to_string(), score, syls));
+        }
+        out
+    }
+
+    /// Fill in dictionary tones for any untoned (`tone == 0`) syllable in `syls` for `word`, so
+    /// words saved to `user_words.tsv` from toneless input never lose their tones.
+    pub fn resolve_word_reading(&self, word: &str, syls: &[Syllable]) -> Vec<Syllable> {
+        if syls.iter().all(|s| s.tone() != 0) {
+            return syls.to_vec();
+        }
+        if let Some(wid) = self.lex.word_id(word) {
+            let best_word = self
+                .lex
+                .word_entry_ids(wid)
+                .map(|eid| self.lex.entry(eid))
+                .filter(|e| {
+                    e.reading.len() == syls.len()
+                        && e.reading.iter().zip(syls).all(|(er, ts)| {
+                            er.toneless() == ts.toneless() && (ts.tone() == 0 || er.tone() == ts.tone())
+                        })
+                })
+                .max_by(|a, b| a.count.total_cmp(&b.count));
+            if let Some(e) = best_word {
+                return e.reading.to_vec();
+            }
+        }
+        let mut out = Vec::with_capacity(syls.len());
+        let mut buf = [0u8; 4];
+        for (ch, &ts) in word.chars().zip(syls) {
+            if ts.tone() != 0 {
+                out.push(ts);
+                continue;
+            }
+            let best_char = self.lex.word_id(ch.encode_utf8(&mut buf)).and_then(|cid| {
+                self.lex
+                    .word_entry_ids(cid)
+                    .map(|eid| self.lex.entry(eid))
+                    .filter(|e| e.reading.len() == 1 && e.reading[0].toneless() == ts.toneless())
+                    .max_by(|a, b| a.count.total_cmp(&b.count))
+                    .map(|e| e.reading[0])
+            });
+            out.push(best_char.unwrap_or_else(|| ts.with_tone(1)));
+        }
+        out
     }
 }
 
