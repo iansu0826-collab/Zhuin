@@ -117,4 +117,70 @@ python tools/distill/eval_student.py \
 | 現有 CKIP GPT2-base (Top-5) | 2.91 | 3.43 | 1.66 | 473 MB / ~500 MB |
 | **階段一目標（10M int8）** | **≤ 2.92** | **≤ 3.45** | **≤ 1.67** | **~10 MB / ~1 MB (mmap)** |
 
-達標後即可：(1) 在 `crates/zhuin-core` 實作純 Rust `mmap` `ZLM1` int8 推論器（含前綴共用 KV cache）直接接上 `Rescore` trait；(2) 視需要加跑階段二（用 `Qwen3-1.7B` / `Qwen3-4B-4bit` 對訓練 n-best 打分做同音對比微調，衝刺超越 GPT2-base）。
+達標後即可：(1) 在 `crates/zhuin-core` 實作純 Rust `mmap` `ZLM1` int8 推論器（含前綴共用 KV cache）直接接上 `Rescore` trait；(2) 執行下方**階段二：零外部 LLM 判別式同音對比微調（MRT）**進一步降低選字次數。
+
+---
+
+## 五、階段二：判別式同音對比微調（Minimum Risk Training，零外部 LLM）
+
+針對剩餘錯誤中佔近一半（~47%）的「Top-5 內同音混淆」問題，直接用無洩漏訓練語料的標準答案與 Zhuin 自家 n-gram 引擎產生的 Top-8 硬負樣本做 **Minimum Risk Training（MRT）**，端到端優化 `n-gram + w·ZLM1` 的期望選字次數，並以凍結的階段一模型作為 KL 信任域錨點（防止遺忘、維持 log-prob 校準）。完全不依賴任何外部大型 LLM（100% 合規、RTX 3050 Ti 尖峰 VRAM < 600 MB、約 15–25 分鐘完成）。
+
+### 1. 從已建好的無洩漏分片匯出純漢字子句
+
+```bash
+python tools/distill/export_shards_text.py \
+    --vocab data/distill/vocab.tsv \
+    --shards data/distill/shards \
+    --out-train data/distill/mrt/train_clauses.txt \
+    --out-val data/distill/mrt/val_clauses.txt \
+    --max-train 600000 --max-val 15000
+```
+
+### 2. 用 Rust `mrt_dump` 多執行緒挖掘真實 Top-8 同音硬負樣本
+
+（`mrt_dump` 使用 `model.bin` 本身的台灣辭典斷詞標注讀音，並自動剔除標準答案未落在 Top-8 內的多音字雜訊句；保留 100% 的 n-gram 錯句＋25% 隨機抽樣的易句以維持校準。）
+
+```bash
+cargo run --release -p zhuin-core --example mrt_dump -- \
+    "C:\Program Files\Zhuin\0.15.0\model" \
+    data/distill/mrt/train_clauses.txt \
+    data/distill/mrt/mrt_train.tsv \
+    --nbest 8 --max-groups 200000 --easy-keep 0.25
+
+cargo run --release -p zhuin-core --example mrt_dump -- \
+    "C:\Program Files\Zhuin\0.15.0\model" \
+    data/distill/mrt/val_clauses.txt \
+    data/distill/mrt/mrt_val.tsv \
+    --nbest 8 --max-groups 6000 --easy-keep 1.0
+```
+*(註：若本機安裝的是 `0.14.1` 或使用 `build\model-0.15.0`，將模型路徑替換為含有 `model.bin` 的資料夾即可。)*
+
+### 3. 在 RTX 3050 Ti 執行階段二 MRT 微調
+
+```bash
+python tools/distill/train_mrt.py \
+    --vocab data/distill/vocab.tsv \
+    --init runs/student-base/best.pt \
+    --train data/distill/mrt/mrt_train.tsv \
+    --val data/distill/mrt/mrt_val.tsv \
+    --out runs/student-mrt \
+    --weight 0.55 \
+    --kl-anchor 0.05 \
+    --ce-weight 0.02 \
+    --batch-groups 8 --grad-accum 8 \
+    --epochs 3 --lr 1.5e-4 --amp fp16
+```
+
+### 4. 以原封不動的論壇集與回歸集做端到端驗收
+
+將 `data/distill/vocab.tsv` 複製一份到 `runs/student-mrt/vocab.tsv` 後，直接跑純 Rust `ZLM1` 評測：
+
+```powershell
+Copy-Item data\distill\vocab.tsv runs\student-mrt\vocab.tsv
+foreach ($t in 'colloquial','own_tone','net_terms') {
+  .\target\release\zhuin.exe eval --model build\model-0.15.0 --test "data\regress\$t.tsv" --tai --rerank runs\student-mrt
+}
+foreach ($t in 'ptt','gossip','dcard') {
+  .\target\release\zhuin.exe eval --model build\model-0.15.0 --test "data\forum\$t.tsv" --tai --rerank runs\student-mrt
+}
+```

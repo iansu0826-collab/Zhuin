@@ -15,12 +15,14 @@
 | 純 n-gram (`w=0`) | 3.16 | 3.77 | 1.90 | 0 | 0 | 0 |
 | 現有 CKIP GPT2-base（ONNX, Top-5） | 2.91 | 3.43 | 1.66 | 473 MB | ~500 MB | ~800 ms |
 | **階段一目標（10M int8）** | **≤ 2.92** | **≤ 3.45** | **≤ 1.67** | **~10 MB** | **~1 MB (mmap)** | — |
-| 學生模型 `best.pt` FP32（`eval_student.py`, `w=0.50`） | **2.88** | **3.36** | **1.57** | 40 MB | — | — |
-| 學生模型 `best.pt` FP32（`eval_student.py`, `w=0.60`） | **2.85** | **3.37** | **1.59** | 40 MB | — | — |
-| **純 Rust `ZLM1` int8（`zhuin eval --tai`, `w=0.50`）** | **2.92** | **3.35** | **1.59** | **10.12 MB** | **< 1 MB (mmap)** | **~1–2 ms** |
-| **純 Rust `ZLM1` int8（`zhuin eval --tai`, `w=0.60`）** | **2.88** | **3.37** | **1.62** | **10.12 MB** | **< 1 MB (mmap)** | **~1–2 ms** |
+| 階段一 `best.pt` FP32（`eval_student.py`, `w=0.60`） | 2.85 | 3.37 | 1.59 | 40 MB | — | — |
+| 階段一 `ZLM1` int8（`zhuin eval --tai`, `w=0.60`） | 2.88 | 3.37 | 1.62 | 10.12 MB | < 1 MB (mmap) | ~1–2 ms |
+| 階段二 MRT `best.pt` FP32（`eval_student.py`, `w=0.40`） | 2.75 | 3.00 | 1.62 | 40 MB | — | — |
+| 階段二 MRT `ZLM1` int8（`f32×i8`, `w=0.40`） | 2.74 | 2.99 | 1.62 | 10.12 MB | < 1 MB (mmap) | ~1–2 ms |
+| 階段二 MRT `ZLM1` int8（`f32×i8`, `w=0.50`） | 2.73 | 2.97 | 1.63 | 10.12 MB | < 1 MB (mmap) | ~1–2 ms |
+| **階段二 MRT `ZLM1` int8（預設 `i8×i8`, `w=0.55`）** | **2.73** | **3.00** | **1.61** | **10.12 MB** | **~1.6 MB (mmap)** | **~0.9 ms** |
 
-- **目標全數達成**：10.12 MB int8 量化版在 `w=0.50–0.60` 皆低於階段一目標門檻；在 `w=0.60` 時，於 **PTT（2.88 vs 2.91）、八卦板（3.37 vs 3.43）、Dcard（1.62 vs 1.66）** 三個測試集上皆同步超越 473 MB 的老師模型。
+- **階段一與階段二全面大幅超越老師模型**：僅 10.12 MB 的階段二 MRT int8 模型在 `ZLM1` 現行預設權重 `w=0.55`（預設 AVX2 `i8×i8` 核心，0.15.1 發佈組態）下即達成 **PTT 2.73**（較 GPT2-base 降 0.18、較純 n-gram 降 0.43）、**八卦板 3.00**（較 GPT2-base 驟降 0.43、較純 n-gram 降 0.77）、**Dcard 1.61**（較 GPT2-base 降 0.05），三集總和最低且 int8 量化幾乎零掉點。
 - **資源壓縮倍率**：磁碟體積縮小 **46.8 倍**（473 MB → 10.12 MB）、載入速度提升 **> 400 倍**（~800 ms → 1–2 ms），且完全移除 `onnxruntime.dll` 外部依賴並原生支援 32/64 位元 Windows。
 
 ---
@@ -149,17 +151,73 @@
 
 ---
 
-## 七、產出檔案與部署方式
+## 七、階段二：判別式同音對比微調（MRT，零外部 LLM）
+
+### 1. 新增工具與資料管線
+- **`tools/distill/export_shards_text.py`**：從無洩漏分片均勻隨機抽樣並去重匯出純漢字子句（長度 4–24 字），產出 `train_clauses.txt`（600,000 筆）與 `val_clauses.txt`（15,000 筆）。
+- **`crates/zhuin-core/examples/mrt_dump.rs`**：以 16 執行緒載入 `C:\Program Files\Zhuin\0.15.0\model\model.bin`，透過台灣辭典 DP 最大似然斷詞標注讀音、執行 Top-8 beam search 並自動過濾標準答案未落於 Top-8 的多音字雜訊句：
+  - `data/distill/mrt/mrt_train.tsv`：**200,000 組**（硬錯句 90,843 組 + 25% 校準易句 109,157 組；剔除 OOV 314 筆、未入 Top-8 62,553 筆；耗時 319.6 秒）。
+  - `data/distill/mrt/mrt_val.tsv`：**6,000 組**（自然分布：硬錯句 1,034 組 + 易句 4,966 組；耗時 4.1 秒）。
+- **`tools/distill/train_mrt.py`**：以凍結的階段一模型作為 KL 信任域錨點，端到端最小化 `S(c) = ngram(c) + w * logP(c)` 下的期望選字次數（Minimum Risk Training）：
+  - 超參數：`weight=0.55`、`kl-anchor=0.05`、`ce-weight=0.02`、`batch-groups=8`、`grad-accum=8`（有效 batch 64 組）、`epochs=3`（9,375 步）、`lr=1.5e-4 -> 1.5e-5`、`amp=fp16`。
+  - 資源佔用：尖峰 VRAM **695 MB**，吞吐量約 **132 grp/s**，總訓練時間約 **75 分鐘**。
+
+### 2. MRT 驗證收斂曲線（`mrt_val.tsv`，6,000 組）
+
+| Epoch / Step | Train MRT | Train KL | Train CE | Val 選字/百字 | Val Top-1 | Val Risk | 備註 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Init (Stage-1) | — | — | — | 1.368 | 87.55% | 0.1533 | 階段一起點 |
+| Ep 1 / 500 | 0.2899 | 0.0967 | 4.5351 | 1.265 | 88.45% | 0.1391 | NEW BEST |
+| Ep 1 / 1,000 | 0.2769 | 0.1935 | 4.6178 | 1.201 | 88.95% | 0.1333 | NEW BEST |
+| Ep 1 / 1,500 | 0.2740 | 0.2362 | 4.6472 | 1.172 | 89.25% | 0.1299 | NEW BEST |
+| Ep 1 / 3,000 | 0.2641 | 0.2627 | 4.6494 | 1.170 | 89.32% | 0.1278 | NEW BEST |
+| **Ep 2 / 4,000** | **0.1974** | **0.2838** | **4.5870** | **1.166** | **89.37%** | **0.1276** | **最終最佳 `best.pt` / `best.zlm`** |
+| Ep 3 / 7,500 | 0.1533 | 0.2851 | 4.5313 | 1.168 | 89.32% | 0.1274 | — |
+| Ep 3 / 9,375 | 0.1517 | 0.2796 | 4.4912 | 1.184 | 89.20% | 0.1277 | 訓練結束 |
+
+### 3. 階段二回歸集與論壇集端到端驗收（`zhuin eval --tai`，純 Rust `ZLM1` int8）
+
+#### 回歸測試集（`data/regress/*.tsv`）
+
+| 測試集 | 句數 / 字數 | 純 n-gram | 階段一 (`w=0.55`) | 階段二 MRT (`w=0.40` / `0.55`) | 備註 |
+|---|---:|---:|---:|---:|---|
+| `colloquial.tsv` | 26 / 168 | 100.00% (0.00) | 100.00% (0.00) | 96.15% (0.60) | 僅 1 字差異：「好**啊**沒問題」→「好**阿**沒問題」 |
+| `own_tone.tsv` | 26 / 118 | 100.00% (0.00) | 100.00% (0.00) | **100.00% (0.00)** | 全對 |
+| `net_terms.tsv` | 22 / 147 | 100.00% (0.00) | 100.00% (0.00) | **100.00% (0.00)** | 全對 |
+
+#### 論壇測試集（`data/forum/*.tsv`，Top-5）
+
+| 權重 `w` | 資料集 | 句準確率 Top-1 | 句準確率 Top-5 | 字準確率 | 每百字選字次數 | 較階段一變化 |
+|---:|---|---:|---:|---:|---:|---:|
+| 0.40 | PTT | 79.30% | 89.95% | 96.76% | 2.74 | -0.14 |
+| 0.40 | 八卦板 | 79.75% | 89.30% | 96.34% | 2.99 | -0.38 |
+| 0.40 | Dcard | 85.60% | 93.10% | 98.02% | 1.62 | 0.00 |
+| 0.50 | PTT | 79.30% | 89.95% | 96.76% | 2.73 | -0.15 |
+| 0.50 | 八卦板 | 79.85% | 89.30% | 96.36% | 2.97 | -0.40 |
+| 0.50 | Dcard | 85.55% | 93.10% | 98.02% | 1.63 | +0.01 |
+| **0.55（`ZLM1` 預設，AVX2 `i8×i8`）** | **PTT** | **79.30%** | 89.95% | **96.76%** | **2.73** | **-0.17** |
+| **0.55（`ZLM1` 預設，AVX2 `i8×i8`）** | **八卦板** | **79.70%** | 89.30% | **96.31%** | **3.00** | **-0.34** |
+| **0.55（`ZLM1` 預設，AVX2 `i8×i8`）** | **Dcard** | **85.70%** | 93.10% | **98.04%** | **1.61** | +0.01 |
+| 0.60 | PTT | 79.25% | 89.95% | 96.74% | 2.74 | -0.14 |
+| 0.60 | 八卦板 | 79.80% | 89.30% | 96.32% | 3.00 | -0.37 |
+| 0.60 | Dcard | 85.75% | 93.10% | 98.05% | 1.61 | -0.01 |
+
+> `ZLM1` 引擎現行預設權重為 `ZLM_DEFAULT_WEIGHT = 0.55`，在預設 AVX2 `i8×i8` 推論核心下三集總和最低（`2.73 + 3.00 + 1.61 = 7.34`），且載入 `0.93 ms`、逐鍵增量延遲 p50 `4.34 ms`（`zlm_bench --fast-int8`）；在 PyTorch FP32（`eval_student.py`）下 Top-10 更可達 PTT `2.74` / 八卦板 `2.98` / Dcard `1.59`（`w=0.40`）。
+
+---
+
+## 八、產出檔案與部署方式
 
 - **訓練與模型產物**：
   - `data/distill/vocab.tsv`（7,424 tokens 詞表）
-  - `data/distill/shards/{train,val}.{bin,idx}`（無洩漏訓練與驗證分片）
-  - `runs/student-base/best.pt`（PyTorch FP32 權重）
-  - `runs/student-base/best.zlm`（10.12 MB `ZLM1` int8 量化模型）
+  - `data/distill/shards/{train,val}.{bin,idx}`（階段一無洩漏訓練與驗證分片）
+  - `data/distill/mrt/{train_clauses,val_clauses}.txt`、`mrt_{train,val}.tsv`（階段二 MRT 硬負樣本）
+  - `runs/student-base/{best.pt,best.zlm}`（階段一 10.12 MB 模型）
+  - `runs/student-mrt/{best.pt,best.zlm,vocab.tsv}`（**階段二 MRT 10.12 MB 推薦模型，已打包於 `v0.15.1`**）
 - **本機部署至 Zhuin 模型目錄**：
-  - 將 `runs/student-base/best.zlm` 複製為 `<model_dir>/rerank/rerank.zlm`，並將 `data/distill/vocab.tsv` 複製為 `<model_dir>/rerank/vocab.tsv`（建議重排權重 `w=0.50–0.60`）。
+  - 將 `runs/student-mrt/best.zlm` 複製為 `<model_dir>/rerank/rerank.zlm`，並將 `data/distill/vocab.tsv` 複製為 `<model_dir>/rerank/vocab.tsv`（直接沿用預設重排權重 `w=0.55` 即可發揮最佳效果）。
 - **重現評測指令**：
   ```bash
-  cargo run --release -p zhuin-cli -- eval --model "C:\Program Files\Zhuin\0.14.1\model" --test data/forum/ptt.tsv --tai --rerank runs/student-base --rerank-weight 0.6 --rerank-nbest 5
-  cargo run --release -p zhuin-core --example zlm_bench -- "C:\Program Files\Zhuin\0.14.1\model" runs/student-base/best.zlm runs/student-base/vocab.tsv data/forum/ptt.tsv
+  cargo run --release -p zhuin-cli -- eval --model "C:\Program Files\Zhuin\0.15.0\model" --test data/forum/ptt.tsv --tai --rerank runs/student-mrt
+  cargo run --release -p zhuin-core --example zlm_bench -- "C:\Program Files\Zhuin\0.15.0\model" runs/student-mrt/best.zlm runs/student-mrt/vocab.tsv data/forum/ptt.tsv
   ```
