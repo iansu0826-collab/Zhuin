@@ -272,7 +272,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     tour.SetAnimate(false);
     tour.Settings().theme = theme;
-    tour.SetVersion(L"版本 0.17.0");
+    tour.SetVersion(L"版本 0.17.5");
     tour.SetSize(1020, 700);
     tour.SetImeActive(theme == 1);
     if (theme == 2) tour.SetDefaultDone(true);
