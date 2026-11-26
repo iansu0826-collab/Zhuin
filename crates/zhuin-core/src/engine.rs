@@ -502,6 +502,10 @@ impl Engine {
         }
     }
 
+    /// Minimum per-syllable log-probability gain required to collapse a suspected duplicate
+    /// keystroke into fewer syllables (protects genuine missed-tone words like 意義 / 事實).
+    const COLLAPSE_AVG_MARGIN: f64 = 0.35;
+
     /// The most likely sentence, as [`Engine::convert_in_context`] gives it, then reranked by the
     /// neural model when it is on ([`Engine::use_rerank`]) and loaded (only for two or more
     /// syllables: a single syllable keeps the user's last choice and the common-character order).
@@ -520,6 +524,65 @@ impl Engine {
             }
             _ => self.convert_in_context(input, 1, pins, after_number, ctx).into_iter().next(),
         }
+    }
+
+    /// Decide whether collapsing a suspected duplicate keystroke (`del_syls` instead of
+    /// `keep_syls`) after `prefix` yields a substantially better whole-sentence conversion.
+    pub fn prefer_collapsed(
+        &self,
+        prefix: &[Syllable],
+        keep_syls: &[Syllable],
+        del_syls: &[Syllable],
+        after_number: bool,
+        ctx: &Context,
+    ) -> bool {
+        if del_syls.is_empty() || keep_syls.len() <= del_syls.len() {
+            return false;
+        }
+        let mut full_keep = Vec::with_capacity(prefix.len() + keep_syls.len());
+        full_keep.extend_from_slice(prefix);
+        full_keep.extend_from_slice(keep_syls);
+
+        let mut full_del = Vec::with_capacity(prefix.len() + del_syls.len());
+        full_del.extend_from_slice(prefix);
+        full_del.extend_from_slice(del_syls);
+
+        // Evaluate both hypotheses with the same `gamma` so `short_len` does not penalize a
+        // collapsed 2-syllable word (e.g. 朋友) against an uncollapsed 3-syllable sequence (彭亦有).
+        let gamma = if full_keep.len() <= self.opts.short_len {
+            self.opts.prior_gamma_short
+        } else {
+            self.opts.prior_gamma
+        };
+
+        let Some(del_cand) = self.decode_with_gamma(&full_del, 1, &[], &[], after_number, ctx, Some(gamma)).into_iter().next() else {
+            return false;
+        };
+        if del_cand.segments.iter().any(|s| s.unk) {
+            return false;
+        }
+        if !keep_syls.iter().all(|&s| self.is_valid_syllable(s)) {
+            return true;
+        }
+        let Some(keep_cand) = self.decode_with_gamma(&full_keep, 1, &[], &[], after_number, ctx, Some(gamma)).into_iter().next() else {
+            return true;
+        };
+        if keep_cand.segments.iter().any(|s| s.end > prefix.len() && s.unk) {
+            return true;
+        }
+
+        // If `keep_cand` merges the duplicate boundary into a multi-character lexicon word
+        // (e.g. `意義`, `事實`, `已有`), require a clear per-syllable gain to collapse; otherwise
+        // two disconnected 1-char words (e.g. `你以`, `好拗`) are much likelier a duplicate key.
+        let split_pos = prefix.len();
+        let merged_word = keep_cand.segments.iter().any(|s| {
+            s.end - s.start >= 2 && s.start <= split_pos && s.end > split_pos
+        });
+        let margin = if merged_word { Self::COLLAPSE_AVG_MARGIN } else { -0.15 };
+
+        let avg_keep = keep_cand.score / full_keep.len() as f64;
+        let avg_del = del_cand.score / full_del.len() as f64;
+        avg_del > avg_keep + margin
     }
 
     /// Rerank an n-best list with the neural model, if one is loaded. Only candidates that keep
@@ -572,9 +635,13 @@ impl Engine {
         *cands = allowed;
     }
 
-    fn build_nodes(&self, input: &[Syllable]) -> Vec<Node> {
+    fn build_nodes(&self, input: &[Syllable], gamma_override: Option<f64>) -> Vec<Node> {
         let n = input.len();
-        let gamma = if n <= self.opts.short_len { self.opts.prior_gamma_short } else { self.opts.prior_gamma };
+        let gamma = gamma_override.unwrap_or(if n <= self.opts.short_len {
+            self.opts.prior_gamma_short
+        } else {
+            self.opts.prior_gamma
+        });
         let mut nodes = Vec::new();
         for s in 0..n {
             for (len, eid, penalty, typo) in self.matches_at_ex(input, s) {
@@ -785,11 +852,24 @@ impl Engine {
         after_number: bool,
         ctx: &Context,
     ) -> Vec<Candidate> {
+        self.decode_with_gamma(input, n_best, pins, excludes, after_number, ctx, None)
+    }
+
+    fn decode_with_gamma(
+        &self,
+        input: &[Syllable],
+        n_best: usize,
+        pins: &[(usize, usize, String)],
+        excludes: &[(usize, usize, u32)],
+        after_number: bool,
+        ctx: &Context,
+        gamma_override: Option<f64>,
+    ) -> Vec<Candidate> {
         let n = input.len();
         if n == 0 || n_best == 0 {
             return Vec::new();
         }
-        let mut nodes = self.build_nodes(input);
+        let mut nodes = self.build_nodes(input, gamma_override);
         if !excludes.is_empty() {
             nodes.retain(|nd| nd.text.is_some() || !excludes.iter().any(|&(s, e, w)| nd.start == s && nd.end == e && nd.word == w));
         }
@@ -2151,10 +2231,15 @@ impl Engine {
         tokens: &[StreamToken],
         dag: &[Vec<SylEdge>],
         after_number: bool,
+        gamma_override: Option<f64>,
     ) -> Vec<StreamNode> {
         let m = tokens.len();
         let min_syls = Self::min_stream_syllables(dag);
-        let gamma = if min_syls <= self.opts.short_len { self.opts.prior_gamma_short } else { self.opts.prior_gamma };
+        let gamma = gamma_override.unwrap_or(if min_syls <= self.opts.short_len {
+            self.opts.prior_gamma_short
+        } else {
+            self.opts.prior_gamma
+        });
         let mut nodes: Vec<StreamNode> = Vec::new();
         for s in 0..m {
             // Deduplicate identical (end, word) keeping the highest emit score.
@@ -2298,12 +2383,13 @@ impl Engine {
         excludes: &[(usize, usize, u32)],
         after_number: bool,
         ctx: &Context,
+        gamma_override: Option<f64>,
     ) -> Vec<StreamCandidate> {
         let m = tokens.len();
         if m == 0 || n_best == 0 {
             return Vec::new();
         }
-        let mut nodes = self.build_stream_nodes(tokens, dag, after_number);
+        let mut nodes = self.build_stream_nodes(tokens, dag, after_number, gamma_override);
         if !excludes.is_empty() {
             nodes.retain(|nd| nd.text.is_some() || !excludes.iter().any(|&(s, e, w)| nd.start == s && nd.end == e && nd.word == w));
         }
@@ -2434,18 +2520,17 @@ impl Engine {
         out
     }
 
-    /// Jointly segment and convert a raw Bopomofo symbol stream `tokens` into up to `n_best`
-    /// candidates, respecting user words, learned words, pins, and preceding `ctx`.
-    pub fn convert_stream_in_context(
+    fn convert_stream_raw(
         &self,
         tokens: &[StreamToken],
         n_best: usize,
         pins: &[(usize, usize, String)],
         after_number: bool,
         ctx: &Context,
+        gamma_override: Option<f64>,
     ) -> Vec<StreamCandidate> {
         let dag = self.build_syllable_dag(tokens);
-        let out = self.decode_stream(tokens, &dag, n_best, pins, &[], after_number, ctx);
+        let out = self.decode_stream(tokens, &dag, n_best, pins, &[], after_number, ctx, gamma_override);
         if (self.user_entries.is_empty() && (self.last_words.is_empty() || !self.learning || !self.use_last_words)) || out.is_empty() {
             return out;
         }
@@ -2465,7 +2550,7 @@ impl Engine {
                 }
                 let mut with = pins.clone();
                 with.push((start, end, text.clone()));
-                let Some(forced) = self.decode_stream(tokens, &dag, 1, &with, &excludes, after_number, ctx).into_iter().next() else {
+                let Some(forced) = self.decode_stream(tokens, &dag, 1, &with, &excludes, after_number, ctx, gamma_override).into_iter().next() else {
                     continue;
                 };
                 if top.score - forced.score < self.opts.learned_max_loss {
@@ -2478,7 +2563,7 @@ impl Engine {
             if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
                 let mut ex = excludes.clone();
                 ex.push((start, end, wid));
-                let Some(alt) = self.decode_stream(tokens, &dag, 1, &pins, &ex, after_number, ctx).into_iter().next() else {
+                let Some(alt) = self.decode_stream(tokens, &dag, 1, &pins, &ex, after_number, ctx, gamma_override).into_iter().next() else {
                     continue;
                 };
                 if alt.text == top.text {
@@ -2493,7 +2578,7 @@ impl Engine {
             } else {
                 let mut with = pins.clone();
                 with.push((start, end, text.clone()));
-                let Some(forced) = self.decode_stream(tokens, &dag, 1, &with, &excludes, after_number, ctx).into_iter().next() else {
+                let Some(forced) = self.decode_stream(tokens, &dag, 1, &with, &excludes, after_number, ctx, gamma_override).into_iter().next() else {
                     continue;
                 };
                 if forced.text == top.text {
@@ -2508,13 +2593,242 @@ impl Engine {
             }
         }
         if changed {
-            let mut again = self.decode_stream(tokens, &dag, n_best, &pins, &excludes, after_number, ctx);
+            let mut again = self.decode_stream(tokens, &dag, n_best, &pins, &excludes, after_number, ctx, gamma_override);
             if again.is_empty() {
                 again = best;
             }
             return again;
         }
         best
+    }
+
+    /// Jointly segment and convert a raw Bopomofo symbol stream `tokens` into up to `n_best`
+    /// candidates, respecting user words, learned words, pins, and preceding `ctx`.
+    /// Also detects and skips accidental extra keystrokes (repeated or keyboard-adjacent keys)
+    /// when removing them eliminates `UNK` or substantially improves sentence fluency.
+    pub fn convert_stream_in_context(
+        &self,
+        tokens: &[StreamToken],
+        n_best: usize,
+        pins: &[(usize, usize, String)],
+        after_number: bool,
+        ctx: &Context,
+    ) -> Vec<StreamCandidate> {
+        let base_cands = self.convert_stream_raw(tokens, n_best, pins, after_number, ctx, None);
+        if tokens.len() < 2 || base_cands.is_empty() {
+            return base_cands;
+        }
+
+        let same_body = |a: StreamToken, b: StreamToken| a.slot == b.slot && a.val == b.val;
+        let dachen_of = |t: StreamToken| -> Option<char> {
+            const KEYS: &str = "1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-";
+            let ch = t.body_char();
+            KEYS.chars().find(|&k| crate::keyboard::dachen_key(k) == Some(ch))
+        };
+        let adj_body = |a: StreamToken, b: StreamToken| -> bool {
+            let (Some(ka), Some(kb)) = (dachen_of(a), dachen_of(b)) else { return false };
+            crate::keyboard::adjacent_keys(kb).contains(&ka)
+        };
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum ExtraKind {
+            Unk,
+            Dup,
+            Adj,
+        }
+        #[derive(Clone, Copy)]
+        enum MergeDir {
+            Next,
+            Prev,
+        }
+
+        let mut cur_tokens = tokens.to_vec();
+        let mut token_spans: Vec<(usize, usize)> = (0..tokens.len()).map(|i| (i, i + 1)).collect();
+        let mut cur_pins = pins.to_vec();
+        let mut removed_any = false;
+
+        for _ in 0..4 {
+            if cur_tokens.len() < 2 {
+                break;
+            }
+            let Some(cur_cand) = self
+                .convert_stream_raw(&cur_tokens, 1, &cur_pins, after_number, ctx, None)
+                .into_iter()
+                .next()
+            else {
+                break;
+            };
+
+            let mut suspects: Vec<(usize, ExtraKind, MergeDir)> = Vec::new();
+            for idx in 0..cur_tokens.len() {
+                let tok = cur_tokens[idx];
+                if tok.prefix_tone != 0 || tok.suffix_tone != 0 {
+                    continue;
+                }
+                if cur_pins.iter().any(|(ps, pe, _)| *ps <= idx && idx < *pe) {
+                    continue;
+                }
+                let seg = cur_cand.segments.iter().find(|s| s.start <= idx && idx < s.end);
+                let in_unk = seg.is_some_and(|s| s.unk);
+                let near_unk = (idx > 0
+                    && cur_cand.segments.iter().any(|s| s.unk && s.end == idx)
+                    && (same_body(tok, cur_tokens[idx - 1]) || adj_body(tok, cur_tokens[idx - 1])))
+                    || (idx + 1 < cur_tokens.len()
+                        && cur_cand.segments.iter().any(|s| s.unk && s.start == idx + 1)
+                        && (same_body(tok, cur_tokens[idx + 1]) || adj_body(tok, cur_tokens[idx + 1])));
+                let dup_next = idx + 1 < cur_tokens.len() && same_body(tok, cur_tokens[idx + 1]);
+                let dup_prev = idx > 0 && same_body(tok, cur_tokens[idx - 1]);
+                let adj_next = idx + 1 < cur_tokens.len() && adj_body(tok, cur_tokens[idx + 1]);
+                let adj_prev = idx > 0 && adj_body(tok, cur_tokens[idx - 1]);
+
+                // Do not strip a lone trailing consonant/prefix while the user is mid-typing unless
+                // it is an adjacent duplicate (e.g. `sucll`).
+                let trailing_lone_unk = in_unk
+                    && idx + 1 == cur_tokens.len()
+                    && seg.is_some_and(|s| s.end - s.start == 1)
+                    && !dup_prev;
+                if trailing_lone_unk {
+                    continue;
+                }
+
+                let kind = if in_unk || near_unk {
+                    ExtraKind::Unk
+                } else if dup_next || dup_prev {
+                    ExtraKind::Dup
+                } else if (adj_next || adj_prev) && seg.is_some_and(|s| s.syls.len() <= 1) {
+                    ExtraKind::Adj
+                } else {
+                    continue;
+                };
+
+                let merge_dir = if dup_next || (adj_next && !dup_prev) || idx == 0 {
+                    MergeDir::Next
+                } else {
+                    MergeDir::Prev
+                };
+                suspects.push((idx, kind, merge_dir));
+            }
+            if suspects.is_empty() {
+                break;
+            }
+
+            let base_syls: usize = cur_cand.segments.iter().map(|s| s.syls.len().max(1)).sum();
+            let base_unk: usize = cur_cand.segments.iter().filter(|s| s.unk).count();
+            let gamma = if base_syls <= self.opts.short_len {
+                self.opts.prior_gamma_short
+            } else {
+                self.opts.prior_gamma
+            };
+            let base_cmp = self
+                .convert_stream_raw(&cur_tokens, 1, &cur_pins, after_number, ctx, Some(gamma))
+                .into_iter()
+                .next()
+                .unwrap_or(cur_cand);
+
+            let mut best_choice: Option<(usize, MergeDir, f64)> = None;
+            for &(idx, kind, merge_dir) in &suspects {
+                let mut trial_tokens = cur_tokens.clone();
+                trial_tokens.remove(idx);
+                let mut trial_pins = cur_pins.clone();
+                for p in trial_pins.iter_mut() {
+                    if p.0 > idx {
+                        p.0 -= 1;
+                        p.1 -= 1;
+                    }
+                }
+                let Some(del_cmp) = self
+                    .convert_stream_raw(&trial_tokens, 1, &trial_pins, after_number, ctx, Some(gamma))
+                    .into_iter()
+                    .next()
+                else {
+                    continue;
+                };
+                let del_unk: usize = del_cmp.segments.iter().filter(|s| s.unk).count();
+                if del_unk > base_unk {
+                    continue;
+                }
+
+                let mut gain = None;
+                if kind == ExtraKind::Unk && del_unk < base_unk {
+                    let probe = idx.min(trial_tokens.len() - 1);
+                    let probe_still_unk = del_cmp.segments.iter().any(|s| s.unk && s.start <= probe && probe < s.end);
+                    if !probe_still_unk {
+                        // Compare eliminated UNK paths by full score so e.g. `朋友` beats `盟友`.
+                        gain = Some(1000.0 * (base_unk - del_unk) as f64 + del_cmp.score);
+                    }
+                } else if del_unk == 0 {
+                    let del_syls: usize = del_cmp.segments.iter().map(|s| s.syls.len().max(1)).sum();
+                    if del_syls == 0 || del_syls >= base_syls {
+                        continue;
+                    }
+                    let merged_word = base_cmp
+                        .segments
+                        .iter()
+                        .any(|s| s.syls.len() >= 2 && s.start <= idx && idx < s.end);
+                    let avg_base = base_cmp.score / base_syls as f64;
+                    let avg_del = del_cmp.score / del_syls as f64;
+                    let diff = avg_del - avg_base;
+                    let ok = match kind {
+                        ExtraKind::Unk => false,
+                        ExtraKind::Dup => {
+                            let margin = if merged_word { Self::COLLAPSE_AVG_MARGIN } else { -0.15 };
+                            diff > margin
+                        }
+                        ExtraKind::Adj => !merged_word && diff > 1.2,
+                    };
+                    if ok {
+                        gain = Some(diff);
+                    }
+                }
+
+                if let Some(g) = gain {
+                    if best_choice.is_none_or(|b| g > b.2) {
+                        best_choice = Some((idx, merge_dir, g));
+                    }
+                }
+            }
+
+            let Some((idx, merge_dir, _)) = best_choice else {
+                break;
+            };
+            match merge_dir {
+                MergeDir::Next if idx + 1 < token_spans.len() => {
+                    token_spans[idx + 1].0 = token_spans[idx].0;
+                }
+                _ if idx > 0 => {
+                    token_spans[idx - 1].1 = token_spans[idx].1;
+                }
+                _ => break,
+            }
+            token_spans.remove(idx);
+            cur_tokens.remove(idx);
+            for p in cur_pins.iter_mut() {
+                if p.0 > idx {
+                    p.0 -= 1;
+                    p.1 -= 1;
+                }
+            }
+            removed_any = true;
+        }
+
+        if !removed_any {
+            return base_cands;
+        }
+        let mut out = self.convert_stream_raw(&cur_tokens, n_best, &cur_pins, after_number, ctx, None);
+        for cand in &mut out {
+            for seg in &mut cand.segments {
+                if seg.start < token_spans.len() && seg.end > 0 && seg.end <= token_spans.len() {
+                    seg.start = token_spans[seg.start].0;
+                    seg.end = token_spans[seg.end - 1].1;
+                    for se in &mut seg.syl_ends {
+                        if *se > 0 && *se <= token_spans.len() {
+                            *se = token_spans[*se - 1].1;
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Rerank an n-best list of [`StreamCandidate`]s with the neural model (same protection rules

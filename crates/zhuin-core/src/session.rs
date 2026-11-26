@@ -625,6 +625,55 @@ fn number_forms(word: &str) -> Vec<String> {
     out
 }
 
+/// Candidate strings obtained by removing 1 key that is physically adjacent on the Dachen
+/// keyboard to an immediate neighbor (handles non-duplicate extra keystrokes like `sdu` -> `su`,
+/// `uji` -> `ji`, `qa/` -> `q/`).
+fn drop_one_adjacent_key_candidates(word: &str) -> Vec<String> {
+    let bytes = word.as_bytes();
+    if bytes.len() < 2 || !word.is_ascii() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for i in 0..bytes.len() {
+        let cur = bytes[i] as char;
+        let adj = crate::keyboard::adjacent_keys(cur);
+        let adj_prev = i > 0 && adj.contains(&(bytes[i - 1] as char));
+        let adj_next = i + 1 < bytes.len() && adj.contains(&(bytes[i + 1] as char));
+        if !adj_prev && !adj_next {
+            continue;
+        }
+        let mut s = String::with_capacity(bytes.len() - 1);
+        s.push_str(&word[..i]);
+        s.push_str(&word[i + 1..]);
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+/// Collapse runs of consecutive identical keys in `word` (e.g. `"jji"` -> `"ji"`,
+/// `"uu."` -> `"u."`, `"cll"` -> `"cl"`). Returns `None` if no adjacent duplicate exists.
+fn collapse_consecutive_dups(word: &str) -> Option<String> {
+    let mut out = String::with_capacity(word.len());
+    let mut prev: Option<char> = None;
+    let mut changed = false;
+    for c in word.chars() {
+        if prev == Some(c) {
+            changed = true;
+            continue;
+        }
+        out.push(c);
+        prev = Some(c);
+    }
+    changed.then_some(out)
+}
+
+enum DuplicateResolution {
+    Replace(Vec<String>),
+    Split(usize, String),
+}
+
 /// True when `prefix` looks like a standalone English word (built-in, learned, `<word><digits>`,
 /// or a strongly English-like OOV word under the A3 char trigram LM) that should stay English
 /// rather than being merged into a missed-tone Chinese rescue.
@@ -2247,7 +2296,17 @@ impl Session {
         }
         let mut test = self.pending.clone();
         test.push(c);
-        if (self.opts.mixed_english || (self.opts.numbers && is_digits(&test))) && !is_terminator(c) && c != '7' && looks_english(eng, &test, false) {
+        let prefix_light_done = self.pending.starts_with('7')
+            && self.pending.len() >= 2
+            && !is_digits(&test)
+            && parse_stream(&keys_to_bopomofo(&test), 0).len() >= 2
+            && real_syllable(eng, &self.pending);
+        if !prefix_light_done
+            && (self.opts.mixed_english || (self.opts.numbers && is_digits(&test)))
+            && !is_terminator(c)
+            && c != '7'
+            && looks_english(eng, &test, false)
+        {
             if is_digits(&test) {
                 self.to_number(test); // 2025, 100, 10424: digits that cannot be one syllable are a number
             } else {
@@ -2263,7 +2322,9 @@ impl Session {
             self.to_number(test); // 13, 24, 753, 784: digits + tone that make no valid syllable
             return;
         }
-        if is_terminator(c) && self.join_reordered(eng, c) {
+        if (is_terminator(c) || (c == '7' && !self.pending.is_empty()))
+            && (self.join_reordered(eng, c) || self.join_duplicate(eng, c))
+        {
             return;
         }
         if parse_stream(&keys_to_bopomofo(&test), 0).len() >= 2 {
@@ -2439,6 +2500,305 @@ impl Session {
         true
     }
 
+    /// Collect the contiguous `Item::Syl` prefix ending at `end`, along with `after_number` and
+    /// `Context` matching [`Session::render`].
+    fn syl_run_context(&self, end: usize) -> (Vec<Syllable>, bool, crate::engine::Context) {
+        let mut start = end;
+        while start > 0 && matches!(self.items.get(start - 1), Some(Item::Syl(_))) {
+            start -= 1;
+        }
+        let prefix: Vec<Syllable> = self.items[start..end]
+            .iter()
+            .filter_map(|it| match it {
+                Item::Syl(k) => Some(item_syllable(k)),
+                _ => None,
+            })
+            .collect();
+        let after_number = self.opts.numbers
+            && matches!(start.checked_sub(1).and_then(|j| self.items.get(j)), Some(Item::Eng(t)) if is_number_word(t.trim_end()));
+        let ctx = if start == 0 { self.context.clone() } else { crate::engine::Context::bos() };
+        (prefix, after_number, ctx)
+    }
+
+    /// Collapse an accidental duplicate key spanning un-toned `Item::Syl` item(s) immediately
+    /// before `self.cursor` and `self.pending` when `c` completes the syllable (e.g. with
+    /// `mixed_english` off: `Item::Syl("j") + "ji3"` -> `Item::Syl("ji3")`, `Item::Syl("su") + "u3"`
+    /// -> `Item::Syl("su3")`), arbitrated by whole-sentence LM scoring.
+    fn join_duplicate(&mut self, eng: &Engine, c: char) -> bool {
+        if self.pending.is_empty() || self.cursor == 0 {
+            return false;
+        }
+        let Some(first_cur) = self.pending.chars().next() else { return false };
+        let mut merge_start = self.cursor;
+        let mut keep_syls: Vec<Syllable> = Vec::new();
+        while merge_start > 0 {
+            let idx = merge_start - 1;
+            if self.pins.iter().any(|p| p.start <= idx && idx < p.end) {
+                break;
+            }
+            let Some(Item::Syl(prev)) = self.items.get(idx) else { break };
+            if prev.ends_with(|k| is_terminator(k) || k == '7') {
+                break;
+            }
+            if prev.chars().last() != Some(first_cur) {
+                break;
+            }
+            keep_syls.push(item_syllable(prev));
+            merge_start = idx;
+            // A multi-key prefix like "su" in ("su", "u3") can only be the first un-toned item.
+            if prev.chars().count() > 1 {
+                break;
+            }
+        }
+        if merge_start == self.cursor {
+            return false;
+        }
+        keep_syls.reverse();
+        let cur_whole = format!("{}{c}", self.pending);
+        let cur_syls = parse_stream(&keys_to_bopomofo(&cur_whole), 0);
+        if cur_syls.len() != 1 {
+            return false;
+        }
+        keep_syls.push(cur_syls[0]);
+
+        let merged = match self.items.get(merge_start) {
+            Some(Item::Syl(head)) if head.chars().count() > 1 => {
+                // e.g. head = "su", pending = "u" -> "su" + c
+                let tail = &self.pending[first_cur.len_utf8()..];
+                format!("{head}{tail}{c}")
+            }
+            _ => cur_whole,
+        };
+        if !real_syllable(eng, &merged) {
+            return false;
+        }
+        let del_syl = item_syllable(&merged);
+        let (prefix_syls, after_number, ctx) = self.syl_run_context(merge_start);
+        if !eng.prefer_collapsed(&prefix_syls, &keep_syls, &[del_syl], after_number, &ctx) {
+            return false;
+        }
+        let remove_count = self.cursor - merge_start;
+        for _ in 0..remove_count {
+            self.items.remove(merge_start);
+            self.pins_remove(merge_start);
+        }
+        self.pins_insert(merge_start);
+        self.items.insert(merge_start, Item::Syl(merged));
+        self.cursor = merge_start + 1;
+        self.pending.clear();
+        true
+    }
+
+    /// Resolve duplicate Bopomofo keystrokes inside an active `Item::Eng(word)` when terminated by
+    /// tone key or Space `c` (e.g. `jji3` -> `ji3`, `uu.3` -> `u.3`, `hellojji3` -> `hello我`),
+    /// arbitrated by whole-sentence LM scoring.
+    fn resolve_duplicate_keys(&self, eng: &Engine, i: usize, word: &str, c: char, on_tone_key: bool) -> Option<DuplicateResolution> {
+        let known_en = if on_tone_key {
+            eng.is_common_english(word, 2)
+        } else {
+            eng.is_known_english(word)
+        };
+        if word.len() < 2
+            || is_number_word(word)
+            || word.chars().any(|ch| ch.is_ascii_uppercase())
+            || !is_bopomofo_keys(word)
+            || known_en
+            || eng.is_english_plus_digits(word)
+            || eng.mixed_pref(word) == Some(true)
+        {
+            return None;
+        }
+
+        // Case 1: Strong English prefix + duplicate-key Chinese suffix (e.g. `hellojji3` -> `hello我`).
+        let mut best_split: Option<(usize, String)> = None;
+        for (at, _) in word.char_indices().rev() {
+            if at < 2 || !is_strong_english_prefix(eng, &word[..at]) {
+                continue;
+            }
+            let suffix = &word[at..];
+            let Some(collapsed_suf) = collapse_consecutive_dups(suffix) else { continue };
+            if !on_tone_key && collapsed_suf.len() < 2 {
+                continue;
+            }
+            let cand_keys = format!("{collapsed_suf}{c}");
+            if !real_syllable(eng, &cand_keys) {
+                continue;
+            }
+            let keep_syls = parse_stream(&keys_to_bopomofo(&format!("{suffix}{c}")), 0);
+            let del_syl = item_syllable(&cand_keys);
+            if eng.prefer_collapsed(&[], &keep_syls, &[del_syl], false, &crate::engine::Context::bos()) {
+                best_split = Some((at, cand_keys));
+                break;
+            }
+        }
+        if let Some((at, keys)) = best_split {
+            return Some(DuplicateResolution::Split(at, keys));
+        }
+
+        // Case 2: Whole `word` contains consecutive duplicate Bopomofo key(s).
+        let has_non_alpha = word.bytes().any(|b| !b.is_ascii_alphabetic());
+        let user_prefers_zh = eng.mixed_pref(word) == Some(false);
+        if !on_tone_key {
+            if !user_prefers_zh && !has_non_alpha && crate::english::looks_like_english_oov(word) {
+                return None;
+            }
+            // Protect `72` + `2k ` (number + Chinese) from collapsing digits on Space.
+            if word.chars().take_while(|ch| ch.is_ascii_digit()).count() >= 2 {
+                return None;
+            }
+        }
+
+        let collapsed_word = collapse_consecutive_dups(word)?;
+        let del_whole = format!("{collapsed_word}{c}");
+        let del_syls = parse_stream(&keys_to_bopomofo(&del_whole), 0);
+        if del_syls.is_empty() || del_syls.len() > 6 || !del_syls.iter().all(|&s| eng.is_valid_syllable(s)) {
+            return None;
+        }
+        let del_parts = split_syllable_keys(&del_whole);
+        if del_parts.len() != del_syls.len() || !del_parts.last().is_some_and(|last| real_syllable(eng, last)) {
+            return None;
+        }
+
+        // If collapsing still leaves a multi-syllable missed-tone run, enforce the same quality bar
+        // as `rescue_missed_tone` so OOV English words are never falsely rescued.
+        if del_syls.len() >= 2 {
+            if eng.is_known_english(word) {
+                return None;
+            }
+            let cand = eng.convert(&del_syls, 1).into_iter().next()?;
+            if cand.segments.is_empty() || cand.segments.iter().any(|s| s.unk) {
+                return None;
+            }
+            let single_multi = cand.segments.len() == 1 && cand.segments[0].end == del_syls.len();
+            let avg = cand.score / del_syls.len() as f64;
+            let collapsed_non_alpha = collapsed_word.bytes().any(|b| !b.is_ascii_alphabetic());
+            let ok = user_prefers_zh
+                || (single_multi && avg > -12.5)
+                || (collapsed_non_alpha && avg > -10.5)
+                || (on_tone_key && !collapsed_non_alpha && crate::english::char_lm_score(&collapsed_word) < -3.5 && avg > -10.5);
+            if !ok {
+                return None;
+            }
+        }
+
+        let keep_whole = format!("{word}{c}");
+        let keep_syls = parse_stream(&keys_to_bopomofo(&keep_whole), 0);
+        let (prefix_syls, after_number, ctx) = self.syl_run_context(i);
+        if !eng.prefer_collapsed(&prefix_syls, &keep_syls, &del_syls, after_number, &ctx) {
+            // Also handle an accidental adjacent-key insertion when duplicate-collapse did not win
+            // (or no duplicate existed — handled below).
+        } else {
+            return Some(DuplicateResolution::Replace(del_parts));
+        }
+
+        // If whole-sentence LM preferred keeping a 2-char missed-tone word like `意義` (`uu4`) or
+        // `事實` (`gg6`), rescue it here because `rescue_missed_tone` skips all-identical runs.
+        if on_tone_key
+            && word.bytes().all(|b| b == word.as_bytes()[0])
+            && keep_syls.len() == 2
+            && keep_syls.iter().all(|&s| eng.is_valid_syllable(s))
+        {
+            let keep_parts = split_syllable_keys(&keep_whole);
+            if keep_parts.len() == 2 && keep_parts.last().is_some_and(|last| real_syllable(eng, last)) {
+                if let Some(cand) = eng.convert(&keep_syls, 1).into_iter().next() {
+                    if cand.segments.len() == 1 && !cand.segments[0].unk && cand.score / 2.0 > -10.5 {
+                        return Some(DuplicateResolution::Replace(keep_parts));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Resolve an extra adjacent-key insertion in an active `Item::Eng(word)` when terminated by
+    /// tone key or Space `c` (e.g. `sdu3` -> `su3`, `qa/6` -> `q/6`, `uji3` -> `ji3`).
+    fn resolve_adjacent_extra_key(&self, eng: &Engine, i: usize, word: &str, c: char, on_tone_key: bool) -> Option<DuplicateResolution> {
+        let known_en = if on_tone_key {
+            eng.is_common_english(word, 2)
+        } else {
+            eng.is_known_english(word)
+        };
+        if word.len() < 2
+            || is_number_word(word)
+            || word.chars().any(|ch| ch.is_ascii_uppercase())
+            || !is_bopomofo_keys(word)
+            || known_en
+            || eng.is_english_plus_digits(word)
+            || eng.mixed_pref(word) == Some(true)
+        {
+            return None;
+        }
+        if !on_tone_key {
+            let has_non_alpha = word.bytes().any(|b| !b.is_ascii_alphabetic());
+            if eng.mixed_pref(word) != Some(false) && !has_non_alpha && crate::english::looks_like_english_oov(word) {
+                return None;
+            }
+            if word.chars().take_while(|ch| ch.is_ascii_digit()).count() >= 2 {
+                return None;
+            }
+        }
+
+        // Strong known-English prefix + adjacent-key extra Chinese suffix (e.g. `hellouji3` -> `hello我`).
+        for (at, _) in word.char_indices().rev() {
+            if at < 3 || !(eng.is_common_english(&word[..at], 4) || eng.is_english_plus_digits(&word[..at])) {
+                continue;
+            }
+            let suffix = &word[at..];
+            if suffix.len() > 5 {
+                continue;
+            }
+            let keep_syls = parse_stream(&keys_to_bopomofo(&format!("{suffix}{c}")), 0);
+            let keep_all_valid = keep_syls.iter().all(|&s| eng.is_valid_syllable(s));
+            for cand in drop_one_adjacent_key_candidates(suffix) {
+                if !on_tone_key && cand.len() < 2 {
+                    continue;
+                }
+                let cand_keys = format!("{cand}{c}");
+                if !real_syllable(eng, &cand_keys) {
+                    continue;
+                }
+                if !keep_all_valid || eng.prefer_collapsed(&[], &keep_syls, &[item_syllable(&cand_keys)], false, &crate::engine::Context::bos()) {
+                    return Some(DuplicateResolution::Split(at, cand_keys));
+                }
+            }
+        }
+
+        if word.len() > 5 {
+            return None;
+        }
+        let keep_whole = format!("{word}{c}");
+        let keep_syls = parse_stream(&keys_to_bopomofo(&keep_whole), 0);
+        let keep_all_valid = keep_syls.iter().all(|&s| eng.is_valid_syllable(s));
+        let (prefix_syls, after_number, ctx) = self.syl_run_context(i);
+        // Protect real multi-syllable missed-tone phrases unless keep has an invalid syllable.
+        let keep_has_merged_word = keep_all_valid
+            && eng
+                .convert_best_in_context(&[prefix_syls.as_slice(), keep_syls.as_slice()].concat(), &[], after_number, &ctx)
+                .is_some_and(|cand| {
+                    cand.segments
+                        .iter()
+                        .any(|s| s.end - s.start >= 2 && s.start <= prefix_syls.len() && s.end > prefix_syls.len())
+                });
+        if keep_has_merged_word {
+            return None;
+        }
+
+        for cand in drop_one_adjacent_key_candidates(word) {
+            if !on_tone_key && cand.len() < 2 {
+                continue;
+            }
+            let cand_keys = format!("{cand}{c}");
+            if !real_syllable(eng, &cand_keys) {
+                continue;
+            }
+            let del_syl = item_syllable(&cand_keys);
+            if !keep_all_valid || eng.prefer_collapsed(&prefix_syls, &keep_syls, &[del_syl], after_number, &ctx) {
+                return Some(DuplicateResolution::Replace(vec![cand_keys]));
+            }
+        }
+        None
+    }
+
     /// True when the item immediately before the cursor is a space-terminated alphabetic English
     /// word (D2 continuous English: `sign up `, `oh no `, `hello i `, `open ai `, `new ui `).
     fn after_english_space(&self) -> bool {
@@ -2485,6 +2845,22 @@ impl Session {
         self.items.insert(i + 1, Item::Syl(format!("{} ", &w[at..])));
         self.cursor = i + 2;
         self.eng_item = None;
+    }
+
+    /// Replace `Item::Eng` at `i` with resolved Chinese syllable(s) or split English + Chinese.
+    fn apply_extra_resolution(&mut self, i: usize, word: &str, res: DuplicateResolution) {
+        match res {
+            DuplicateResolution::Replace(parts) => {
+                self.replace_eng_with_syllables(i, parts);
+            }
+            DuplicateResolution::Split(at, keys) => {
+                self.eng_item = None;
+                self.items[i] = Item::Eng(word[..at].to_string());
+                self.pins_insert(self.cursor);
+                self.items.insert(self.cursor, Item::Syl(keys));
+                self.cursor += 1;
+            }
+        }
     }
 
     /// Replace English item `i` with a sequence of Bopomofo syllables (B1 missed-tone rescue).
@@ -2542,6 +2918,20 @@ impl Session {
                 let strong_prefix = split
                     .as_ref()
                     .is_some_and(|(at, word, _)| *at > 0 && is_strong_english_prefix(eng, &word[..*at]));
+                let lex_strong_prefix = split.as_ref().is_some_and(|(at, word, _)| {
+                    *at > 0 && (eng.is_common_english(&word[..*at], 4) || eng.is_english_plus_digits(&word[..*at]))
+                });
+                if self.opts.mixed_english && !lex_strong_prefix {
+                    if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
+                        if let Some(res) = self
+                            .resolve_duplicate_keys(eng, i, &t, c, true)
+                            .or_else(|| self.resolve_adjacent_extra_key(eng, i, &t, c, true))
+                        {
+                            self.apply_extra_resolution(i, &t, res);
+                            return Some(true);
+                        }
+                    }
+                }
                 if self.opts.mixed_english && !strong_prefix {
                     if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
                         if let Some(parts) = rescue_missed_tone(eng, &t, c, true) {
@@ -2594,6 +2984,18 @@ impl Session {
                         if !is_number_word(&t) {
                             let split_at = first_tone_split(eng, &t, 2, true);
                             let strong_prefix = split_at.is_some_and(|at| is_strong_english_prefix(eng, &t[..at]));
+                            let lex_strong_prefix = split_at.is_some_and(|at| {
+                                eng.is_common_english(&t[..at], 4) || eng.is_english_plus_digits(&t[..at])
+                            });
+                            if !lex_strong_prefix {
+                                if let Some(res) = self
+                                    .resolve_duplicate_keys(eng, i, &t, ' ', false)
+                                    .or_else(|| self.resolve_adjacent_extra_key(eng, i, &t, ' ', false))
+                                {
+                                    self.apply_extra_resolution(i, &t, res);
+                                    return Some(true);
+                                }
+                            }
                             if !strong_prefix {
                                 if let Some(parts) = rescue_missed_tone(eng, &t, ' ', false) {
                                     self.replace_eng_with_syllables(i, parts);
@@ -3365,6 +3767,17 @@ impl Session {
                 (len, text, s)
             })
             .collect();
+        if !seg.unk && !seg.syls.is_empty() && !raw.iter().any(|(len, _, _)| *len == cur_len) {
+            for (slen, text, score) in eng.word_candidates(&seg.syls, 0, &here) {
+                if let Some(&syl_end) = seg.syl_ends.get(slen.saturating_sub(1)) {
+                    let tlen = (run.first + syl_end).saturating_sub(run.first + seg.start);
+                    if tlen > 0 {
+                        let s = score + eng.pick_bonus(&text);
+                        raw.push((tlen, text, s));
+                    }
+                }
+            }
+        }
         // Current token span first, then longer spans, then shorter spans (allowing cross-boundary
         // re-segmentation such as picking `是` on `說` to yield `是我`); best score first within each.
         raw.sort_by(|a, b| {

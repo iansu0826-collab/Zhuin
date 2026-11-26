@@ -359,3 +359,107 @@ fn toneless_off_keeps_default_behavior() {
     type_str(&mut s, &mut eng, "sucl");
     assert_eq!(s.preedit(), "sucl");
 }
+
+#[test]
+fn toneless_extra_keys_recover_duplicate_and_adjacent_typos() {
+    let mut lex = Lexicon::new();
+    let entries: &[(&str, &str, f64)] = &[
+        ("你", "ㄋㄧˇ", 3000.0),
+        ("好", "ㄏㄠˇ", 3000.0),
+        ("你好", "ㄋㄧˇ ㄏㄠˇ", 5000.0),
+        ("我", "ㄨㄛˇ", 8000.0),
+        ("抹", "ㄇㄛˇ", 50.0),
+        ("倭", "ㄨㄛ", 10.0),
+        ("的", "˙ㄉㄜ", 9000.0),
+        ("我的", "ㄨㄛˇ ˙ㄉㄜ", 4000.0),
+        ("朋", "ㄆㄥˊ", 500.0),
+        ("友", "ㄧㄡˇ", 500.0),
+        ("朋友", "ㄆㄥˊ ㄧㄡˇ", 5000.0),
+        ("無", "ㄨˊ", 500.0),
+        ("無我", "ㄨˊ ㄨㄛˇ", 20.0),
+        ("一", "ㄧ", 4000.0),
+        ("以", "ㄧˇ", 2000.0),
+        ("樣", "ㄧㄤˋ", 2000.0),
+        ("一樣", "ㄧˊ ㄧㄤˋ", 5000.0),
+        ("意", "ㄧˋ", 2000.0),
+        ("義", "ㄧˋ", 1500.0),
+        ("意義", "ㄧˋ ㄧˋ", 4000.0),
+        ("有", "ㄧㄡˇ", 5000.0),
+        ("已有", "ㄧˇ ㄧㄡˇ", 800.0),
+        ("資", "ㄗ", 1000.0),
+        ("依", "ㄧ", 1000.0),
+    ];
+    for &(w, r, c) in entries {
+        lex.add(w, parse_reading(r), c);
+    }
+    lex.finalize();
+    let mut b = LmBuilder::new();
+    let corpus: &[(&[&str], f64)] = &[
+        (&["你好", "我的", "朋友"], 300.0),
+        (&["你好", "我", "的", "朋友"], 200.0),
+        (&["一樣"], 200.0),
+        (&["意義"], 200.0),
+    ];
+    for &(sent, n) in corpus {
+        let ids: Vec<u32> = sent.iter().filter_map(|w| lex.word_id(w)).collect();
+        for _ in 0..(n as usize) {
+            b.add_clause(&ids);
+        }
+    }
+    let lm = b.build(&lex, Default::default());
+    let mut eng = Engine::new(lex, lm);
+
+    // 1. Duplicate keys in toneless mode (both untoned and with optional tones)
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "sucljji2kq/uu."), "你好我的朋友");
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "su3cl3jji372kq/6uu.3"), "你好我的朋友");
+
+    // 2. Intra-syllable duplicate and adjacent-key extra keystrokes
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "suucll"), "你好");
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "sducl"), "你好");
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "qa/u."), "朋友");
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "sucluji2kq/yu."), "你好我的朋友");
+
+    // 3. Legitimate doubled-symbol words and live trailing consonant prefix stay intact
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "uu;"), "一樣");
+
+    let mut s = toneless_session();
+    assert_eq!(type_and_commit(&mut s, &mut eng, "uu"), "意義");
+
+    let mut s = toneless_session();
+    type_str(&mut s, &mut eng, "suclq");
+    assert_eq!(s.preedit(), "你好ㄆ");
+
+    // 4. Cursor navigation, candidate list, mid-sentence Backspace, and raw Bopomofo ↑ work cleanly
+    let mut s = toneless_session();
+    type_str(&mut s, &mut eng, "sucljji2kq/uu.");
+    assert_eq!(s.preedit(), "你好我的朋友");
+    // Move cursor onto `我` (index 2 of 6 chars: 朋=4, 的=3, 我=2) and open candidates
+    for _ in 0..4 {
+        s.handle_key(&mut eng, Key::Left, false);
+    }
+    assert_eq!(s.cursor_utf16(), 2);
+    s.handle_key(&mut eng, Key::Down, false);
+    assert!(s.is_choosing());
+    assert!(s.page_candidates().iter().any(|(_, t)| t == "我"));
+    s.handle_key(&mut eng, Key::Esc, false);
+    // Backspace after moving past `我` deletes all 3 tokens (`j`, `j`, `i`) of `我`
+    s.handle_key(&mut eng, Key::Right, false);
+    s.handle_key(&mut eng, Key::Backspace, false);
+    assert_eq!(s.preedit(), "你好的朋友");
+
+    let mut s_raw = toneless_session();
+    type_str(&mut s_raw, &mut eng, "sucljji");
+    s_raw.handle_key(&mut eng, Key::Up, false);
+    assert_eq!(s_raw.take_commit(), "ㄋㄧㄏㄠㄨㄨㄛ");
+}

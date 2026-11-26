@@ -2146,3 +2146,103 @@ fn idle_space_is_full_width_in_full_width_mode() {
     typ(&mut s, &mut e, "w8 ");
     assert_eq!(s.preedit(), "他");
 }
+
+#[test]
+fn duplicate_bopomofo_keys_collapse_without_breaking_english_or_missed_tone_words() {
+    // Rich enough local model covering 你好我的朋友, 意義, 事實, and distractor single chars.
+    let lexicon = "\
+你\tㄋㄧˇ\t3000
+好\tㄏㄠˇ\t3000
+你好\tㄋㄧˇ ㄏㄠˇ\t5000
+我\tㄨㄛˇ\t8000
+的\t˙ㄉㄜ\t9000
+我的\tㄨㄛˇ ˙ㄉㄜ\t4000
+朋\tㄆㄥˊ\t500
+友\tㄧㄡˇ\t500
+朋友\tㄆㄥˊ ㄧㄡˇ\t5000
+無\tㄨˊ\t500
+無\tㄨ\t100
+無我\tㄨˊ ㄨㄛˇ\t20
+一\tㄧ\t4000
+以\tㄧˇ\t2000
+已有\tㄧˇ ㄧㄡˇ\t800
+有\tㄧㄡˇ\t5000
+意\tㄧˋ\t2000
+義\tㄧˋ\t1500
+意義\tㄧˋ ㄧˋ\t4000
+是\tㄕˋ\t9000
+事\tㄕˋ\t3000
+實\tㄕˊ\t2000
+事實\tㄕˋ ㄕˊ\t4000
+這\tㄓㄜˋ\t5000
+得\tㄉㄜ\t500
+沒\tㄇㄟˊ\t4000
+沒有\tㄇㄟˊ ㄧㄡˇ\t5000
+的\tㄉㄜ˙\t9000
+";
+    let corpus = "\
+你好 我 的 朋友
+你好 我的 朋友
+這 沒有 意義
+事實 是 這樣
+已有 結果
+";
+    let mut lex = Lexicon::new();
+    lex.load_tsv(lexicon.as_bytes()).unwrap();
+    let lm = train::train(&mut lex, corpus.as_bytes()).unwrap();
+    let mut e = Engine::new(lex, lm);
+
+    let commit = |s: &mut Session, e: &mut Engine, keys: &str| {
+        s.reset();
+        typ(s, e, keys);
+        s.handle_key(e, Key::Enter, false);
+        s.take_commit()
+    };
+
+    let mut s = Session::new();
+    // 1. Prompt example with duplicate ㄨ (jj) and duplicate ㄧ (uu): ㄋㄧˇㄏㄠˇㄨㄨㄛˇ˙ㄉㄜㄆㄥˊㄧㄧㄡˇ
+    assert_eq!(commit(&mut s, &mut e, "su3cl3jji372kq/6uu.3"), "你好我的朋友");
+    assert_eq!(commit(&mut s, &mut e, "su3cl3jji372k q/6uu.3"), "你好我的朋友");
+    assert_eq!(commit(&mut s, &mut e, "su3cl3jji32k7q/6uu.3"), "你好我的朋友");
+
+    // 2. Duplicate initial / medial / final / invalid single initial (qq/6 = ㄆㄆㄥˊ)
+    assert_eq!(commit(&mut s, &mut e, "suu3cll3"), "你好");
+    assert_eq!(commit(&mut s, &mut e, "ssu3ccl3"), "你好");
+    assert_eq!(commit(&mut s, &mut e, "qq/6uu.3"), "朋友");
+    assert_eq!(commit(&mut s, &mut e, "sucll3"), "你好");
+    assert_eq!(commit(&mut s, &mut e, "su3cl3jji322k7qq/6uu.3"), "你好我的朋友");
+
+    // 3. Same behaviour with mixed_english turned off
+    s.set_options(Options { mixed_english: false, ..Options::default() });
+    assert_eq!(commit(&mut s, &mut e, "su3cl3jji372k q/6uu.3"), "你好我的朋友");
+    assert_eq!(commit(&mut s, &mut e, "suu3cll3"), "你好");
+    assert_eq!(commit(&mut s, &mut e, "qq/6uu.3"), "朋友");
+    assert_eq!(commit(&mut s, &mut e, "uu4"), "意義");
+    assert_eq!(commit(&mut s, &mut e, "gg6"), "事實");
+
+    // 4. Mixed English + English double-letter words, numbers, and direct Bopomofo ↑ stay intact
+    s.set_options(Options::default());
+    assert_eq!(commit(&mut s, &mut e, "hellojji3"), "hello我");
+    assert_eq!(commit(&mut s, &mut e, "good "), "good ");
+    assert_eq!(commit(&mut s, &mut e, "cool "), "cool ");
+    assert_eq!(commit(&mut s, &mut e, "ollama "), "ollama ");
+    assert_eq!(commit(&mut s, &mut e, "vllm "), "vllm ");
+    assert_eq!(commit(&mut s, &mut e, "100"), "100");
+    assert_eq!(commit(&mut s, &mut e, "722k "), "722k ");
+    assert_eq!(commit(&mut s, &mut e, "22k7"), "的");
+    // Genuine missed-tone 2-char words are preserved
+    assert_eq!(commit(&mut s, &mut e, "uu4"), "意義");
+    assert_eq!(commit(&mut s, &mut e, "gg6"), "事實");
+    assert_eq!(commit(&mut s, &mut e, "5k4ao6u.3uu4"), "這沒有意義");
+    // 5. Phase 2: adjacent different-key extra keystrokes in normal mode
+    assert_eq!(commit(&mut s, &mut e, "sdu3cl3"), "你好");
+    assert_eq!(commit(&mut s, &mut e, "qa/6uu.3"), "朋友");
+    assert_eq!(commit(&mut s, &mut e, "su3cl3uji372kq/6yu.3"), "你好我的朋友");
+    assert_eq!(commit(&mut s, &mut e, "hellouji3"), "hello我");
+
+    // Direct Bopomofo commit (↑) preserves doubled keys without tone
+    s.reset();
+    typ(&mut s, &mut e, "cc");
+    s.handle_key(&mut e, Key::Up, false);
+    assert_eq!(s.take_commit(), "ㄏㄏ");
+}
