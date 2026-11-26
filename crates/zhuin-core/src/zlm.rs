@@ -170,6 +170,8 @@ pub struct ZlmScorer {
     rope_cos: Vec<f32>,
     rope_sin: Vec<f32>,
     vocab: HashMap<char, u16>,
+    /// Reverse lookup `token_id -> single char` (for neural next-character/next-word decoding).
+    id_to_char: Vec<Option<char>>,
     /// Use fast AVX2 `int8 × int8` dynamic activation quantization when available.
     pub fast_int8: bool,
     scratch: Mutex<Scratch>,
@@ -217,9 +219,10 @@ fn take_qmat(data: &[u8], off: &mut usize, rows: usize, cols: usize) -> Result<Q
     Ok(QMat { offset: w_start, rows, cols, scales })
 }
 
-fn load_vocab_tsv(path: &Path, vocab_size: usize) -> Result<HashMap<char, u16>, String> {
+fn load_vocab_tsv(path: &Path, vocab_size: usize) -> Result<(HashMap<char, u16>, Vec<Option<char>>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
     let mut vocab = HashMap::with_capacity(vocab_size);
+    let mut id_to_char = vec![None; vocab_size];
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.is_empty() || line.starts_with('#') {
@@ -234,12 +237,17 @@ fn load_vocab_tsv(path: &Path, vocab_size: usize) -> Result<HashMap<char, u16>, 
         let mut cs = tok.chars();
         if let (Some(c), None) = (cs.next(), cs.next()) {
             vocab.entry(c).or_insert(id as u16);
+            id_to_char[id] = Some(c);
         }
     }
     if vocab.is_empty() {
         return Err(format!("vocab file {} contained no single-character entries", path.display()));
     }
-    Ok(vocab)
+    Ok((vocab, id_to_char))
+}
+
+fn is_han_char(c: char) -> bool {
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
 }
 
 impl ZlmScorer {
@@ -323,7 +331,7 @@ impl ZlmScorer {
             }
         }
 
-        let vocab = load_vocab_tsv(vocab_path, vocab_size)?;
+        let (vocab, id_to_char) = load_vocab_tsv(vocab_path, vocab_size)?;
         let scratch = Mutex::new(Scratch::new(&cfg));
         // AVX2 i8×i8 matches or beats exact f32×i8 on all forum & regression sets while cutting
         // incremental typing latency to ~4 ms p50; set ZHUIN_ZLM_FAST_INT8=0 for exact f32×i8.
@@ -337,6 +345,7 @@ impl ZlmScorer {
             rope_cos,
             rope_sin,
             vocab,
+            id_to_char,
             fast_int8,
             scratch,
         })
@@ -381,6 +390,44 @@ impl ZlmScorer {
         ids
     }
 
+    /// Encode candidate body characters `[c_1, ..., c_L]` without `[BOS]`.
+    fn encode_body(&self, text: &str, cap: usize) -> Vec<u16> {
+        let mut ids = Vec::with_capacity(text.chars().count().min(cap));
+        for c in text.chars() {
+            if ids.len() >= cap {
+                break;
+            }
+            let c = if c == '臺' { '台' } else { c };
+            ids.push(*self.vocab.get(&c).unwrap_or(&self.cfg.unk_id));
+        }
+        ids
+    }
+
+    /// Encode preceding document context (current paragraph after last newline) without `[BOS]`,
+    /// skipping whitespace and collapsing consecutive `[UNK]` tokens (e.g. embedded English words).
+    pub fn encode_prefix(&self, prefix: &str) -> Vec<u16> {
+        let para = prefix.rsplit(['\n', '\r']).next().unwrap_or("");
+        let mut ids = Vec::with_capacity(para.chars().count().min(self.cfg.max_seq_len));
+        let mut last_unk = false;
+        for c in para.chars() {
+            if c.is_whitespace() {
+                continue;
+            }
+            let c = if c == '臺' { '台' } else { c };
+            let id = *self.vocab.get(&c).unwrap_or(&self.cfg.unk_id);
+            if id == self.cfg.unk_id {
+                if last_unk {
+                    continue;
+                }
+                last_unk = true;
+            } else {
+                last_unk = false;
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
     /// Score a single encoded token sequence (convenience wrapper).
     pub fn score_ids(&self, ids: &[u16]) -> f64 {
         let mut s = self.scratch.lock().unwrap();
@@ -392,32 +439,150 @@ impl ZlmScorer {
         if texts.is_empty() {
             return Vec::new();
         }
-        let encoded: Vec<Vec<u16>> = texts.iter().map(|t| self.encode(t)).collect();
-        let slices: Vec<&[u16]> = encoded.iter().map(Vec::as_slice).collect();
+        let body_cap = self.cfg.max_seq_len.saturating_sub(1);
+        let bodies: Vec<Vec<u16>> = texts.iter().map(|t| self.encode_body(t, body_cap)).collect();
+        let slices: Vec<&[u16]> = bodies.iter().map(Vec::as_slice).collect();
         let mut s = self.scratch.lock().unwrap();
-        self.score_batch_locked(&slices, &mut s)
+        self.score_batch_with_prefix_locked(&[], &slices, &mut s)
+    }
+
+    /// Score a batch of candidates conditioned on preceding document text (`prefix`), returning
+    /// exact conditional `log P(text | BOS, prefix)` with zero `lm_head` work on the prefix and
+    /// full cross-keystroke KV-cache reuse across the 64-token context window.
+    pub fn score_texts_with_prefix(&self, prefix: &str, texts: &[&str]) -> Vec<f64> {
+        if texts.is_empty() {
+            return Vec::new();
+        }
+        let prefix_all = self.encode_prefix(prefix);
+        if prefix_all.is_empty() {
+            return self.score_texts(texts);
+        }
+        let body_cap = self.cfg.max_seq_len.saturating_sub(1);
+        let bodies: Vec<Vec<u16>> = texts.iter().map(|t| self.encode_body(t, body_cap)).collect();
+        let max_cand = bodies.iter().map(|b| b.len()).max().unwrap_or(0);
+        // Keep up to `max_seq_len - 16` (= 48) prefix tokens stable while clauses are <= 15 chars
+        // so the entire prefix hits the KV cache on every keystroke; smoothly trim for longer clauses.
+        let stable_cap = self.cfg.max_seq_len.saturating_sub(16).max(1);
+        let avail = self.cfg.max_seq_len.saturating_sub(1 + max_cand);
+        let prefix_cap = avail.min(stable_cap);
+        let prefix_slice = if prefix_all.len() > prefix_cap {
+            &prefix_all[prefix_all.len() - prefix_cap..]
+        } else {
+            &prefix_all[..]
+        };
+        let slices: Vec<&[u16]> = bodies.iter().map(Vec::as_slice).collect();
+        let mut s = self.scratch.lock().unwrap();
+        self.score_batch_with_prefix_locked(prefix_slice, &slices, &mut s)
+    }
+
+    /// Predict the top-`top_k` most likely next Han characters `(char, log_prob)` directly after
+    /// `prefix`, reusing the incremental KV cache when `prefix` matches the cached state.
+    pub fn next_chars(&self, prefix: &str, top_k: usize) -> Vec<(char, f64)> {
+        if top_k == 0 {
+            return Vec::new();
+        }
+        let prefix_all = self.encode_prefix(prefix);
+        if prefix_all.is_empty() {
+            return Vec::new();
+        }
+        let cap = self.cfg.max_seq_len.saturating_sub(1);
+        let prefix_slice = if prefix_all.len() > cap {
+            &prefix_all[prefix_all.len() - cap..]
+        } else {
+            &prefix_all[..]
+        };
+        let mut guard = self.scratch.lock().unwrap();
+        let s: &mut Scratch = &mut *guard;
+        let total = 1 + prefix_slice.len();
+        s.ensure_cap(total, &self.cfg);
+        self.prefill_stem_locked(prefix_slice, true, s);
+
+        let pos = prefix_slice.len();
+        let d = self.cfg.d_model;
+        let h_off = pos * d;
+        s.xn.copy_from_slice(&s.norm_h[h_off..h_off + d]);
+        self.qlinear(&self.tok_emb, &s.xn, &mut s.logits, &mut s.xq_abs, &mut s.xq_sign);
+
+        let mut max_v = f32::NEG_INFINITY;
+        for &v in &s.logits {
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        let mut sum_exp = 0.0f64;
+        for &v in &s.logits {
+            sum_exp += ((v - max_v) as f64).exp();
+        }
+        let lse = max_v as f64 + sum_exp.ln();
+
+        let mut best: Vec<(char, f64)> = Vec::with_capacity(top_k + 1);
+        for (id, &logit) in s.logits.iter().enumerate() {
+            let Some(ch) = self.id_to_char[id] else { continue };
+            if !is_han_char(ch) {
+                continue;
+            }
+            let lp = logit as f64 - lse;
+            if best.len() < top_k || lp > best[best.len() - 1].1 {
+                let ins = best.partition_point(|&(_, v)| v > lp);
+                best.insert(ins, (ch, lp));
+                if best.len() > top_k {
+                    best.pop();
+                }
+            }
+        }
+        best
+    }
+
+    /// Prefill `[BOS, prefix[0], ...]` into the KV cache without running `lm_head`.
+    /// When `include_last` is true, also runs the final prefix token (`pos = prefix.len()`).
+    fn prefill_stem_locked(&self, prefix: &[u16], include_last: bool, s: &mut Scratch) {
+        let stop = if include_last { prefix.len() + 1 } else { prefix.len() };
+        for pos in 0..stop {
+            let tok = if pos == 0 { self.cfg.bos_id } else { prefix[pos - 1] };
+            let hit = pos < s.cached_ids.len() && s.cached_ids[pos] == tok;
+            if !hit {
+                s.cached_ids.truncate(pos);
+                s.cached_step_lp.truncate(pos.saturating_sub(1));
+                debug_assert_eq!(s.cached_ids.len(), pos);
+                self.forward_step(tok, pos, s);
+                s.cached_ids.push(tok);
+                if pos > 0 {
+                    // Sentinel: `lm_head` was intentionally skipped for this prefix position.
+                    s.cached_step_lp.push(f32::NAN);
+                }
+            }
+        }
     }
 
     fn score_batch_locked(&self, seqs: &[&[u16]], s: &mut Scratch) -> Vec<f64> {
-        let mut out = vec![0.0f64; seqs.len()];
-        let max_len = seqs.iter().map(|q| q.len()).max().unwrap_or(0);
-        if max_len < 2 {
+        let bodies: Vec<&[u16]> = seqs.iter().map(|q| if q.len() > 1 { &q[1..] } else { &[] }).collect();
+        self.score_batch_with_prefix_locked(&[], &bodies, s)
+    }
+
+    fn score_batch_with_prefix_locked(&self, prefix: &[u16], bodies: &[&[u16]], s: &mut Scratch) -> Vec<f64> {
+        let mut out = vec![0.0f64; bodies.len()];
+        let max_body = bodies.iter().map(|q| q.len()).max().unwrap_or(0);
+        if max_body == 0 {
             return out;
         }
+        let max_len = 1 + prefix.len() + max_body;
         s.ensure_cap(max_len, &self.cfg);
 
-        // Build a compact prefix tree over all sequences (all start with `bos_id`).
+        // Prefill `[BOS, prefix[0..prefix.len()-1]]` with zero `lm_head` evaluations.
+        self.prefill_stem_locked(prefix, false, s);
+
+        // Build a compact prefix tree over all candidate bodies rooted after `prefix`.
         struct TrieNode {
             children: Vec<(u16, usize)>,
             ends: Vec<usize>,
         }
         let mut nodes = vec![TrieNode { children: Vec::new(), ends: Vec::new() }];
-        for (si, seq) in seqs.iter().enumerate() {
-            if seq.len() < 2 {
+        for (si, body) in bodies.iter().enumerate() {
+            if body.is_empty() {
                 continue;
             }
             let mut cur = 0usize;
-            for &tok in &seq[1..] {
+            for &tok in *body {
                 if let Some(&(_, next)) = nodes[cur].children.iter().find(|&&(t, _)| t == tok) {
                     cur = next;
                 } else {
@@ -460,15 +625,20 @@ impl ZlmScorer {
                 if pos > 0 {
                     s.cached_step_lp.push(incoming_lp);
                 }
+            } else if pos > 0 && incoming_lp.is_finite() && !s.cached_step_lp[pos - 1].is_finite() {
+                // Backfill previously skipped prefix `step_lp` now that we have its exact value.
+                s.cached_step_lp[pos - 1] = incoming_lp;
             }
 
-            // Fast path: single child matching the cached next token -> zero Transformer, zero lm_head!
+            // Fast path: single child matching the cached next token with valid cached `step_lp`.
             if nodes[u].children.len() == 1 {
                 let (ctok, child) = nodes[u].children[0];
                 if pos + 1 < s.cached_ids.len() && s.cached_ids[pos + 1] == ctok {
                     let step_lp = s.cached_step_lp[pos];
-                    dfs(model, nodes, child, pos + 1, ctok, acc_lp + step_lp as f64, step_lp, s, out);
-                    return;
+                    if step_lp.is_finite() {
+                        dfs(model, nodes, child, pos + 1, ctok, acc_lp + step_lp as f64, step_lp, s, out);
+                        return;
+                    }
                 }
             }
 
@@ -518,7 +688,9 @@ impl ZlmScorer {
             }
         }
 
-        dfs(self, &nodes, 0, 0, self.cfg.bos_id, 0.0, 0.0, s, &mut out);
+        let root_pos = prefix.len();
+        let root_tok = if prefix.is_empty() { self.cfg.bos_id } else { prefix[prefix.len() - 1] };
+        dfs(self, &nodes, 0, root_pos, root_tok, 0.0, f32::NAN, s, &mut out);
         out
     }
 
@@ -646,6 +818,14 @@ impl ZlmScorer {
 impl Rescore for ZlmScorer {
     fn logprob(&self, texts: &[&str]) -> Option<Vec<f64>> {
         Some(self.score_texts(texts))
+    }
+
+    fn logprob_with_prefix(&self, prefix: &str, texts: &[&str]) -> Option<Vec<f64>> {
+        Some(self.score_texts_with_prefix(prefix, texts))
+    }
+
+    fn next_chars(&self, prefix: &str, top_k: usize) -> Option<Vec<(char, f64)>> {
+        Some(ZlmScorer::next_chars(self, prefix, top_k))
     }
 }
 
@@ -1006,6 +1186,61 @@ mod tests {
         for (a, b) in gt2.iter().zip(&fg2) {
             assert!((a - b).abs() < 0.05, "fast_int8 drift too large: {a} vs {b}");
         }
+
+        // Prefix-conditioned scoring must exactly equal `log P(prefix + cand) - log P(prefix)`
+        // across growing, identical, shrinking (`P_old > P`), and empty prefixes.
+        let mut exact = ZlmScorer::load_dir(&dir).unwrap();
+        exact.fast_int8 = false;
+        let cold_cond = |prefix: &str, cands: &[&str]| -> Vec<f64> {
+            exact.clear_kv_cache();
+            let p_ids = exact.encode(prefix);
+            let p_lp = if p_ids.len() >= 2 { exact.score_ids(&p_ids) } else { 0.0 };
+            cands
+                .iter()
+                .map(|c| {
+                    exact.clear_kv_cache();
+                    let full = format!("{prefix}{c}");
+                    let f_ids = exact.encode(&full);
+                    exact.score_ids(&f_ids) - p_lp
+                })
+                .collect()
+        };
+        let p_long = "台北我們今天";
+        let p_short = "台北";
+        let cands_a = ["天氣", "添氣", "天好"];
+        let cands_b = ["天氣很好", "天氣狠好", "天氣很號"];
+        let gt_long_a = cold_cond(p_long, &cands_a);
+        let gt_long_b = cold_cond(p_long, &cands_b);
+        let gt_short_a = cold_cond(p_short, &cands_a);
+        let gt_empty_a = cold_cond("", &cands_a);
+
+        // Run sequentially WITH KV cache active: long -> incremental long -> shrink to short -> empty
+        exact.clear_kv_cache();
+        let got_long_a = exact.score_texts_with_prefix(p_long, &cands_a);
+        let got_long_b = exact.score_texts_with_prefix(p_long, &cands_b);
+        let got_short_a = exact.score_texts_with_prefix(p_short, &cands_a);
+        let got_empty_a = exact.score_texts_with_prefix("", &cands_a);
+
+        for (tag, gt, got) in [
+            ("long_a", &gt_long_a, &got_long_a),
+            ("long_b", &gt_long_b, &got_long_b),
+            ("short_a", &gt_short_a, &got_short_a),
+            ("empty_a", &gt_empty_a, &got_empty_a),
+        ] {
+            for (a, b) in gt.iter().zip(got) {
+                assert!((a - b).abs() < 1e-4, "{tag} prefix-cond mismatch: {a} vs {b}");
+            }
+        }
+
+        // next_chars must return sorted Han characters whose log-probs match conditional single-char scores.
+        let top = exact.next_chars(p_long, 5);
+        assert_eq!(top.len(), 5);
+        for w in top.windows(2) {
+            assert!(w[0].1 >= w[1].1, "next_chars not sorted: {:?}", top);
+        }
+        let s0 = top[0].0.to_string();
+        let check = cold_cond(p_long, &[s0.as_str()])[0];
+        assert!((top[0].1 - check).abs() < 1e-4, "next_chars lp mismatch: {} vs {check}", top[0].1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

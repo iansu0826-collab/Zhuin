@@ -105,7 +105,7 @@ class TextService : public ITfTextInputProcessorEx,
   // Password and PIN fields get every key as typed; private fields (IS_PRIVATE) are not learned from.
   enum class Field { Normal, Secure, Private };
   Field CheckField(ITfContext* ctx);
-  bool TextBeforeCaret(ITfContext* ctx, std::wstring* out);  // up to 16 characters; false if unreadable
+  bool TextBeforeCaret(ITfContext* ctx, std::wstring* out);  // up to 64 characters; false if unreadable
   bool StartReconversion(ITfContext* ctx);        // Ctrl+Alt+R: the selection (or last word) back into the composition
   void SetChinese(bool on, bool remember);
 

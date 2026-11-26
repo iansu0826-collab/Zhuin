@@ -282,6 +282,9 @@ pub struct Session {
     /// The last two words before the composition (from the document, or what was just
     /// committed): the context the first words are converted in.
     context: crate::engine::Context,
+    /// Rolling paragraph history (up to 64 chars) before the caret, synced from the document when
+    /// available and appended on commits/associated picks for 64-char neural context & prediction.
+    history: String,
     /// The text put back into the composition by [`Session::reconvert`]: Esc gives it back
     /// unchanged instead of deleting it.
     reconverted: Option<String>,
@@ -788,9 +791,19 @@ impl Session {
     }
 
     /// The text before the cursor in the document (when the program lets us read it): the
-    /// first words typed are converted as its continuation.
+    /// first words typed are converted as its continuation (up to 64 chars for neural reranking).
     pub fn set_context(&mut self, eng: &Engine, text_before: &str) {
-        self.context = eng.context_of(text_before);
+        self.history = crate::engine::trim_neural_prefix(text_before);
+        self.context = eng.context_of(&self.history);
+    }
+
+    fn append_history(&mut self, eng: &Engine, added: &str) {
+        if added.is_empty() {
+            return;
+        }
+        self.history.push_str(added);
+        self.history = crate::engine::trim_neural_prefix(&self.history);
+        self.context = eng.context_of(&self.history);
     }
 
     pub fn options(&self) -> &Options {
@@ -1466,6 +1479,7 @@ impl Session {
         self.assoc = None;
         self.assoc_from = None; // focus moved: no associated phrases
         self.context = crate::engine::Context::bos();
+        self.history.clear();
     }
 
     /// Would [`Session::handle_key`] consume this key right now? (No side effects.)
@@ -1663,13 +1677,14 @@ impl Session {
 
     // ------------------------------------------------------- associated phrases
 
-    /// After a commit (buffer now empty), list the words that usually follow the last word.
+    /// After a commit (buffer now empty), list the words that usually follow the preceding text.
     fn open_assoc_if_due(&mut self, eng: &Engine) {
         let Some(word) = self.assoc_from.take() else { return };
         if !self.opts.assoc || self.is_composing() || self.is_choosing() {
             return;
         }
-        let cands = eng.associations(&word, self.per_page() * 3);
+        let lw = (!word.is_empty()).then_some(word.as_str());
+        let cands = eng.associations_in_context(lw, &self.history, self.per_page() * 3);
         if !cands.is_empty() {
             self.assoc = Some(Assoc { cands, page: 0 });
         }
@@ -1681,6 +1696,7 @@ impl Session {
         eng.record_pick(text);
         let typed = self.shown(text);
         self.commit.push_str(&typed);
+        self.append_history(eng, &typed);
         self.assoc_from = Some(text.clone()); // and offer what follows it
     }
 
@@ -1804,7 +1820,7 @@ impl Session {
                     self.new_user_word = Some(line);
                 }
                 self.sel_anchor = None;
-                self.commit_all(eng);
+                self.commit_all_ex(eng, true);
                 true
             }
             Key::Esc => {
@@ -2230,6 +2246,10 @@ impl Session {
     }
 
     fn commit_all(&mut self, eng: &mut Engine) {
+        self.commit_all_ex(eng, false);
+    }
+
+    fn commit_all_ex(&mut self, eng: &mut Engine, exit_nonempty_pair: bool) {
         self.reconverted = None; // committed: Esc on a later composition must not bring it back
         self.finalize_pending_or_number();
         // A single character chosen from the list becomes the default for that syllable typed alone.
@@ -2253,15 +2273,27 @@ impl Session {
             }
         }
         self.refresh(eng);
-        // Committed inside a bracket pair (「|」): the caret stays between, as while composing.
+        // Committed inside an auto-paired bracket/quote:
+        // - Pressing Enter after typing text inside (`（你好|）`) finishes the pair and places
+        //   the caret AFTER the closing symbol (`（你好）|`).
+        // - An empty pair (`（|）`) or a flush (e.g. Shift to English) keeps the caret inside.
         let inside = (self.auto_close == Some(self.cursor))
             .then(|| match self.items.get(self.cursor) {
                 Some(Item::Punct(c)) => Some(c.clone()),
                 _ => None,
             })
             .flatten()
-            .map(|close| (close, self.preedit().encode_utf16().count().saturating_sub(self.cursor_utf16())));
+            .and_then(|close| {
+                let empty_pair = self.cursor > 0
+                    && matches!(self.items.get(self.cursor - 1), Some(Item::Punct(o)) if closer_for(o) == Some(close.as_str()));
+                if exit_nonempty_pair && !empty_pair {
+                    None
+                } else {
+                    Some((close, self.preedit().encode_utf16().count().saturating_sub(self.cursor_utf16())))
+                }
+            });
         let mut last_word = None;
+        let mut committed_text = String::new();
         if let Some(v) = self.view.take() {
             for run in &v.runs {
                 let words: Vec<&str> = run.best.iter().map(|s| s.text.as_str()).collect();
@@ -2271,17 +2303,23 @@ impl Session {
                     last_word = run.best.last().filter(|s| !s.unk).map(|s| s.text.clone());
                 }
             }
-            self.commit.push_str(&v.text);
+            committed_text = v.text;
+            self.commit.push_str(&committed_text);
         }
         self.reset();
         if let Some((close, back)) = inside.filter(|(_, b)| *b > 0) {
             self.caret_move = -(back as i32);
             self.outside_close = Some(close);
         }
-        // What comes next continues what was just committed (until the document says otherwise).
-        self.context = eng.context_of(&self.commit);
+        // What comes next continues what was just committed (accumulating up to 64 chars of the
+        // current paragraph until the document says otherwise).
+        self.append_history(eng, &committed_text);
         if self.opts.assoc {
-            self.assoc_from = last_word;
+            if last_word.is_some() {
+                self.assoc_from = last_word;
+            } else if eng.use_rerank && eng.rerank.get().is_some() && self.history.ends_with('，') {
+                self.assoc_from = Some(String::new());
+            }
         }
     }
 

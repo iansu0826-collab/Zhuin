@@ -712,13 +712,13 @@ bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
     ITfRange* r = sel.range;
     r->Collapse(ec, TF_ANCHOR_START);
     LONG moved = 0;
-    if (SUCCEEDED(r->ShiftStart(ec, -16, &moved, nullptr))) {
-      wchar_t buf[17] = {};
+    if (SUCCEEDED(r->ShiftStart(ec, -64, &moved, nullptr))) {
+      wchar_t buf[65] = {};
       ULONG n = 0;
       // moved == 0: the caret is at the start, or (IMM32 programs such as the classic Notepad:
       // TSF sees only the composition) the text cannot be read. Either way keep the context
       // the engine has from the last commit.
-      if (moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 16, &n))) {
+      if (moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 64, &n))) {
         out->assign(buf, n);
         ok = true;
       }

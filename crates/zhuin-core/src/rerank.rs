@@ -11,10 +11,27 @@ use std::sync::Mutex;
 
 use crate::engine::Candidate;
 
-/// A language model that scores whole sentences.
+/// A language model that scores whole sentences, optionally conditioned on preceding text.
 pub trait Rescore: Send + Sync {
     /// Natural-log probability of each text; `None` if scoring failed (the order is then kept).
     fn logprob(&self, texts: &[&str]) -> Option<Vec<f64>>;
+
+    /// Conditional natural-log probability `log P(text | prefix)` for each candidate.
+    /// Defaults to unconditional `logprob(texts)` when unsupported.
+    fn logprob_with_prefix(&self, prefix: &str, texts: &[&str]) -> Option<Vec<f64>> {
+        if prefix.is_empty() {
+            self.logprob(texts)
+        } else {
+            self.logprob(texts)
+        }
+    }
+
+    /// Predict the top-`top_k` most likely next Han characters `(char, log_prob)` directly
+    /// following `prefix`. Returns `None` if the scorer does not support next-token decoding.
+    fn next_chars(&self, prefix: &str, top_k: usize) -> Option<Vec<(char, f64)>> {
+        let _ = (prefix, top_k);
+        None
+    }
 }
 
 /// Weight of the neural score next to the n-gram score (tuned offline: 0.3–0.6 all similar).
@@ -27,9 +44,21 @@ pub struct Rerank {
     scorer: Box<dyn Rescore>,
     pub weight: f64,
     pub nbest: usize,
-    /// Scores of texts seen recently: the preedit is rendered again for every cursor move and
-    /// candidate-list action without the syllables changing.
+    /// Scores of `(prefix, text)` pairs seen recently: the preedit is rendered again for every
+    /// cursor move and candidate-list action without the syllables changing.
     cache: Mutex<HashMap<String, f64>>,
+}
+
+fn cache_key(prefix: &str, text: &str) -> String {
+    if prefix.is_empty() {
+        text.to_string()
+    } else {
+        let mut k = String::with_capacity(prefix.len() + 1 + text.len());
+        k.push_str(prefix);
+        k.push('\x1f');
+        k.push_str(text);
+        k
+    }
 }
 
 impl Rerank {
@@ -40,6 +69,12 @@ impl Rerank {
     /// Sort the first `nbest` candidates by n-gram score + weight × neural score (stable, so
     /// ties keep the search order). The rest of the list is left as it is.
     pub fn reorder(&self, cands: &mut [Candidate]) {
+        self.reorder_with_prefix("", cands);
+    }
+
+    /// Like [`Rerank::reorder`], scoring each candidate conditioned on up to 64 characters of
+    /// preceding document text (`prefix`).
+    pub fn reorder_with_prefix(&self, prefix: &str, cands: &mut [Candidate]) {
         let n = cands.len().min(self.nbest);
         if n < 2 {
             return;
@@ -49,7 +84,8 @@ impl Rerank {
         {
             let cache = self.cache.lock().unwrap();
             for c in &cands[..n] {
-                let v = cache.get(&c.text).copied();
+                let key = cache_key(prefix, &c.text);
+                let v = cache.get(&key).copied();
                 if v.is_none() && !missing.contains(&c.text.as_str()) {
                     missing.push(&c.text);
                 }
@@ -57,17 +93,22 @@ impl Rerank {
             }
         }
         if !missing.is_empty() {
-            let Some(scores) = self.scorer.logprob(&missing) else { return };
+            let scores = if prefix.is_empty() {
+                self.scorer.logprob(&missing)
+            } else {
+                self.scorer.logprob_with_prefix(prefix, &missing)
+            };
+            let Some(scores) = scores else { return };
             let mut cache = self.cache.lock().unwrap();
             if cache.len() + missing.len() > CACHE_MAX {
                 cache.clear();
             }
             for (t, s) in missing.iter().zip(scores) {
-                cache.insert(t.to_string(), s);
+                cache.insert(cache_key(prefix, t), s);
             }
             for (v, c) in lp.iter_mut().zip(&cands[..n]) {
                 if v.is_none() {
-                    *v = cache.get(&c.text).copied();
+                    *v = cache.get(&cache_key(prefix, &c.text)).copied();
                 }
             }
         }
@@ -78,6 +119,19 @@ impl Rerank {
         for (slot, c) in cands[..n].iter_mut().zip(sorted) {
             *slot = c;
         }
+    }
+
+    /// Conditional log-probabilities `log P(cand | prefix)` for next-word prediction.
+    pub fn score_continuations(&self, prefix: &str, cands: &[&str]) -> Option<Vec<f64>> {
+        if cands.is_empty() {
+            return Some(Vec::new());
+        }
+        self.scorer.logprob_with_prefix(prefix, cands)
+    }
+
+    /// Top-`top_k` predicted next Han characters `(char, log_prob)` after `prefix`.
+    pub fn next_chars(&self, prefix: &str, top_k: usize) -> Option<Vec<(char, f64)>> {
+        self.scorer.next_chars(prefix, top_k)
     }
 }
 

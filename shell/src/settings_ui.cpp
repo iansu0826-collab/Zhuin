@@ -607,12 +607,12 @@ void SettingsUI::BuildPages() {
         info(L"操作提示", L"Tab 展開成表格　滾輪或 ‹ › 翻頁\n右鍵點候選字：選用、加入自訂詞彙、清除學習紀錄、複製")}});
 
   pages_.push_back({L"\xEA80", L"智慧輸入",
-                    {toggle(L"神經網路選字", L"用精簡神經網路語言模型檢查整句，選字更準（每 100 字約少選 1 成）；模型跨程式共用記憶體，32／64 位元程式與開始搜尋皆可使用",
+                    {toggle(L"神經網路選字", L"用精簡神經網路語言模型結合最多 64 字前文檢查整句，選字更準；模型跨程式共用記憶體，32／64 位元程式與開始搜尋皆可使用",
                             &ZhuinSettings::rerank),
                      toggle(L"中英混打", L"拼不成注音的字母自動變成英文，例如 iPhone、hello", &ZhuinSettings::mixedEnglish),
                      toggle(L"數字鍵自動判斷", L"2025、單按 3、5＋Enter 等輸出數字", &ZhuinSettings::numbers),
                      toggle(L"輕聲字可用本調輸入", L"「這個」打成 ㄓㄜˋ ㄍㄜˋ 也能選對", &ZhuinSettings::lightTone),
-                     toggle(L"聯想詞", L"送出後列出常接在後面的詞，用 Shift＋選字鍵選取（預設關閉）", &ZhuinSettings::assoc),
+                     toggle(L"聯想詞（下一詞預測）", L"送出後依最多 64 字前文以神經網路與詞庫預測下一個詞，用 Shift＋選字鍵選取（預設關閉）", &ZhuinSettings::assoc),
                      toggle(L"Emoji 候選", L"候選清單中出現相關的 Emoji", &ZhuinSettings::emoji),
                      toggle(L"用「台」不用「臺」", L"台灣、台北、舞台；關閉時照辭典寫法出「臺」", &ZhuinSettings::tai),
                      toggle(L"輸出簡體字", L"照常打注音、看繁體候選，送出時轉成簡體；工作列的中／英選單也能切換", &ZhuinSettings::simplified),

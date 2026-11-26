@@ -1579,7 +1579,40 @@ fn the_text_before_the_cursor_is_context() {
     let ctx = e.context_of("今");
     let after = e.convert_in_context(&r, 1, &[], false, &ctx)[0].text.clone();
     assert_eq!(after, "天", "alone: {alone}");
-    assert_eq!(e.context_of("你好。"), zhuin_core::engine::Context::bos());
+    let after_period = e.context_of("你好。");
+    assert_eq!(after_period.pair(), (zhuin_core::lexicon::BOS, zhuin_core::lexicon::BOS));
+    assert_eq!(after_period.neural_prefix(), "你好。");
+    assert_eq!(e.context_of("你好。\n").neural_prefix(), "");
+    // Long-context neural reranking and context-aware next-word prediction use the rolling prefix.
+    struct MockContextScorer;
+    impl zhuin_core::rerank::Rescore for MockContextScorer {
+        fn logprob(&self, texts: &[&str]) -> Option<Vec<f64>> {
+            Some(vec![-5.0; texts.len()])
+        }
+        fn logprob_with_prefix(&self, prefix: &str, texts: &[&str]) -> Option<Vec<f64>> {
+            Some(
+                texts
+                    .iter()
+                    .map(|&t| if prefix.contains("今天") && t == "天氣" { -0.5 } else { -8.0 })
+                    .collect(),
+            )
+        }
+        fn next_chars(&self, prefix: &str, _top_k: usize) -> Option<Vec<(char, f64)>> {
+            if prefix.ends_with("今天") {
+                Some(vec![('天', -0.4)])
+            } else if prefix.ends_with("今天天") {
+                Some(vec![('氣', -0.2)])
+            } else {
+                Some(vec![])
+            }
+        }
+    }
+    let mut rr = zhuin_core::rerank::Rerank::new(Box::new(MockContextScorer));
+    rr.weight = 1.0;
+    let _ = e.rerank.set(rr);
+    e.use_rerank = true;
+    let preds = e.associations_in_context(None, "剛剛出門，今天", 5);
+    assert_eq!(preds.first().map(String::as_str), Some("天氣"));
     // 一 + 個 completes the word 一個: scored as its continuation, much better than 個 after
     // the word 一 alone.
     let ge = zhuin_core::bopomofo::parse_reading("ㄍㄜˋ");
@@ -1686,13 +1719,27 @@ fn a_word_chosen_once_is_used_in_other_sentences_and_forget_is_per_word() {
 #[test]
 fn a_commit_inside_a_bracket_pair_keeps_the_caret_inside() {
     let (mut e, mut s) = (engine(), Session::new());
+    // Text typed inside an auto-paired bracket/quote + Enter: caret jumps AFTER the closing symbol.
     s.handle_key(&mut e, Key::Char('9'), true); // （）
     typ(&mut s, &mut e, "su3");
     assert_eq!(s.preedit(), "（你）");
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "（你）");
+    assert_eq!(s.take_caret_move(), 0); // （你）|
+    // Same for Ctrl+[ 「」 and quotes.
+    s.ctrl_key(&mut e, '[', false); // 「」
+    typ(&mut s, &mut e, "su3");
+    assert_eq!(s.preedit(), "「你」");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "「你」");
+    assert_eq!(s.take_caret_move(), 0); // 「你」|
+    // Flushing (e.g. Shift to switch to English) keeps the caret inside, and typing the closing
+    // bracket next steps over the one after the caret.
+    s.handle_key(&mut e, Key::Char('9'), true); // （）
+    typ(&mut s, &mut e, "su3");
+    s.flush(&mut e);
+    assert_eq!(s.take_commit(), "（你）");
     assert_eq!(s.take_caret_move(), -1); // （你|）
-    // The closing bracket typed next steps over the one after the caret.
     assert!(s.handle_key(&mut e, Key::Char('0'), true));
     assert_eq!(s.take_commit(), "）");
     assert_eq!(s.take_caret_move(), 1);
@@ -1712,12 +1759,17 @@ fn a_commit_inside_a_bracket_pair_keeps_the_caret_inside() {
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "你");
     assert_eq!(s.take_caret_move(), 0);
-    // Half width too.
+    // Half width: empty pair + Enter keeps caret inside; non-empty pair + Enter jumps after closer.
     s.set_options(Options { full_width: false, ..Options::default() });
     s.handle_key(&mut e, Key::Char('9'), true);
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "()");
     assert_eq!(s.take_caret_move(), -1);
+    s.handle_key(&mut e, Key::Char('\''), true); // ""
+    typ(&mut s, &mut e, "su3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "\"你\"");
+    assert_eq!(s.take_caret_move(), 0); // "你"|
 }
 
 #[test]

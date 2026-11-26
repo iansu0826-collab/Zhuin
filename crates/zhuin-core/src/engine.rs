@@ -44,28 +44,60 @@ pub struct Options {
     pub learned_max_loss: f64,
 }
 
-/// What comes before the cursor (see [`Engine::context_of`]): the last two words, and the
+/// What comes before the cursor (see [`Engine::context_of`]): the last two words, the
 /// endings of the text that a typed word may complete into a longer word (一 + 個 = 一個: the
-/// corpus has 一個 as one word, so 個 is rare right after the word 一).
+/// corpus has 一個 as one word, so 個 is rare right after the word 一), and up to 64 characters
+/// of current-paragraph text for long-context neural reranking.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Context {
     pub u: u32,
     pub v: u32,
     /// (last characters, the two words before them, ln P(those characters as a word)).
     joins: Vec<(String, (u32, u32), f64)>,
+    /// Up to 64 characters of the current paragraph before the cursor (may include punctuation),
+    /// fed into the neural reranker (`ZLM1`) as long-range conditioning context.
+    neural: String,
 }
+
+/// Maximum number of characters retained in [`Context::neural`] for neural long-context scoring.
+pub const NEURAL_CONTEXT_CHARS: usize = 64;
 
 impl Context {
     /// Nothing before the cursor (or the end of a sentence).
     pub fn bos() -> Self {
-        Context { u: BOS, v: BOS, joins: Vec::new() }
+        Context { u: BOS, v: BOS, joins: Vec::new(), neural: String::new() }
     }
     /// Just the two preceding words.
     pub fn words(u: u32, v: u32) -> Self {
-        Context { u, v, joins: Vec::new() }
+        Context { u, v, joins: Vec::new(), neural: String::new() }
     }
     pub fn pair(&self) -> (u32, u32) {
         (self.u, self.v)
+    }
+    /// Preceding paragraph text (up to [`NEURAL_CONTEXT_CHARS`] chars) for neural conditioning.
+    pub fn neural_prefix(&self) -> &str {
+        &self.neural
+    }
+    /// Attach or override the neural prefix text on an existing context.
+    pub fn with_neural(mut self, neural: impl Into<String>) -> Self {
+        self.neural = trim_neural_prefix(&neural.into());
+        self
+    }
+}
+
+/// Extract up to [`NEURAL_CONTEXT_CHARS`] trailing characters of the current paragraph (after the
+/// last newline) for neural long-context conditioning.
+pub fn trim_neural_prefix(text: &str) -> String {
+    let para = text.rsplit(['\n', '\r']).next().unwrap_or("");
+    let trimmed = para.trim_start();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= NEURAL_CONTEXT_CHARS {
+        trimmed.to_string()
+    } else {
+        chars[chars.len() - NEURAL_CONTEXT_CHARS..].iter().collect()
     }
 }
 
@@ -364,7 +396,7 @@ impl Engine {
         match self.rerank.get().filter(|_| self.use_rerank) {
             Some(r) if input.len() >= 2 => {
                 let mut out = self.convert_in_context(input, r.nbest, pins, after_number, ctx);
-                self.rerank_candidates(&mut out);
+                self.rerank_candidates_in_context(&mut out, &ctx.neural);
                 out.into_iter().next()
             }
             _ => self.convert_in_context(input, 1, pins, after_number, ctx).into_iter().next(),
@@ -375,6 +407,11 @@ impl Engine {
     /// every built-in word, user word and word chosen from the list in the first one compete;
     /// the others move behind them.
     pub fn rerank_candidates(&self, cands: &mut Vec<Candidate>) {
+        self.rerank_candidates_in_context(cands, "");
+    }
+
+    /// Like [`Engine::rerank_candidates`], conditioned on up to 64 characters of preceding text.
+    pub fn rerank_candidates_in_context(&self, cands: &mut Vec<Candidate>, prefix: &str) {
         let Some(r) = self.rerank.get() else { return };
         if cands.len() < 2 {
             return;
@@ -402,7 +439,7 @@ impl Engine {
             }
         }
         let first = allowed[0].text.clone();
-        r.reorder(&mut allowed);
+        r.reorder_with_prefix(prefix, &mut allowed);
         // 他／她／它 are told apart by meaning, not by what the model saw most (encyclopedia and
         // news text, where 它 is common): a change of only those keeps the n-gram choice.
         let pron = |t: &str| t.chars().map(|c| if c == '她' || c == '它' { '他' } else { c }).collect::<String>();
@@ -767,11 +804,13 @@ impl Engine {
 
     /// The document before the cursor as a context for [`Engine::convert_in_context`]: its last
     /// two words (`BOS` when the text ends a sentence: punctuation, a line break, nothing, or an
-    /// unknown word), and its last one or two characters that a typed word may complete.
+    /// unknown word), its last one or two characters that a typed word may complete, and up to 64
+    /// characters of the current paragraph for neural long-context reranking.
     pub fn context_of(&self, text: &str) -> Context {
+        let neural = trim_neural_prefix(text);
         let tail: Vec<char> = text.chars().rev().take_while(|&c| is_han(c)).take(8).collect();
         if tail.is_empty() {
-            return Context::bos();
+            return Context { u: BOS, v: BOS, joins: Vec::new(), neural };
         }
         let tail: Vec<char> = tail.into_iter().rev().collect();
         let (u, v) = self.last_words(&tail);
@@ -784,7 +823,7 @@ impl Engine {
             let before = self.last_words(&tail[..tail.len() - k]);
             joins.push((end, before, self.lm.log_prob(before.0, before.1, id)));
         }
-        Context { u, v, joins }
+        Context { u, v, joins, neural }
     }
 
     fn last_words(&self, chars: &[char]) -> (u32, u32) {
@@ -1198,11 +1237,142 @@ impl Engine {
             .lm
             .successors(v)
             .into_iter()
-            .filter(|&(w, c)| w > UNK && c >= 2.0 && self.lex.has_entries(w))
+            .filter(|&(w, c)| w > UNK && c >= 2.0 && self.lex.has_entries(w) && !self.hidden.contains(&w))
             .map(|(w, c)| (w, c as f64 * (1.0 + self.pick_count(self.lex.word_str(w)) as f64)))
             .collect();
         next.sort_by(|a, b| b.1.total_cmp(&a.1));
         next.into_iter().take(n).map(|(w, _)| self.lex.word_str(w).to_string()).collect()
+    }
+
+    /// Context-aware next-word prediction (associated phrases) using up to 64 characters of
+    /// preceding text (`context_text`) when the neural model (`ZLM1`) is loaded and enabled.
+    ///
+    /// Pools bigram successors of `last_word` together with lexicon-grounded 1–3 char neural
+    /// continuations decoded directly from `context_text`, then ranks all candidates jointly by
+    /// length-normalized conditional `log P(word | context_text)` plus user pick history.
+    /// Falls back cleanly to [`Engine::associations`] when neural reranking is off or unavailable.
+    pub fn associations_in_context(&self, last_word: Option<&str>, context_text: &str, n: usize) -> Vec<String> {
+        if n == 0 {
+            return Vec::new();
+        }
+        let prefix = trim_neural_prefix(context_text);
+        let Some(r) = self.rerank.get().filter(|_| self.use_rerank && !prefix.is_empty()) else {
+            return last_word.map(|w| self.associations(w, n)).unwrap_or_default();
+        };
+
+        let mut pool: Vec<String> = Vec::with_capacity(48);
+        let mut seen_norm: HashSet<String> = HashSet::with_capacity(64);
+        let mut push_word = |w: String| {
+            if w.is_empty() || !w.chars().all(is_han) {
+                return;
+            }
+            let norm = w.replace('臺', "台");
+            if seen_norm.insert(norm) {
+                pool.push(w);
+            }
+        };
+
+        // 1. Bigram successors of the last committed word (includes 2–4 char phrases and learned overlay).
+        if let Some(lw) = last_word {
+            for w in self.associations(lw, 28) {
+                push_word(w);
+            }
+        }
+
+        // 2. Neural 1–3 char lexicon-grounded continuations conditioned on the full 64-char prefix.
+        let known_word = |s: &str, min_freq: f64| -> bool {
+            let Some(id) = self.lex.word_id(s).filter(|&id| id > UNK && self.lex.has_entries(id) && !self.hidden.contains(&id)) else {
+                return false;
+            };
+            self.lm.count(id) >= min_freq || self.user_word_texts.contains(s) || self.rerank_keep.contains(s)
+        };
+
+        if let Some(first_chars) = r.next_chars(&prefix, 14) {
+            let mut top2: Vec<(String, f64)> = Vec::new();
+            for (idx, (c1, lp1)) in first_chars.into_iter().enumerate() {
+                if lp1 < -5.5 {
+                    break;
+                }
+                let s1 = c1.to_string();
+                if known_word(&s1, 50.0) {
+                    push_word(s1.clone());
+                }
+                if idx < 10 {
+                    let p1 = format!("{prefix}{c1}");
+                    if let Some(second_chars) = r.next_chars(&p1, 8) {
+                        for (c2, lp2) in second_chars {
+                            if lp1 + lp2 < -7.5 {
+                                break;
+                            }
+                            let mut w2 = String::with_capacity(6);
+                            w2.push(c1);
+                            w2.push(c2);
+                            if known_word(&w2, 2.0) {
+                                push_word(w2.clone());
+                                if top2.len() < 4 && lp1 + lp2 > -6.0 {
+                                    top2.push((w2, lp1 + lp2));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Extend top 2 two-character continuations by 1 step to catch common 3-char phrases.
+            top2.sort_by(|a, b| b.1.total_cmp(&a.1));
+            for (w2, lp12) in top2.into_iter().take(2) {
+                let p2 = format!("{prefix}{w2}");
+                if let Some(third_chars) = r.next_chars(&p2, 6) {
+                    for (c3, lp3) in third_chars {
+                        if lp12 + lp3 < -8.0 {
+                            break;
+                        }
+                        let w3 = format!("{w2}{c3}");
+                        if known_word(&w3, 2.0) {
+                            push_word(w3);
+                        }
+                    }
+                }
+            }
+        }
+
+        if pool.is_empty() {
+            return Vec::new();
+        }
+
+        let refs: Vec<&str> = pool.iter().map(String::as_str).collect();
+        let Some(lps) = r.score_continuations(&prefix, &refs) else {
+            return last_word.map(|w| self.associations(w, n)).unwrap_or_default();
+        };
+
+        // Light penalty on bare 1-char grammatical particles and bound prefixes so meaningful
+        // multi-character next words rank above single-character fragments.
+        const PARTICLES: &[char] = &['的', '了', '著', '得', '地', '在', '把', '將', '從', '向', '與', '及', '而', '之'];
+        let multi_initials: HashSet<char> = pool
+            .iter()
+            .filter(|w| w.chars().count() >= 2)
+            .filter_map(|w| w.chars().next())
+            .collect();
+        let mut scored: Vec<(String, f64)> = pool
+            .into_iter()
+            .zip(lps)
+            .map(|(w, lp)| {
+                let len = w.chars().count().max(1);
+                // Fixed per-extra-char reward avoids discounting improbable first characters.
+                let len_bonus = 1.55 * (len.saturating_sub(1) as f64);
+                let first_c = w.chars().next();
+                let particle_pen = if len == 1 && first_c.is_some_and(|c| PARTICLES.contains(&c)) {
+                    -1.4
+                } else if len == 1 && first_c.is_some_and(|c| multi_initials.contains(&c)) {
+                    -0.4
+                } else {
+                    0.0
+                };
+                let pick_bonus = 0.5 * (1.0 + self.pick_count(&w) as f64).ln();
+                (w, lp + len_bonus + particle_pen + pick_bonus)
+            })
+            .collect();
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored.into_iter().take(n).map(|(w, _)| w).collect()
     }
 
     /// Recompute lexicon statistics after adding user words.
