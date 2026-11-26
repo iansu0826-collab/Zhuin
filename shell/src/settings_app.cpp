@@ -43,6 +43,7 @@ const CLSID kClsidTfProfiles = {0x33C53A50, 0xF456, 0x4884, {0xB0, 0x49, 0x85, 0
 const IID kIidTfProfileMgr = {0x71C6E74C, 0x0F28, 0x11D8, {0xA8, 0x2A, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C}};
 const GUID kGuidCatKeyboard = {0x34745C63, 0xB2F0, 0x4784, {0x8B, 0x67, 0x5E, 0x12, 0xC8, 0x70, 0x1A, 0x31}};
 const IID kIidTfMessagePump = {0x8f1b8ad8, 0x0b6b, 0x4874, {0x90, 0xc5, 0xbd, 0x76, 0x01, 0x1e, 0x8f, 0x7c}};
+const IID kIidTfKeystrokeMgr = {0xaa80e7f0, 0x2021, 0x11d2, {0x93, 0xe0, 0x00, 0x60, 0xb0, 0x67, 0xb8, 0x6e}};
 
 // InstallLayoutOrTip / SetDefaultLayoutOrTip from input.dll (documented, but not in the SDK headers).
 bool CallInputDll(const char* name, DWORD flags) {
@@ -85,8 +86,12 @@ bool ActivateZhuinProfile() {
                               reinterpret_cast<void**>(&mgr))) ||
       !mgr)
     return false;
-  // TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE (0x2) allows switching from English US directly to zh-TW Zhuin.
-  const HRESULT hr = mgr->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, 0x0404, kClsidZhuin, kGuidZhuinProfile, nullptr, 0x2);
+  // TF_IPPMF_FORPROCESS (0x10000000) | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE (0x4)
+  constexpr DWORD kForProc = 0x10000000 | 0x00000004;
+  constexpr DWORD kForSess = 0x20000000 | 0x00000004;
+  HRESULT hr = mgr->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, 0x0404, kClsidZhuin, kGuidZhuinProfile, nullptr, kForProc);
+  if (FAILED(hr))
+    hr = mgr->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, 0x0404, kClsidZhuin, kGuidZhuinProfile, nullptr, kForSess);
   mgr->Release();
   return SUCCEEDED(hr);
 }
@@ -1358,18 +1363,22 @@ LRESULT CALLBACK TourPracticeSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UI
       if (g_tour) {
         g_tour->SetPracticeFocused(true);
         g_tour->SetImeActive(IsZhuinActive());
+        InvalidateRect(h, nullptr, TRUE);  // erase placeholder cleanly before any typing/TSF composition
         InvalidateRect(GetParent(h), nullptr, FALSE);
       }
       break;
     case WM_KILLFOCUS:
       if (g_tour) {
         g_tour->SetPracticeFocused(false);
+        InvalidateRect(h, nullptr, TRUE);
         InvalidateRect(GetParent(h), nullptr, FALSE);
       }
       break;
     case WM_PAINT: {
       LRESULT r = DefSubclassProc(h, msg, wp, lp);
-      if (g_tour && !g_tourComposing && GetWindowTextLengthW(h) == 0) {
+      // Only draw placeholder when unfocused AND empty, so RichEdit partial repaints while typing
+      // can never leave placeholder pixels overlapping typed text or TSF compositions.
+      if (g_tour && !g_tourComposing && GetFocus() != h && GetWindowTextLengthW(h) == 0) {
         const std::wstring ph = g_tour->PracticePlaceholder();
         if (!ph.empty()) {
           HDC dc = GetDC(h);
@@ -1622,10 +1631,11 @@ bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
   const int x = wa.left + std::max(0, static_cast<int>((wa.right - wa.left - w) / 2));
   const int y = wa.top + std::max(0, static_cast<int>((wa.bottom - wa.top - h) / 2));
 
-  // Activate TSF on this UI thread and pump through ITfMessagePump so preserved keys (Ctrl+Alt+R)
-  // and full TSF edit sessions work seamlessly inside the RichEdit practice box.
+  // Activate TSF on this UI thread and pump through ITfMessagePump + ITfKeystrokeMgr so normal
+  // Chinese typing, lone Shift, and preserved keys (Ctrl+Alt+R) all work natively in RichEdit.
   ITfThreadMgr* tfMgr = nullptr;
   ITfMessagePump* tfPump = nullptr;
+  ITfKeystrokeMgr* tfKeys = nullptr;
   TfClientId tfClient = TF_CLIENTID_NULL;
   if (HMODULE ctf = LoadLibraryExW(L"msctf.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
     using CreateFn = HRESULT(WINAPI*)(ITfThreadMgr**);
@@ -1633,6 +1643,7 @@ bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
     if (createMgr && SUCCEEDED(createMgr(&tfMgr)) && tfMgr) {
       if (SUCCEEDED(tfMgr->Activate(&tfClient))) {
         tfMgr->QueryInterface(kIidTfMessagePump, reinterpret_cast<void**>(&tfPump));
+        tfMgr->QueryInterface(kIidTfKeystrokeMgr, reinterpret_cast<void**>(&tfKeys));
       } else {
         tfMgr->Release();
         tfMgr = nullptr;
@@ -1643,6 +1654,7 @@ bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"歡迎使用 Zhuin 注音輸入法 — 互動上手導覽", style, x, y, w, h,
                               nullptr, nullptr, inst, nullptr);
   if (!hwnd) {
+    if (tfKeys) tfKeys->Release();
     if (tfPump) tfPump->Release();
     if (tfMgr) {
       tfMgr->Deactivate();
@@ -1662,9 +1674,22 @@ bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
     } else {
       if (GetMessageW(&msg, nullptr, 0, 0) <= 0) break;
     }
+    if (tfKeys && msg.hwnd == g_tourEdit) {
+      BOOL eaten = FALSE;
+      if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+        if (SUCCEEDED(tfKeys->TestKeyDown(msg.wParam, msg.lParam, &eaten)) && eaten) {
+          if (SUCCEEDED(tfKeys->KeyDown(msg.wParam, msg.lParam, &eaten)) && eaten) continue;
+        }
+      } else if (msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP) {
+        if (SUCCEEDED(tfKeys->TestKeyUp(msg.wParam, msg.lParam, &eaten)) && eaten) {
+          if (SUCCEEDED(tfKeys->KeyUp(msg.wParam, msg.lParam, &eaten)) && eaten) continue;
+        }
+      }
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
   }
+  if (tfKeys) tfKeys->Release();
   if (tfPump) tfPump->Release();
   if (tfMgr) {
     tfMgr->Deactivate();
