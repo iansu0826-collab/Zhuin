@@ -142,6 +142,7 @@ class TourUI {
   Palette Colors() const;
   float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const;
   float MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, float width) const;
+  float ItemTextRight(const Item& it) const;
   float ContentHeight() const;
   void ClampScroll();
   bool AnimationsOn() const;

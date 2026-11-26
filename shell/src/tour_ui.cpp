@@ -217,7 +217,12 @@ void TourUI::ReloadSettings() {
   Layout();
 }
 
-void TourUI::SetVersion(std::wstring version) { version_ = std::move(version); }
+void TourUI::SetVersion(std::wstring version) {
+  // InstalledVersion() returns "版本 0.17.0" or "開發版（...）"; keep a compact badge for the rail.
+  if (version.rfind(L"版本 ", 0) == 0) version = L"v" + version.substr(3);
+  else if (version.find(L"開發版") != std::wstring::npos) version = L"開發版";
+  version_ = std::move(version);
+}
 
 void TourUI::SetSize(float wDip, float hDip) {
   w_ = wDip;
@@ -461,11 +466,11 @@ void TourUI::EditColors(COLORREF* bg, COLORREF* text) const {
     *bg = p.control;
     *text = p.text;
   } else if (Dark()) {
-    *bg = RGB(36, 36, 40);
-    *text = RGB(248, 248, 250);
+    *bg = RGB(45, 45, 45);
+    *text = RGB(255, 255, 255);
   } else {
-    *bg = RGB(255, 255, 255);
-    *text = RGB(26, 28, 32);
+    *bg = RGB(253, 253, 253);
+    *text = RGB(27, 27, 27);
   }
 }
 
@@ -797,6 +802,19 @@ float TourUI::MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, floa
   return std::ceil(h);
 }
 
+float TourUI::ItemTextRight(const Item& it) const {
+  switch (it.kind) {
+    case ItemKind::Toggle:
+      return it.control.left - (Measure(L"開啟", smallFmt_) + 26.0f);
+    case ItemKind::Slider:
+      return it.control.left - (Measure(L"100 點", smallBoldFmt_) + 26.0f);
+    case ItemKind::Swatches:
+      return it.control.left - (Measure(L"跟隨 Windows", smallFmt_) + 24.0f);
+    default:
+      return it.control.left - 18.0f;
+  }
+}
+
 void TourUI::Layout() {
   if (steps_.empty() || !dwrite_) return;
   railW_ = std::round(std::clamp(w_ * 0.25f, 224.0f, 268.0f));
@@ -845,7 +863,7 @@ void TourUI::Layout() {
     float py = y + 16.0f;
     // Header row (badge + optional Switch IME button on step 0)
     if (step_ == 0) {
-      const float swW = Measure(L"立即切換到 Zhuin", smallBoldFmt_) + 24.0f;
+      const float swW = std::max(Measure(L"立即切換到 Zhuin", smallBoldFmt_), Measure(L"已啟用 Zhuin", smallBoldFmt_)) + 26.0f;
       switchImeBtn_ = {right - 16.0f - swW, py - 2.0f, right - 16.0f, py + 26.0f};
     }
     py += 30.0f;
@@ -918,47 +936,57 @@ void TourUI::Layout() {
     if (it.kind == ItemKind::GuideCard) {
       const float textW = colW - 84.0f - (it.keycaps.empty() ? 0.0f : 56.0f);
       const float descH = MeasureWrapped(it.desc, wrapSmallFmt_, textW);
-      const float h = std::max(72.0f * ts_, 34.0f * ts_ + descH + 18.0f);
+      const float h = std::max(74.0f * ts_, 36.0f * ts_ + descH + 22.0f);
       it.card = {left, y, right, y + h};
       y += h + 10.0f;
       continue;
     }
-    // Control cards (Toggle, Choice, Slider, Swatches, Button)
+    // Control cards (Toggle, Choice, Slider, Swatches, Button): position control first so
+    // ItemTextRight(it) gives the exact non-overlapping width for title & wrapped description.
     float ctrlW = 110.0f;
-    if (it.kind == ItemKind::Toggle) ctrlW = kToggleW + 46.0f * ts_;
-    else if (it.kind == ItemKind::Choice) {
+    if (it.kind == ItemKind::Toggle) {
+      ctrlW = kToggleW;
+    } else if (it.kind == ItemKind::Choice) {
       float mw = 90.0f;
       for (const auto& o : it.options) mw = std::max(mw, Measure(o, bodyFmt_));
-      ctrlW = std::min(colW * 0.42f, mw + 46.0f);
+      ctrlW = std::min(colW * 0.42f, mw + 48.0f);
     } else if (it.kind == ItemKind::Slider) {
-      ctrlW = 210.0f;
+      ctrlW = 150.0f;
     } else if (it.kind == ItemKind::Swatches) {
-      ctrlW = static_cast<float>(it.swatches.size()) * 32.0f + 92.0f;
+      const float d = 22.0f, gap = 8.0f;
+      ctrlW = static_cast<float>(it.swatches.size()) * (d + gap) - gap;
     } else if (it.kind == ItemKind::Button) {
-      ctrlW = std::max(96.0f, Measure(it.button, bodyBoldFmt_) + 32.0f);
+      float bw = Measure(it.button, bodyBoldFmt_);
+      if (it.action == Action::MakeDefault) bw = std::max(bw, Measure(L"✓ 已設為預設", bodyBoldFmt_));
+      ctrlW = std::max(108.0f, bw + 34.0f);
     }
+    it.control.left = right - 18.0f - ctrlW;
+    it.control.right = right - 18.0f;
 
-    const float textW = std::max(140.0f, colW - ctrlW - 44.0f);
+    const float textW = std::max(120.0f, ItemTextRight(it) - (left + 18.0f));
     const float descH = it.desc.empty() ? 0.0f : MeasureWrapped(it.desc, wrapSmallFmt_, textW);
-    const float cardH = std::max(58.0f * ts_, 28.0f * ts_ + descH + 18.0f);
+    const float cardH = std::max(58.0f * ts_, 32.0f * ts_ + descH + 20.0f);
     it.card = {left, y, right, y + cardH};
     const float cy = (it.card.top + it.card.bottom) / 2.0f;
 
     if (it.kind == ItemKind::Toggle) {
-      it.control = {right - 18.0f - kToggleW, cy - kToggleH / 2.0f, right - 18.0f, cy + kToggleH / 2.0f};
+      it.control.top = cy - kToggleH / 2.0f;
+      it.control.bottom = cy + kToggleH / 2.0f;
     } else if (it.kind == ItemKind::Choice) {
       const float ch = 32.0f * std::min(ts_, 1.15f);
-      it.control = {right - 18.0f - ctrlW, cy - ch / 2.0f, right - 18.0f, cy + ch / 2.0f};
+      it.control.top = cy - ch / 2.0f;
+      it.control.bottom = cy + ch / 2.0f;
     } else if (it.kind == ItemKind::Slider) {
-      const float sw = 150.0f;
-      it.control = {right - 18.0f - sw, cy - 10.0f, right - 18.0f, cy + 10.0f};
+      it.control.top = cy - 10.0f;
+      it.control.bottom = cy + 10.0f;
     } else if (it.kind == ItemKind::Swatches) {
-      const float d = 22.0f, gap = 8.0f;
-      const float totalW = static_cast<float>(it.swatches.size()) * (d + gap) - gap;
-      it.control = {right - 18.0f - totalW, cy - d / 2.0f, right - 18.0f, cy + d / 2.0f};
+      const float d = 22.0f;
+      it.control.top = cy - d / 2.0f;
+      it.control.bottom = cy + d / 2.0f;
     } else if (it.kind == ItemKind::Button) {
       const float bh = 32.0f * std::min(ts_, 1.15f);
-      it.control = {right - 18.0f - ctrlW, cy - bh / 2.0f, right - 18.0f, cy + bh / 2.0f};
+      it.control.top = cy - bh / 2.0f;
+      it.control.bottom = cy + bh / 2.0f;
     }
     const bool nextGrouped = i + 1 < st.items.size() && st.items[i + 1].kind != ItemKind::Header &&
                              st.items[i + 1].kind != ItemKind::GuideCard;
@@ -992,7 +1020,8 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
   };
   auto text = [&](const std::wstring& s, IDWriteTextFormat* fmt, const Rect& r, COLORREF c, float a = 1.0f) {
     brush->SetColor(Color(c, a));
-    rt->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt, R(r), brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
+    rt->DrawTextW(s.c_str(), static_cast<UINT32>(s.size()), fmt, R(r), brush,
+                  static_cast<D2D1_DRAW_TEXT_OPTIONS>(D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP));
   };
   auto centered = [&](const std::wstring& s, IDWriteTextFormat* fmt, const Rect& r, COLORREF c, float a = 1.0f) {
     const auto old = fmt->GetTextAlignment();
@@ -1012,8 +1041,8 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
     return kw;
   };
 
-  // Clear window background
-  rt->Clear(Color(p.bg, p.bgA));
+  // Clear window background (premultiplied transparent must have zero RGB on Mica)
+  rt->Clear(p.bgA == 0.0f ? D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f) : Color(p.bg, p.bgA));
 
   // ---- Left Sidebar (Step Rail)
   brush->SetColor(Color(p.railBg, p.railA));
@@ -1253,9 +1282,13 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
     }
 
     // Practice RichEdit frame (child window sits inside this rounded frame)
-    COLORREF editBg = 0, editFg = 0;
-    EditColors(&editBg, &editFg);
-    fillRound(practiceBox_, 8.0f, editBg);
+    if (mica_) {
+      fillRound(practiceBox_, 8.0f, p.control, p.controlA);
+    } else {
+      COLORREF editBg = 0, editFg = 0;
+      EditColors(&editBg, &editFg);
+      fillRound(practiceBox_, 8.0f, editBg);
+    }
     strokeRound(practiceBox_, 8.0f, practiceFocused_ ? p.accent : p.controlBorder,
                 practiceFocused_ ? 0.85f : p.controlBorderA, practiceFocused_ ? 1.5f : 1.0f);
     if (practiceFocused_) {
@@ -1350,12 +1383,12 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
     strokeRound(it.card, kCardRadius, p.cardBorder, p.cardBorderA);
 
     const float tx = it.card.left + 18.0f;
-    const float tr = it.control.left - 18.0f;
+    const float tr = ItemTextRight(it);
     if (it.desc.empty()) {
       text(it.title, bodyFmt_, {tx, it.card.top, tr, it.card.bottom}, p.text);
     } else {
       text(it.title, bodyFmt_, {tx, it.card.top + 10.0f, tr, it.card.top + 32.0f * ts_}, p.text);
-      text(it.desc, wrapSmallFmt_, {tx, it.card.top + 33.0f * ts_, tr, it.card.bottom - 8.0f}, p.sub);
+      text(it.desc, wrapSmallFmt_, {tx, it.card.top + 34.0f * ts_, tr, it.card.bottom - 8.0f}, p.sub);
     }
 
     const Rect& k = it.control;

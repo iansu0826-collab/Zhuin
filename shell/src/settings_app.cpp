@@ -1222,7 +1222,7 @@ void TourPlacePractice() {
     if (IsWindowVisible(g_tourEdit)) ShowWindow(g_tourEdit, SW_HIDE);
     return;
   }
-  const int padX = TourPx(12.0f), padY = TourPx(8.0f);
+  const int padX = TourPx(8.0f), padY = TourPx(6.0f);
   const RECT r = {TourPx(box.left) + padX, TourPx(box.top) + padY, TourPx(box.right) - padX, TourPx(box.bottom) - padY - TourPx(3.0f)};
   if (!EqualRect(&r, &g_tourEditRect) || !IsWindowVisible(g_tourEdit)) {
     g_tourEditRect = r;
@@ -1427,8 +1427,14 @@ void TourResize(HWND hwnd) {
   GetClientRect(hwnd, &rc);
   g_tour->SetSize(TourDip(rc.right), TourDip(rc.bottom));
   if (g_tourRt) {
-    g_tourRt->SetDpi(static_cast<float>(g_tourDpi), static_cast<float>(g_tourDpi));
-    g_tourRt->Resize(D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom)));
+    if (g_tourMica) {
+      // Recreate premultiplied render target on Mica resize so DWM never retains stale strips.
+      g_tourRt->Release();
+      g_tourRt = nullptr;
+    } else {
+      g_tourRt->SetDpi(static_cast<float>(g_tourDpi), static_cast<float>(g_tourDpi));
+      g_tourRt->Resize(D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom)));
+    }
   }
   TourRedraw(hwnd);
 }
@@ -1589,6 +1595,7 @@ bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
 
   WNDCLASSEXW wc = {};
   wc.cbSize = sizeof(wc);
+  wc.style = CS_HREDRAW | CS_VREDRAW;
   wc.lpfnWndProc = TourWndProc;
   wc.hInstance = inst;
   wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);

@@ -272,13 +272,15 @@ int wmain(int argc, wchar_t** argv) {
     }
     tour.SetAnimate(false);
     tour.Settings().theme = theme;
-    tour.SetVersion(L"0.16.1");
+    tour.SetVersion(L"版本 0.17.0");
     tour.SetSize(1020, 700);
     tour.SetImeActive(theme == 1);
+    if (theme == 2) tour.SetDefaultDone(true);
     tour.SetPracticeFocused(true);
     for (int st = 0; st < tour.StepCount(); ++st) {
       if (theme == 2 && st != 0 && st != 1 && st != 5 && st != 6) continue;
       tour.SetStep(st);
+      if (theme == 2 && st == 0) tour.Wheel(-240);  // scroll to show all 3 cards + default button
       if (st == 1) tour.OnPracticeTextChanged(L"今天天氣很好，出門散步");
       std::wstring path = dir + L"\\tour-" + std::to_wstring(st) + (theme == 1 ? L"-light.png" : L"-dark.png");
       bool ok = UiPng(path, tour, 1020, 700);
