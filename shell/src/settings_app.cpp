@@ -42,6 +42,7 @@ const GUID kGuidZhuinProfile = {0xE142AC08, 0x0AB5, 0x47D3, {0xA1, 0xE5, 0xB3, 0
 const CLSID kClsidTfProfiles = {0x33C53A50, 0xF456, 0x4884, {0xB0, 0x49, 0x85, 0xFD, 0x64, 0x3E, 0xCF, 0xED}};
 const IID kIidTfProfileMgr = {0x71C6E74C, 0x0F28, 0x11D8, {0xA8, 0x2A, 0x00, 0x06, 0x5B, 0x84, 0x43, 0x5C}};
 const GUID kGuidCatKeyboard = {0x34745C63, 0xB2F0, 0x4784, {0x8B, 0x67, 0x5E, 0x12, 0xC8, 0x70, 0x1A, 0x31}};
+const IID kIidTfMessagePump = {0x8f1b8ad8, 0x0b6b, 0x4874, {0x90, 0xc5, 0xbd, 0x76, 0x01, 0x1e, 0x8f, 0x7c}};
 
 // InstallLayoutOrTip / SetDefaultLayoutOrTip from input.dll (documented, but not in the SDK headers).
 bool CallInputDll(const char* name, DWORD flags) {
@@ -1448,6 +1449,12 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       g_tourEdit = CreateWindowExW(0, cls, L"", WS_CHILD | WS_TABSTOP | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                                    0, 0, 10, 10, hwnd, nullptr, g_hInst, nullptr);
       if (g_tourEdit) {
+        if (hasRich) {
+          // Enable native TSF (SES_USECTF) so RichEdit exposes its full text store to Zhuin
+          // (enables Ctrl+Alt+R reconversion, 64-char preceding context, and English auto-pairing).
+          constexpr WPARAM kSesUseCtf = 0x00010000;  // SES_USECTF
+          SendMessageW(g_tourEdit, EM_SETEDITSTYLE, kSesUseCtf, static_cast<LPARAM>(kSesUseCtf));
+        }
         SendMessageW(g_tourEdit, EM_SETEVENTMASK, 0, ENM_CHANGE);
         SendMessageW(g_tourEdit, EM_LIMITTEXT, 240, 0);
         MarkWindowPrivate(g_tourEdit);
@@ -1615,9 +1622,32 @@ bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
   const int x = wa.left + std::max(0, static_cast<int>((wa.right - wa.left - w) / 2));
   const int y = wa.top + std::max(0, static_cast<int>((wa.bottom - wa.top - h) / 2));
 
+  // Activate TSF on this UI thread and pump through ITfMessagePump so preserved keys (Ctrl+Alt+R)
+  // and full TSF edit sessions work seamlessly inside the RichEdit practice box.
+  ITfThreadMgr* tfMgr = nullptr;
+  ITfMessagePump* tfPump = nullptr;
+  TfClientId tfClient = TF_CLIENTID_NULL;
+  if (HMODULE ctf = LoadLibraryExW(L"msctf.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+    using CreateFn = HRESULT(WINAPI*)(ITfThreadMgr**);
+    auto createMgr = reinterpret_cast<CreateFn>(reinterpret_cast<void*>(GetProcAddress(ctf, "TF_CreateThreadMgr")));
+    if (createMgr && SUCCEEDED(createMgr(&tfMgr)) && tfMgr) {
+      if (SUCCEEDED(tfMgr->Activate(&tfClient))) {
+        tfMgr->QueryInterface(kIidTfMessagePump, reinterpret_cast<void**>(&tfPump));
+      } else {
+        tfMgr->Release();
+        tfMgr = nullptr;
+      }
+    }
+  }
+
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"歡迎使用 Zhuin 注音輸入法 — 互動上手導覽", style, x, y, w, h,
                               nullptr, nullptr, inst, nullptr);
   if (!hwnd) {
+    if (tfPump) tfPump->Release();
+    if (tfMgr) {
+      tfMgr->Deactivate();
+      tfMgr->Release();
+    }
     g_tour = nullptr;
     return false;
   }
@@ -1625,9 +1655,20 @@ bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
   UpdateWindow(hwnd);
 
   MSG msg;
-  while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+  for (;;) {
+    BOOL got = FALSE;
+    if (tfPump) {
+      if (FAILED(tfPump->GetMessageW(&msg, nullptr, 0, 0, &got)) || !got) break;
+    } else {
+      if (GetMessageW(&msg, nullptr, 0, 0) <= 0) break;
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
+  }
+  if (tfPump) tfPump->Release();
+  if (tfMgr) {
+    tfMgr->Deactivate();
+    tfMgr->Release();
   }
   if (g_tourRt) {
     g_tourRt->Release();
@@ -1683,7 +1724,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
     return 0;
   }
   g_hInst = inst;
-  CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);  // file dialogs & TSF
+  OleInitialize(nullptr);  // file dialogs, RichEdit native TSF & TSF profile APIs
 
   // Per-monitor DPI (sharp text on every monitor); older systems: system DPI.
   using SetCtx = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
