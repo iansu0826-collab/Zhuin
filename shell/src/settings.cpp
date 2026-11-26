@@ -103,7 +103,9 @@ ZhuinSettings LoadSettings() {
   s.commitOnPunct = GetInt(L"CommitOnPunct", 1, path) != 0;
   s.chinesePunct = GetInt(L"ChinesePunct", 1, path) != 0;
   s.startChinese = GetInt(L"StartChinese", 1, path) != 0;
-  s.startFullWidth = GetInt(L"StartFullWidth", 1, path) != 0;
+  // "StartFullWidthZh" (not the old "StartFullWidth", saved as 1 by earlier versions): half-width by default.
+  s.startFullWidth = GetInt(L"StartFullWidthZh", 0, path) != 0;
+  s.halfWidthFullPunct = GetInt(L"HalfWidthFullPunct", 1, path) != 0;
   s.startFullWidthEnglish = GetInt(L"StartFullWidthEnglish", 0, path) != 0;
   s.learn = GetInt(L"Learn", 1, path) != 0;
   s.appWords = GetInt(L"AppWords", 1, path) != 0;
@@ -203,7 +205,8 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"CommitOnPunct", s.commitOnPunct);
   putInt(L"ChinesePunct", s.chinesePunct);
   putInt(L"StartChinese", s.startChinese);
-  putInt(L"StartFullWidth", s.startFullWidth);
+  putInt(L"StartFullWidthZh", s.startFullWidth);
+  putInt(L"HalfWidthFullPunct", s.halfWidthFullPunct);
   putInt(L"StartFullWidthEnglish", s.startFullWidthEnglish);
   putInt(L"Learn", s.learn);
   putInt(L"AppWords", s.appWords);

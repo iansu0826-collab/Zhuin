@@ -22,9 +22,10 @@
 //   Enter commit, Esc cancel, Backspace/Delete edit
 //   Ctrl+, . ' ; [ ]  and Ctrl+Shift+: ? ! { } ( ) _   Chinese punctuation (same as ASUS Smart Input)
 //   `  (the grave-accent key)   symbol menu: Tab/PageUp/PageDown change category, arrows move, Enter picks
-//   Shift (tap)  Chinese/English     Shift+Space  full/half width (default full)
-//   Full width: Ctrl punctuation, symbol keys (Shift+9 -> （) and the symbol menu are full-width, and in
-//   English mode every printable key is. Half width: all of them are ordinary ASCII.
+//   Shift (tap)  Chinese/English     Shift+Space  full/half width (default half)
+//   Full width: every printable key (Space, symbols, punctuation, Shift+letters, mixed English,
+//   numbers) is full-width. Half width: Space, symbol keys and the symbol menu are half-width,
+//   while Ctrl Chinese punctuation stays full-width unless HalfWidthFullPunct is turned off.
 class TextService : public ITfTextInputProcessorEx,
                     public ITfThreadMgrEventSink,
                     public ITfKeyEventSink,
@@ -137,7 +138,7 @@ class TextService : public ITfTextInputProcessorEx,
   Field field_ = Field::Normal;
   std::wstring exe_;                         // this program, for the per-program Chinese / English
   bool chinese_ = true;
-  bool fullWidthZh_ = true;   // Chinese mode: punctuation / symbols
+  bool fullWidthZh_ = false;  // Chinese mode: all printable keys full-width
   bool fullWidthEn_ = false;  // English mode: every printable key
   bool shiftAlone_ = false;
   // English mode, auto-pairing: closing brackets / quotes inserted with their opening one and not

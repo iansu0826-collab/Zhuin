@@ -381,12 +381,16 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
 
   KeyInfo k;
   if (!TranslateKey(vk, &k)) {
-    // Another printable key (numeric keypad, keys of other layouts) while composing: commit
-    // first, then let the program type it after the text (not inside the composition, where
-    // the commit would leave the caret before it).
-    if (engine_.Composing() || engine_.Choosing()) {
-      wchar_t ch = ToChar(vk, lp);
-      if (ch >= 0x20 && ch != 0x7f) return Act::FlushPass;
+    // Another printable key (numeric keypad, keys of other layouts): in full-width Chinese mode
+    // printable ASCII becomes full-width; otherwise while composing, commit first and let the
+    // program type it after the text (not inside the composition).
+    wchar_t ch = ToChar(vk, lp);
+    if (ch >= 0x20 && ch != 0x7f) {
+      if (fullWidthZh_ && ch <= 0x7e) {
+        *wide = ToFull(ch);
+        return Act::WidthChar;
+      }
+      if (engine_.Composing() || engine_.Choosing()) return Act::FlushPass;
     }
     return Act::None;
   }
@@ -465,6 +469,10 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
       *eaten = TRUE;
       return S_OK;
     case Act::WidthChar:
+      if (engine_.Composing() || engine_.Choosing()) {
+        engine_.Flush();
+        ApplyResult(ctx);
+      }
       InsertText(ctx, std::wstring(1, wide));
       *eaten = TRUE;
       return S_OK;
@@ -819,9 +827,19 @@ void TextService::CheckReload() {
   unsigned long long st = FileStamp(SettingsPath());
   if (st != settingsStamp_) {
     settingsStamp_ = st;
+    const ZhuinSettings prev = settings_;
     settings_ = LoadSettings();
     window_.SetFontSize(settings_.fontSize);
     window_.SetStyle(WindowStyle(settings_));
+    if (settings_.startFullWidth != prev.startFullWidth) {
+      fullWidthZh_ = settings_.startFullWidth;
+      engine_.SetFullWidth(fullWidthZh_);
+      if (langBar_) langBar_->Update();
+    }
+    if (settings_.startFullWidthEnglish != prev.startFullWidthEnglish) {
+      fullWidthEn_ = settings_.startFullWidthEnglish;
+      if (langBar_) langBar_->Update();
+    }
     engine_.ApplySettings(settings_);
     // The settings program cleared learning data: forget it in this process too.
     const bool picks = settings_.resetPicks != resetPicks_, sentences = settings_.resetSentences != resetSentences_;

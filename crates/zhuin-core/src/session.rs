@@ -48,8 +48,13 @@ pub struct Options {
     pub chinese_punct: bool,
     /// Maximum syllables/punctuation in the buffer.
     pub max_items: usize,
-    /// Full-width (true) or half-width (false) punctuation and symbols.
+    /// Full-width (true) or half-width (false, default) Chinese mode.
+    /// In full-width mode every printable character (Space, symbols, punctuation,
+    /// Shift+letters, mixed English and numbers) is full-width.
     pub full_width: bool,
+    /// Keep Ctrl Chinese punctuation (and the Ctrl+[ / Ctrl+] list) full-width even in
+    /// half-width mode (true by default). When false, Ctrl punctuation follows `full_width`.
+    pub half_width_full_punct: bool,
     /// Offer emoji related to the word at the cursor in the candidate list.
     pub emoji: bool,
     /// Mixed Chinese/English: letters that cannot be Bopomofo typed without tones become English.
@@ -81,7 +86,8 @@ impl Default for Options {
             commit_on_punct: true,
             chinese_punct: true,
             max_items: 40,
-            full_width: true,
+            full_width: false,
+            half_width_full_punct: true,
             emoji: true,
             mixed_english: true,
             numbers: true,
@@ -346,6 +352,11 @@ pub fn to_full(c: char) -> char {
         '!'..='~' => char::from_u32(c as u32 + 0xFEE0).unwrap_or(c),
         _ => c,
     }
+}
+
+/// Full-width form of every printable ASCII character in `s`.
+pub fn to_full_str(s: &str) -> String {
+    s.chars().map(to_full).collect()
 }
 
 /// Common short English words that are also valid Bopomofo (so they cannot be detected while
@@ -777,7 +788,12 @@ impl Session {
                 while j < chars.len() && chars[j].is_ascii_alphanumeric() {
                     j += 1;
                 }
-                self.items.push(Item::Eng(chars[i..j].iter().collect()));
+                let text: String = chars[i..j].iter().collect();
+                if self.opts.full_width {
+                    self.items.push(Item::Punct(text));
+                } else {
+                    self.items.push(Item::Eng(text));
+                }
                 i = j;
             } else {
                 self.items.push(Item::Punct(c.to_string()));
@@ -1090,7 +1106,10 @@ impl Session {
                 .skip(ch.page * ps)
                 .take(ps)
                 .enumerate()
-                .map(|(i, c)| (if i / cols == row { self.opts.select_keys[i % cols] } else { ' ' }, self.shown(&c.text)))
+                .map(|(i, c)| {
+                    let t = if c.english && self.opts.full_width { to_full_str(&c.text) } else { self.shown(&c.text) };
+                    (if i / cols == row { self.opts.select_keys[i % cols] } else { ' ' }, t)
+                })
                 .collect();
         }
         let mut key = 0;
@@ -1099,11 +1118,12 @@ impl Session {
             .skip(ch.page * pp)
             .take(pp)
             .map(|c| {
+                let t = if c.english && self.opts.full_width { to_full_str(&c.text) } else { self.shown(&c.text) };
                 if self.opts.emoji_unnumbered && is_emoji_cand(c) {
-                    return (' ', self.shown(&c.text));
+                    return (' ', t);
                 }
                 key += 1;
-                (self.opts.select_keys[key - 1], self.shown(&c.text))
+                (self.opts.select_keys[key - 1], t)
             })
             .collect()
     }
@@ -1333,7 +1353,12 @@ impl Session {
                 self.choosing = Some(m.back);
             }
             CandAction::Copy => {
-                self.clipboard = Some(cand.text.trim_end().to_string());
+                let text = if cand.english && self.opts.full_width {
+                    to_full_str(cand.text.trim_end())
+                } else {
+                    self.shown(cand.text.trim_end())
+                };
+                self.clipboard = Some(text);
                 self.choosing = Some(m.back);
             }
         }
@@ -1494,7 +1519,7 @@ impl Session {
             Key::Char('`') if !shift => true, // opens the symbol menu
             Key::Char(c) => {
                 (!shift && dachen_key(c).is_some())
-                    || (self.opts.full_width && symbol_key(c, shift).is_some())
+                    || (self.opts.full_width && (symbol_key(c, shift).is_some() || (shift && c.is_ascii_alphabetic())))
                     || (!self.opts.full_width && self.opts.auto_pair && symbol_key(c, shift).is_some_and(|ch| {
                         half_pair_key(ch) && closer_for(&ch.to_string()).is_some()
                     }))
@@ -1520,7 +1545,8 @@ impl Session {
         self.symbols = None;
         self.choosing = None;
         let p = ctrl_punct_for(c, shift).unwrap();
-        let conv = |x: &str| if self.opts.full_width { x.to_string() } else { to_half(x) };
+        let full_punct = self.opts.full_width || self.opts.half_width_full_punct;
+        let conv = |x: &str| if full_punct { x.to_string() } else { to_half(x) };
         if c == '[' || c == ']' {
             // Brackets: put the default in the buffer and offer every other bracket / punctuation.
             let brackets = if c == '[' { OPEN_BRACKETS } else { CLOSE_BRACKETS };
@@ -1782,11 +1808,19 @@ impl Session {
                     self.to_english(word);
                     return true;
                 }
-                // Symbol keys follow the full/half-width mode: full-width ones are typed by us,
-                // half-width ones (and Shift+letters) are left to the application.
+                // Symbol keys and Shift+letters follow the full/half-width mode: in full-width
+                // mode all of them are typed full-width by us; in half-width mode they are left
+                // to the application (except auto-paired half-width brackets/quotes).
                 if self.opts.full_width {
                     if let Some(ch) = symbol_key(c, shift) {
                         self.punct(eng, &to_full(ch).to_string());
+                        return true;
+                    }
+                    if shift && c.is_ascii_alphabetic() {
+                        if composing {
+                            self.commit_all(eng);
+                        }
+                        self.commit.push(to_full(c.to_ascii_uppercase()));
                         return true;
                     }
                 } else if self.opts.auto_pair {
@@ -2090,7 +2124,8 @@ impl Session {
     fn open_english_menu(&mut self, eng: &Engine, i: usize) {
         let Some(Item::Eng(t)) = self.items.get(i) else { return };
         let word = t.trim_end().to_string();
-        let mut cands = vec![word.clone()];
+        let shown_word = if self.opts.full_width { to_full_str(&word) } else { word.clone() };
+        let mut cands = vec![shown_word];
         let mut keys = None;
         if is_number_word(&word) {
             // a typed number written out in Chinese, formal, grouped or full-width
@@ -2115,7 +2150,8 @@ impl Session {
             let syl = parse_stream(&keys_to_bopomofo(&format!("{} ", &word[at..])), 0);
             if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
                 split = Some((cands.len(), at));
-                cands.push(format!("{}{}", &word[..at], c.text));
+                let head = if self.opts.full_width { to_full_str(&word[..at]) } else { word[..at].to_string() };
+                cands.push(format!("{head}{}", c.text));
             }
         }
         self.eng_item = None;
@@ -2234,6 +2270,8 @@ impl Session {
                     if is_bopomofo_keys(w) && !capitalised && !is_number_word(w) {
                         out.push_str(&keys_as_bopomofo(w));
                         out.push_str(&t[w.len()..]);
+                    } else if self.opts.full_width {
+                        out.push_str(&to_full_str(t));
                     } else {
                         out.push_str(t);
                     }
@@ -2611,10 +2649,11 @@ impl Session {
                 .collect();
             let digits = typed.trim_end_matches(' ');
             if self.opts.numbers && is_digits(digits) {
+                let shown_digits = if self.opts.full_width { to_full_str(digits) } else { digits.to_string() };
                 cands.insert(cands.len().min(1), Cand { text: digits.to_string(), len: cur_len, english: true, back: 0 });
                 // ... and written out in Chinese: everyday right after it, the rest at the end
                 let forms = number_forms(digits);
-                for (j, f) in forms.into_iter().filter(|f| f != digits).enumerate() {
+                for (j, f) in forms.into_iter().filter(|f| f != digits && *f != shown_digits).enumerate() {
                     let at = if j == 0 { cands.len().min(2) } else { cands.len() };
                     cands.insert(at, Cand { text: f, len: cur_len, english: true, back: 0 });
                 }
@@ -2865,8 +2904,13 @@ impl Session {
             }
         }
         for (idx, it) in self.items.iter().enumerate() {
-            if let Item::Punct(p) | Item::Eng(p) = it {
-                units.push((idx, idx + 1, p.clone()));
+            match it {
+                Item::Punct(p) => units.push((idx, idx + 1, p.clone())),
+                Item::Eng(p) => {
+                    let text = if self.opts.full_width { to_full_str(p) } else { p.clone() };
+                    units.push((idx, idx + 1, text));
+                }
+                Item::Syl(_) => {}
             }
         }
         units.sort_by_key(|u| u.0);

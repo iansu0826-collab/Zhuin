@@ -321,6 +321,7 @@ pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *c
             "emoji" => o.emoji = on,
             "emoji_unnumbered" => o.emoji_unnumbered = on,
             "mixed_english" => o.mixed_english = on,
+            "half_width_full_punct" => o.half_width_full_punct = on,
             _ => return 0,
         }
         s.session.set_options(o);
@@ -783,7 +784,7 @@ pub unsafe extern "C" fn zhuin_session_set_mixed_english(s: *mut ZhuinSession, o
     })
 }
 
-/// Full-width (1, default) or half-width (0) punctuation and symbols.
+/// Full-width (1) or half-width (0, default) Chinese mode.
 ///
 /// # Safety
 /// `s` must be valid.
@@ -1243,22 +1244,38 @@ mod tests {
             assert_eq!(zhuin_session_composing(s), 0);
             assert!(std::fs::read_to_string(&user).unwrap().contains("你"));
 
-            // Idle space in full-width mode (default) is the full-width space; Shift+, is Chinese punctuation.
-            assert_eq!(zhuin_session_would_handle(s, ' ' as u32, 0), 1);
+            // Default Chinese mode is half-width: idle Space, Shift+symbols and Shift+letters are left
+            // to the application, while Ctrl Chinese punctuation stays full-width (half_width_full_punct=1).
+            assert_eq!(zhuin_session_would_handle(s, ' ' as u32, 0), 0);
             assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 0), 1);
             assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 1), 0);
-            assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 1);
-            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "\u{3000}");
-            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 1); // full width (default): Shift+, types ＜
-            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "＜");
-            zhuin_session_set_full_width(s, 0);
-            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 0); // half width: left to the application
-            assert_eq!(zhuin_session_ctrl_key(s, ',' as u32, 0), 1);
-            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), ",");
-            zhuin_session_set_full_width(s, 1);
+            assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 0);
+            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 0);
             assert_eq!(zhuin_session_would_handle_ctrl(s, ',' as u32, 0), 1);
             assert_eq!(zhuin_session_ctrl_key(s, ',' as u32, 0), 1);
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "，");
+
+            // Turning half_width_full_punct off restores legacy behavior: Ctrl punctuation becomes half-width.
+            assert_eq!(zhuin_session_set_option(s, c"half_width_full_punct".as_ptr(), 0), 1);
+            assert_eq!(zhuin_session_ctrl_key(s, ',' as u32, 0), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), ",");
+
+            // Full-width mode: Space, symbol keys, Shift+letters, mixed English, numbers, Ctrl punct and symbol menu are all full-width.
+            zhuin_session_set_full_width(s, 1);
+            assert_eq!(zhuin_session_would_handle(s, ' ' as u32, 0), 1);
+            assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 1), 1);
+            assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "\u{3000}");
+            assert_eq!(zhuin_session_key(s, 'a' as u32, 1), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "Ａ");
+            assert_eq!(zhuin_session_key(s, ',' as u32, 1), 1); // full width: Shift+, types ＜
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "＜");
+            assert_eq!(zhuin_session_ctrl_key(s, ',' as u32, 0), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "，");
+            type_keys(s, "hello");
+            assert_eq!(CStr::from_ptr(zhuin_session_preedit(s)).to_str().unwrap(), "ｈｅｌｌｏ");
+            zhuin_session_key(s, ZHUIN_KEY_ENTER, 0);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "ｈｅｌｌｏ");
             // backtick opens the symbol menu at its categories; a category shows a grid of symbols
             assert_eq!(zhuin_session_key(s, '`' as u32, 0), 1);
             assert_eq!(zhuin_session_choosing(s), 1);
@@ -1273,6 +1290,9 @@ mod tests {
             assert_eq!(zhuin_session_choosing(s), 0);
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "」");
             assert_eq!(zhuin_session_select_row(s, 0), 0); // nothing open any more
+            // Restore default half-width mode for subsequent checks.
+            zhuin_session_set_full_width(s, 0);
+            zhuin_session_set_option(s, c"half_width_full_punct".as_ptr(), 1);
             // picking a word candidate is remembered in picks.tsv
             type_keys(s, "g4");
             zhuin_session_key(s, ZHUIN_KEY_DOWN, 0);

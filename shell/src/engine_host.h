@@ -71,7 +71,7 @@ class EngineHost {
  private:
   static bool SwapEngineIfIdle();  // with the call lock held
   void Sync();  // before a call that may learn: this field's learning setting on the shared engine
-  bool fullWidth_ = true;
+  bool fullWidth_ = false;
   bool private_ = false;
   bool learn_ = true;
   bool tried_ = false;  // a session was attempted (the engine may have failed to load)

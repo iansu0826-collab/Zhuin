@@ -377,6 +377,7 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_session_set_option_(session_, "fuzzy_sh_s", s.fuzzyShS ? 1 : 0);
   g.zhuin_session_set_option_(session_, "typo_adjacent", s.typoAdjacent ? 1 : 0);
   g.zhuin_session_set_option_(session_, "emoji_unnumbered", s.emojiUnnumbered ? 1 : 0);
+  g.zhuin_session_set_option_(session_, "half_width_full_punct", s.halfWidthFullPunct ? 1 : 0);
 }
 
 // The engine-wide reloads below are asked for by every text service that notices the change;

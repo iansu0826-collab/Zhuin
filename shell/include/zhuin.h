@@ -67,7 +67,8 @@ int32_t zhuin_session_would_handle(ZhuinSession*, uint32_t key, int32_t shift);
 void zhuin_session_set_mixed_english(ZhuinSession*, int32_t on);
 /* Emoji related to the word at the cursor in the candidate list (1, default) or not (0). */
 void zhuin_session_set_emoji(ZhuinSession*, int32_t on);
-/* Full-width (1, default) or half-width (0): Ctrl punctuation, symbol keys and the symbol menu follow it. */
+/* Full-width (1) or half-width (0, default) Chinese mode. In full-width mode every printable
+ * character (Space, symbols, punctuation, Shift+letters, mixed English, numbers) is full-width. */
 void zhuin_session_set_full_width(ZhuinSession*, int32_t on);
 /* Ctrl(+Shift)+key: Chinese punctuation (ASUS/MS style). `key` = US-layout key without Shift
  * (',' '.' '\'' ';' '[' ']' and with shift '/' '1' '9' '0' '-' ';' '[' ']'). Returns 1 if consumed. */
@@ -129,7 +130,8 @@ void zhuin_reset_learning(ZhuinEngine*, int32_t picks, int32_t sentences);
 void zhuin_reload_learning(ZhuinEngine*);
 /* Switch a session option by name: "auto_pair" (brackets closed automatically, default 1),
    "simplified" (Simplified Chinese output, default 0), "tai" (台 for 臺, default 1), "rerank" (neural
-   reranking of the preedit, default 0; the model loads in the background), "numbers", "assoc", "emoji",
+   reranking of the preedit, default 0; the model loads in the background), "half_width_full_punct"
+   (keep Ctrl Chinese punctuation full-width in half-width mode, default 1), "numbers", "assoc", "emoji",
    "mixed_english". Returns 1 if the name is known. */
 int32_t zhuin_session_set_option(ZhuinSession*, const char* name, int32_t on);
 /* Re-read quick_text.tsv (lines `code<TAB>text`; typing the code as English offers the text). */

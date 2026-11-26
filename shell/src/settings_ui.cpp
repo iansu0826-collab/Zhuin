@@ -545,7 +545,7 @@ void SettingsUI::BuildPages() {
                             [](ZhuinSettings& s, int v) { s.perPage = std::min<int>(v, static_cast<int>(s.selectKeys.size())); }),
                      header(L"輸入模式"),
                      toggle(L"預設為中文模式", L"開啟新視窗時使用中文輸入；單按 Shift 切換中英", &ZhuinSettings::startChinese),
-                     toggle(L"中文模式預設全形", L"標點與符號使用全形；Shift＋空白 切換", &ZhuinSettings::startFullWidth),
+                     toggle(L"中文模式預設全形", L"中文模式一開始使用全形（空白、符號與英數皆全形）；Shift＋空白 切換", &ZhuinSettings::startFullWidth),
                      toggle(L"英數模式預設全形", L"英數模式下每個字元都輸入全形", &ZhuinSettings::startFullWidthEnglish),
                      toggle(L"記住每個程式的中英模式", L"切換過的程式下次沿用；終端機與程式編輯器（cmd、PowerShell、VS Code…）預設英文",
                             &ZhuinSettings::appModes),
@@ -627,6 +627,8 @@ void SettingsUI::BuildPages() {
 
   pages_.push_back({L"\xE8C1", L"標點與全形",
                     {toggle(L"使用中文標點", L"Ctrl＋符號鍵輸入中文標點（華碩智慧輸入法風格）", &ZhuinSettings::chinesePunct),
+                     toggle(L"中文半形模式維持全形標點", L"半形時 Ctrl 快速標點與括號清單仍為全形；關閉則隨半形轉成半形（舊版模式）",
+                            &ZhuinSettings::halfWidthFullPunct),
                      toggle(L"輸入標點時一併送出", L"打標點時，把組字區的字一起送出", &ZhuinSettings::commitOnPunct),
                      toggle(L"括號自動配對", L"打「（【『 等左括號時自動補上右括號，游標放在中間；打右括號會跳過補上的那個。中文半形與英數模式的 ( [ { \" 也成對",
                             &ZhuinSettings::autoPair),

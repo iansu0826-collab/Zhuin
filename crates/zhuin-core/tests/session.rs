@@ -122,7 +122,11 @@ fn ctrl_punctuation_while_composing() {
 }
 
 fn half(s: &mut Session) {
-    s.set_options(Options { full_width: false, auto_pair: false, ..Options::default() });
+    s.set_options(Options { full_width: false, half_width_full_punct: false, auto_pair: false, ..Options::default() });
+}
+
+fn full(s: &mut Session) {
+    s.set_options(Options { full_width: true, ..Options::default() });
 }
 
 #[test]
@@ -142,8 +146,8 @@ fn half_width_shift_symbols_are_left_to_the_application() {
 
 #[test]
 fn full_width_symbol_keys_are_typed_full_width() {
-    let (mut e, mut s) = (engine(), Session::new()); // full width is the default
-    s.set_options(Options { auto_pair: false, ..Options::default() }); // one symbol per key here
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(Options { full_width: true, auto_pair: false, ..Options::default() }); // one symbol per key here
     for (c, shift, want) in [('9', true, "（"), ('0', true, "）"), ('/', true, "？"), ('1', true, "！"),
                              (',', true, "＜"), ('[', false, "［"), (']', true, "｝"), ('=', false, "＝"),
                              ('\'', true, "＂"), ('`', true, "～"), ('2', true, "＠")] {
@@ -151,13 +155,96 @@ fn full_width_symbol_keys_are_typed_full_width() {
         assert!(s.handle_key(&mut e, Key::Char(c), shift), "{c} {shift}");
         assert_eq!(s.take_commit(), want, "{c} {shift}");
     }
-    // letters are not symbols: Shift+A stays with the application
-    assert!(!s.would_handle(Key::Char('a'), true));
-    assert!(!s.handle_key(&mut e, Key::Char('a'), true));
+    // Shift+letters in full-width mode are full-width uppercase letters
+    assert!(s.would_handle(Key::Char('a'), true));
+    assert!(s.handle_key(&mut e, Key::Char('a'), true));
+    assert_eq!(s.take_commit(), "Ａ");
     // while composing, a full-width symbol commits the sentence with it
     typ(&mut s, &mut e, "su3cl3");
     assert!(s.handle_key(&mut e, Key::Char('9'), true));
     assert_eq!(s.take_commit(), "你好（");
+}
+
+#[test]
+fn full_width_chinese_mode_converts_english_and_numbers_to_full_width() {
+    let (mut e, mut s) = (engine(), Session::new());
+    full(&mut s);
+    // Mixed English + trailing space
+    typ(&mut s, &mut e, "hello ");
+    assert_eq!(s.preedit(), "ｈｅｌｌｏ　");
+    typ(&mut s, &mut e, "su3");
+    assert_eq!(s.preedit(), "ｈｅｌｌｏ　你");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "ｈｅｌｌｏ　你");
+
+    // Capitalised English in a sentence
+    typ(&mut s, &mut e, "su3i");
+    s.handle_key(&mut e, Key::Char('p'), true);
+    typ(&mut s, &mut e, "hone");
+    assert_eq!(s.preedit(), "你ｉＰｈｏｎｅ");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你ｉＰｈｏｎｅ");
+
+    // Chinese straight after an English word still splits cleanly
+    typ(&mut s, &mut e, "hellosu3cl3");
+    assert_eq!(s.preedit(), "ｈｅｌｌｏ你好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "ｈｅｌｌｏ你好");
+
+    // Numbers: continuous digits, decimals, lone 3/5/1
+    for (keys, want) in [("3", "３"), ("2025", "２０２５"), ("3.14", "３．１４"), ("5", "５"), ("1 ", "１"), ("30su3", "３０你")] {
+        typ(&mut s, &mut e, keys);
+        s.handle_key(&mut e, Key::Enter, false);
+        assert_eq!(s.take_commit(), want, "keys={keys}");
+    }
+
+    // Short English candidate in full-width mode
+    typ(&mut s, &mut e, "so ");
+    s.handle_key(&mut e, Key::Down, false);
+    let idx = s.page_candidates().iter().position(|(_, t)| t == "ｓｏ　").expect("full-width so candidate");
+    s.select_row(&mut e, idx);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "ｓｏ　");
+
+    // Up (Bopomofo raw commit) keeps capitalised English full-width
+    typ(&mut s, &mut e, "su3i");
+    s.handle_key(&mut e, Key::Char('p'), true);
+    typ(&mut s, &mut e, "hone");
+    s.handle_key(&mut e, Key::Up, false);
+    assert_eq!(s.take_commit(), "ㄋㄧˇｉＰｈｏｎｅ");
+}
+
+#[test]
+fn default_chinese_mode_is_half_width_with_full_width_ctrl_punctuation() {
+    let (mut e, mut s) = (engine(), Session::new());
+    assert!(!s.options().full_width);
+    assert!(s.options().half_width_full_punct);
+    // Idle Space is half-width (left to application)
+    assert!(!s.would_handle(Key::Char(' '), false));
+    assert!(!s.handle_key(&mut e, Key::Char(' '), false));
+    // Direct symbol keys (without auto-pair) and Shift+letters are half-width
+    assert!(!s.would_handle(Key::Char(','), true));
+    assert!(!s.would_handle(Key::Char('a'), true));
+    // Backtick symbol menu is half-width
+    s.handle_key(&mut e, Key::Char('`'), false);
+    s.handle_key(&mut e, Key::Char('1'), false);
+    assert_eq!(s.page_candidates()[0].1, ",");
+    s.handle_key(&mut e, Key::Char('`'), false);
+    // Ctrl Chinese punctuation and Ctrl+[ / Ctrl+] bracket list remain full-width
+    s.set_options(Options { auto_pair: false, ..Options::default() });
+    for (c, shift, want) in [
+        (',', false, "，"), ('.', false, "。"), ('\'', false, "、"), (';', false, "；"),
+        (';', true, "："), ('/', true, "？"), ('1', true, "！"), ('[', false, "「"),
+        (']', false, "」"), ('[', true, "『"), (']', true, "』"), ('9', true, "（"),
+        ('0', true, "）"), ('-', true, "—"),
+    ] {
+        assert!(s.ctrl_key(&mut e, c, shift), "{c} {shift}");
+        if c == '[' || c == ']' {
+            assert_eq!(s.page_candidates()[0].1, want);
+            s.handle_key(&mut e, Key::Enter, false);
+        }
+        assert_eq!(s.take_commit(), want, "{c} {shift}");
+    }
 }
 
 #[test]
@@ -214,8 +301,9 @@ fn punctuation_off_passes_ctrl_keys_through() {
 #[test]
 fn backtick_opens_the_symbol_menu_and_enter_picks_a_symbol() {
     let (mut e, mut s) = (engine(), Session::new());
+    full(&mut s);
     assert!(s.would_handle(Key::Char('`'), false));
-    assert!(s.would_handle(Key::Char('`'), true)); // Shift+` types a full-width ～ (default full width)
+    assert!(s.would_handle(Key::Char('`'), true)); // Shift+` types a full-width ～ in full-width mode
     assert!(s.handle_key(&mut e, Key::Char('`'), false));
     assert!(s.is_choosing());
     // first the categories, each with a few of its symbols
@@ -286,7 +374,7 @@ fn symbol_menu_pages_and_closes_with_backtick() {
 #[test]
 fn symbol_menu_while_composing_inserts_into_the_buffer() {
     let (mut e, mut s) = (engine(), Session::new());
-    s.set_options(Options { commit_on_punct: false, ..Options::default() });
+    s.set_options(Options { full_width: true, commit_on_punct: false, ..Options::default() });
     typ(&mut s, &mut e, "su3");
     s.handle_key(&mut e, Key::Char('`'), false);
     s.handle_key(&mut e, Key::Char('1'), false); // 常用標點
@@ -521,6 +609,7 @@ fn tone_sandhi_of_bu_and_yi_is_accepted_both_ways() {
 #[test]
 fn mouse_click_picks_a_symbol_row() {
     let (mut e, mut s) = (engine(), Session::new());
+    full(&mut s);
     assert!(!s.select_row(&mut e, 0)); // nothing open
     s.handle_key(&mut e, Key::Char('`'), false);
     assert!(s.select_row(&mut e, 1)); // click a category: brackets 「 」 『 ...
@@ -1238,7 +1327,7 @@ fn deleted_user_words_disappear() {
 #[test]
 fn brackets_are_closed_automatically() {
     let (mut e, mut s) = (engine(), Session::new());
-    // Ctrl+[ : 「」 with the cursor inside; typing goes in between
+    // Ctrl+[ : 「」 with the cursor inside (full-width even in default half-width mode)
     ctrl(&mut s, &mut e, '[', false);
     s.handle_key(&mut e, Key::Esc, false); // keep the default bracket
     typ(&mut s, &mut e, "su3");
@@ -1249,6 +1338,7 @@ fn brackets_are_closed_automatically() {
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "「你」好");
     // Shift+9 (full width): （）
+    full(&mut s);
     s.handle_key(&mut e, Key::Char('9'), true);
     typ(&mut s, &mut e, "su3");
     s.handle_key(&mut e, Key::Enter, false);
@@ -1264,7 +1354,7 @@ fn brackets_are_closed_automatically() {
     assert_eq!(s.preedit(), "《》");
     s.reset();
     // switched off
-    s.set_options(Options { auto_pair: false, ..Options::default() });
+    s.set_options(Options { full_width: true, auto_pair: false, ..Options::default() });
     s.handle_key(&mut e, Key::Char('9'), true);
     assert_eq!(s.take_commit(), "（");
 }
@@ -1273,6 +1363,7 @@ fn brackets_are_closed_automatically() {
 fn quotes_and_half_width_brackets_are_closed_automatically_too() {
     let (mut e, mut s) = (engine(), Session::new());
     // Full width: Shift+' gives ＂＂ with the cursor inside.
+    full(&mut s);
     s.handle_key(&mut e, Key::Char('\''), true);
     typ(&mut s, &mut e, "su3");
     assert_eq!(s.preedit(), "＂你＂");
@@ -1719,6 +1810,7 @@ fn a_word_chosen_once_is_used_in_other_sentences_and_forget_is_per_word() {
 #[test]
 fn a_commit_inside_a_bracket_pair_keeps_the_caret_inside() {
     let (mut e, mut s) = (engine(), Session::new());
+    full(&mut s);
     // Text typed inside an auto-paired bracket/quote + Enter: caret jumps AFTER the closing symbol.
     s.handle_key(&mut e, Key::Char('9'), true); // （）
     typ(&mut s, &mut e, "su3");
@@ -1815,6 +1907,12 @@ fn shift_arrows_select_and_enter_adds_the_selection_as_a_user_word() {
 #[test]
 fn idle_space_is_full_width_in_full_width_mode() {
     let (mut e, mut s) = (engine(), Session::new());
+    // Default Chinese mode is half-width: idle Space is left to the application.
+    assert!(!s.options().full_width);
+    assert!(!s.would_handle(Key::Char(' '), false));
+    assert!(!s.handle_key(&mut e, Key::Char(' '), false));
+    // Full-width mode: idle Space types the full-width space (U+3000).
+    full(&mut s);
     assert!(s.options().full_width);
     assert!(s.would_handle(Key::Char(' '), false));
     assert!(!s.would_handle(Key::Char(' '), true)); // Shift+Space switches the width

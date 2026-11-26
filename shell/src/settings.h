@@ -16,7 +16,8 @@ struct ZhuinSettings {
   bool appWords = true;                    // Start search and Store apps may read the user words (ShareWithSandboxedApps)
   bool emoji = true;                       // emoji in the candidate list
   bool mixedEnglish = true;                // letters that cannot be Bopomofo become English
-  bool startFullWidth = true;              // Chinese mode starts full-width (punctuation and symbols)
+  bool startFullWidth = false;             // Chinese mode starts full-width (off by default: half-width)
+  bool halfWidthFullPunct = true;          // Chinese half-width mode keeps Ctrl Chinese punctuation full-width
   bool startFullWidthEnglish = false;      // English mode starts full-width (every printable key)
   int fontSize = 14;                       // candidate window font size (pt)
   bool numbers = true;                     // number keys type digits where they cannot be Bopomofo

@@ -78,6 +78,8 @@ fn random_options(r: &mut Rng) -> Options {
     o.per_page = 3 + r.below(8) as usize;
     o.commit_on_punct = r.chance(50);
     o.chinese_punct = r.chance(70);
+    o.full_width = r.chance(40);
+    o.half_width_full_punct = r.chance(70);
     o.emoji = r.chance(70);
     o.mixed_english = r.chance(80);
     o.numbers = r.chance(80);

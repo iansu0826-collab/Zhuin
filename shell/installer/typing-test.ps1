@@ -277,17 +277,21 @@ Check 'the text was committed as usual' ($t5.EndsWith($nh))
 [T]::Tap(0x0D)
 
 # Brackets and quotes come in pairs in every mode, the caret between them; a closing key typed
-# right before the added partner steps over it.
-Write-Host '--- Brackets and quotes in pairs (Chinese half width, English half and full width)'
+# right before the added partner steps over it. Chinese mode starts in half-width by default.
+Write-Host '--- Brackets and quotes in pairs (Chinese half/full width, English half/full width)'
 function Tail($n) { $t = WpfText; Write-Host "INFO  text: '$t'"; if ($t.Length -ge $n) { $t.Substring($t.Length - $n) } else { $t } }
-[T]::Chord([uint16[]](0x10), 0x20)   # Shift+Space: Chinese, half width
+[T]::Tap(0x20)                       # Space in default Chinese half-width: half-width space
+Check 'Chinese half width (default): Space gives ASCII space' ((Tail 1) -eq ' ')
 [T]::Type('(')
 [T]::Tap(0x0D)                       # committed: the caret stays between the brackets
 Check 'Chinese half width: ( gives ()' ((Tail 2) -eq '()')
 [T]::Tap(0x23)                       # End: past )
-[T]::Chord([uint16[]](0x10), 0x20)   # back to full width
+[T]::Chord([uint16[]](0x10), 0x20)   # Shift+Space: Chinese, full width
 [T]::Tap(0x20)                       # Space with nothing composed: the full-width space
 Check 'Chinese full width: Space gives U+3000' ((Tail 1) -eq ([regex]::Unescape('\u3000')))
+[T]::Type('A')
+Check 'Chinese full width: Shift+A gives full-width A' ((Tail 1) -eq ([regex]::Unescape('\uFF21')))
+[T]::Chord([uint16[]](0x10), 0x20)   # back to half width
 [T]::Tap(0x0D)
 [T]::Tap(0x10)                       # Shift alone: English
 Start-Sleep -Milliseconds 300
@@ -334,7 +338,19 @@ if ($edgeOk) {
   function EdgeClear { [T]::Chord([uint16[]](0x11), 0x41); [T]::Tap(0x2E); Start-Sleep -Milliseconds 300 }
   function EdgeCase($name, $want) { $got = EdgeState; Write-Host "INFO  edge $name -> $got"; Check "Edge: $name gives $want" ($got -eq $want) }
   $nh = [regex]::Unescape('\u4f60\u597d')   # the sample model's su3cl3
-  # Chinese, then a full-width symbol (committed with the text), then Enter: the caret stays after it.
+  # Default Chinese mode is half-width: symbol keys pass through after Chinese text, while
+  # Ctrl+punctuation with nothing composed still inserts full-width Chinese punctuation.
+  EdgeClear; [T]::Type('su3cl3+'); [T]::Tap(0x0D)
+  EdgeCase "half width (default) su3cl3 + Enter" ('"' + $nh + '+\n"|4')
+  EdgeClear
+  [T]::Chord([uint16[]](0x11), 0xBC); EdgeCase "Ctrl+, alone" ('"' + [regex]::Unescape('\uff0c') + '"|1')
+  [T]::Chord([uint16[]](0x11), 0xBE); EdgeCase "Ctrl+. alone" ('"' + [regex]::Unescape('\uff0c\u3002') + '"|2')
+  [T]::Chord([uint16[]](0x11), 0xDE); EdgeCase "Ctrl+' alone" ('"' + [regex]::Unescape('\uff0c\u3002\u3001') + '"|3')
+  [T]::Chord([uint16[]](0x11, 0x10), 0xBF); EdgeCase "Ctrl+Shift+? alone" ('"' + [regex]::Unescape('\uff0c\u3002\u3001\uff1f') + '"|4')
+  # The numeric keypad's + (half-width mode: passed through after the committed text).
+  EdgeClear; [T]::Type('su3cl3'); [T]::Tap(0x6B); [T]::Tap(0x0D); EdgeCase "su3cl3 keypad+ Enter" ('"' + $nh + '+\n"|4')
+  # Switch to full-width Chinese mode: symbol keys and brackets become full-width.
+  [T]::Chord([uint16[]](0x10), 0x20)
   EdgeClear; [T]::Type('su3cl3+'); EdgeCase "su3cl3 +" ('"' + $nh + [regex]::Unescape('\uff0b') + '"|3')
   [T]::Tap(0x0D); EdgeCase "su3cl3 + Enter" ('"' + $nh + [regex]::Unescape('\uff0b') + '\n"|4')
   foreach ($k in '!', '?', ':', '*', '$', '%') {
@@ -342,26 +358,14 @@ if ($edgeOk) {
     $st = EdgeState; Write-Host "INFO  edge su3cl3 $k Enter -> $st"
     Check "Edge: su3cl3 $k Enter keeps the caret at the end" ($st.EndsWith('\n"|4'))
   }
-  # Ctrl+punctuation with nothing composed (inserted directly, no composition): the caret after
-  # each mark (Word left it before ， 。 、).
-  EdgeClear
-  [T]::Chord([uint16[]](0x11), 0xBC); EdgeCase "Ctrl+, alone" ('"' + [regex]::Unescape('\uff0c') + '"|1')
-  [T]::Chord([uint16[]](0x11), 0xBE); EdgeCase "Ctrl+. alone" ('"' + [regex]::Unescape('\uff0c\u3002') + '"|2')
-  [T]::Chord([uint16[]](0x11), 0xDE); EdgeCase "Ctrl+' alone" ('"' + [regex]::Unescape('\uff0c\u3002\u3001') + '"|3')
-  [T]::Chord([uint16[]](0x11, 0x10), 0xBF); EdgeCase "Ctrl+Shift+? alone" ('"' + [regex]::Unescape('\uff0c\u3002\u3001\uff1f') + '"|4')
-  # The numeric keypad's + (a key the IME does not convert): after the committed text.
-  EdgeClear; [T]::Type('su3cl3'); [T]::Tap(0x6B); [T]::Tap(0x0D); EdgeCase "su3cl3 keypad+ Enter" ('"' + $nh + '+\n"|4')
-  # A bracket pair: the caret stays inside, also when the composition ends (Shift to English).
+  # A bracket pair in full-width mode: the caret stays inside, also when the composition ends (Shift to English).
   EdgeClear; [T]::Type('('); EdgeCase "(" ('"' + [regex]::Unescape('\uff08\uff09') + '"|1')
   [T]::Tap(0x10); Start-Sleep -Milliseconds 300; [T]::Type('ab')
   EdgeCase "( Shift ab" ('"' + [regex]::Unescape('\uff08') + 'ab' + [regex]::Unescape('\uff09') + '"|3')
   [T]::Tap(0x10); Start-Sleep -Milliseconds 300
   EdgeClear; [T]::Type('(su3'); [T]::Tap(0x0D); EdgeCase "( su3 Enter" ('"' + [regex]::Unescape('\uff08\u4f60\uff09') + '"|2')
   [T]::Type(')'); EdgeCase "( su3 Enter )" ('"' + [regex]::Unescape('\uff08\u4f60\uff09') + '"|3')
-  # Half width: the symbol goes to the program after the Chinese text.
-  EdgeClear; [T]::Chord([uint16[]](0x10), 0x20); [T]::Type('su3cl3+'); [T]::Tap(0x0D)
-  EdgeCase "half width su3cl3 + Enter" ('"' + $nh + '+\n"|4')
-  [T]::Chord([uint16[]](0x10), 0x20)
+  [T]::Chord([uint16[]](0x10), 0x20)   # back to half width
   Stop-Process -Id $ep.Id -Force -ErrorAction SilentlyContinue
   Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 }
