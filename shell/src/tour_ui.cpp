@@ -257,10 +257,11 @@ void TourUI::SetStep(int step) {
   Layout();
 }
 
-void TourUI::SetImeActive(bool active) {
-  if (imeActive_ == active) return;
+bool TourUI::SetImeActive(bool active) {
+  if (imeActive_ == active) return false;
   imeActive_ = active;
   if (active) MarkCompleted(0);
+  return true;
 }
 
 void TourUI::SetDefaultDone(bool done) {
@@ -330,8 +331,10 @@ bool TourUI::PracticeRect(Rect* out) const {
   Rect r = practiceBox_;
   r.top -= scroll_;
   r.bottom -= scroll_;
-  // Hide if scrolled out of the visible viewport above footer
-  if (r.bottom <= 8.0f || r.top >= h_ - footerH_ - 4.0f) return false;
+  // Clip cleanly inside the viewport above the bottom footer so RichEdit never overlaps it.
+  r.top = std::max(r.top, 4.0f);
+  r.bottom = std::min(r.bottom, h_ - footerH_ - 4.0f);
+  if (r.bottom - r.top < 22.0f) return false;
   *out = r;
   return true;
 }
@@ -818,8 +821,8 @@ float TourUI::ItemTextRight(const Item& it) const {
 void TourUI::Layout() {
   if (steps_.empty() || !dwrite_) return;
   railW_ = std::round(std::clamp(w_ * 0.25f, 224.0f, 268.0f));
-  railTop_ = std::round(88.0f * ts_);
-  railItemH_ = std::round(std::clamp((h_ - railTop_ - 110.0f) / static_cast<float>(steps_.size()), 46.0f, 58.0f));
+  railTop_ = std::round(std::min(108.0f, 88.0f * ts_));
+  railItemH_ = std::round(std::clamp((h_ - railTop_ - 110.0f) / static_cast<float>(steps_.size()), 38.0f, 58.0f));
   footerH_ = std::round(64.0f * std::min(ts_, 1.2f));
 
   // Rail skip button

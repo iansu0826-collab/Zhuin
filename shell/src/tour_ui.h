@@ -57,7 +57,7 @@ class TourUI {
   int Step() const { return step_; }
   int StepCount() const { return static_cast<int>(steps_.size()); }
   void SetStep(int step);
-  void SetImeActive(bool active);
+  bool SetImeActive(bool active);
   void SetDefaultDone(bool done);
   void SetPracticeFocused(bool focused);
   // Called whenever the RichEdit practice box text changes.

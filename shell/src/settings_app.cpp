@@ -1195,6 +1195,9 @@ HWND g_tourEdit = nullptr;
 HFONT g_tourPhFont = nullptr;
 HBRUSH g_tourEditBrush = nullptr;
 COLORREF g_tourEditBg = 0;
+COLORREF g_tourStyledBg = CLR_INVALID, g_tourStyledFg = CLR_INVALID;
+UINT g_tourStyledDpi = 0;
+float g_tourStyledSize = 0.0f;
 RECT g_tourEditRect = {};
 constexpr UINT_PTR kTourAnimTimer = 11;
 constexpr UINT_PTR kTourImeTimer = 12;
@@ -1202,21 +1205,28 @@ constexpr UINT_PTR kTourImeTimer = 12;
 float TourDip(int px) { return px * 96.0f / static_cast<float>(g_tourDpi); }
 int TourPx(float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(g_tourDpi) / 96.0f)); }
 
-void TourStylePractice() {
+void TourStylePractice(bool force = false) {
   if (!g_tourEdit || !g_tour) return;
   COLORREF bg = 0, fg = 0;
   g_tour->EditColors(&bg, &fg);
+  const float sz = g_tour->BodySize();
+  if (!force && bg == g_tourStyledBg && fg == g_tourStyledFg && g_tourDpi == g_tourStyledDpi && sz == g_tourStyledSize)
+    return;
+  g_tourStyledBg = bg;
+  g_tourStyledFg = fg;
+  g_tourStyledDpi = g_tourDpi;
+  g_tourStyledSize = sz;
   SendMessageW(g_tourEdit, EM_SETBKGNDCOLOR, 0, static_cast<LPARAM>(bg));
   CHARFORMAT2W cf = {};
   cf.cbSize = sizeof(cf);
   cf.dwMask = CFM_COLOR | CFM_FACE | CFM_SIZE;
   cf.crTextColor = fg;
-  cf.yHeight = static_cast<LONG>(std::lround(g_tour->BodySize() * 15.0f));  // DIP -> twips
+  cf.yHeight = static_cast<LONG>(std::lround(sz * 15.0f));  // DIP -> twips
   wcscpy_s(cf.szFaceName, L"Microsoft JhengHei UI");
   SendMessageW(g_tourEdit, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&cf));
   SendMessageW(g_tourEdit, EM_SETCHARFORMAT, SCF_ALL, reinterpret_cast<LPARAM>(&cf));
   if (g_tourPhFont) DeleteObject(g_tourPhFont);
-  g_tourPhFont = CreateFontW(-TourPx(g_tour->BodySize() * 0.94f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+  g_tourPhFont = CreateFontW(-TourPx(sz * 0.94f), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft JhengHei UI");
   InvalidateRect(g_tourEdit, nullptr, TRUE);
 }
@@ -1225,6 +1235,7 @@ void TourPlacePractice() {
   if (!g_tourEdit || !g_tour) return;
   TourUI::Rect box;
   if (!g_tour->PracticeRect(&box)) {
+    if (GetFocus() == g_tourEdit) SetFocus(GetParent(g_tourEdit));
     if (IsWindowVisible(g_tourEdit)) ShowWindow(g_tourEdit, SW_HIDE);
     return;
   }
@@ -1312,15 +1323,15 @@ void TourPerform(HWND hwnd, TourUI::Action a) {
       }
       break;
     case A::SwitchToZhuin:
-      ActivateZhuinProfile();
       if (g_tourEdit && IsWindowVisible(g_tourEdit)) SetFocus(g_tourEdit);
+      ActivateZhuinProfile();
       g_tour->SetImeActive(IsZhuinActive());
       break;
     case A::ResetPractice:
       if (g_tourEdit) {
         const std::wstring sample = g_tour->PracticeResetText();
         SetWindowTextW(g_tourEdit, sample.c_str());
-        TourStylePractice();
+        TourStylePractice(true);
         const int len = static_cast<int>(sample.size());
         SendMessageW(g_tourEdit, EM_SETSEL, len, len);
         SetFocus(g_tourEdit);
@@ -1329,7 +1340,7 @@ void TourPerform(HWND hwnd, TourUI::Action a) {
     case A::ClearPractice:
       if (g_tourEdit) {
         SetWindowTextW(g_tourEdit, L"");
-        TourStylePractice();
+        TourStylePractice(true);
         SetFocus(g_tourEdit);
       }
       break;
@@ -1398,6 +1409,12 @@ LRESULT CALLBACK TourPracticeSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UI
       }
       return r;
     }
+    case WM_MOUSEWHEEL:
+      if (SendMessageW(h, EM_GETLINECOUNT, 0, 0) <= 2) {
+        SendMessageW(GetParent(h), msg, wp, lp);
+        return 0;
+      }
+      break;
     case WM_NCDESTROY:
       RemoveWindowSubclass(h, TourPracticeSubclass, 1);
       break;
@@ -1542,9 +1559,7 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       if (wp == kTourImeTimer) {
-        const bool active = IsZhuinActive();
-        g_tour->SetImeActive(active);
-        InvalidateRect(hwnd, nullptr, FALSE);
+        if (g_tour->SetImeActive(IsZhuinActive())) TourRedraw(hwnd);
         return 0;
       }
       break;
@@ -1590,6 +1605,13 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       TourPerform(hwnd, g_tour->Key(wp, GetKeyState(VK_SHIFT) < 0));
       if (IsWindow(hwnd)) TourRedraw(hwnd);
       return 0;
+    case WM_SYSKEYDOWN:
+      if (wp == VK_LEFT || wp == VK_RIGHT) {
+        TourPerform(hwnd, g_tour->Key(wp, GetKeyState(VK_SHIFT) < 0));
+        if (IsWindow(hwnd)) TourRedraw(hwnd);
+        return 0;
+      }
+      break;
     case WM_DESTROY:
       KillTimer(hwnd, kTourAnimTimer);
       KillTimer(hwnd, kTourImeTimer);
@@ -1608,6 +1630,9 @@ bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
   g_tourOpenSettings = false;
   g_tourLastStep = 0;
   g_tourEditRect = {};
+  g_tourStyledBg = g_tourStyledFg = CLR_INVALID;
+  g_tourStyledDpi = 0;
+  g_tourStyledSize = 0.0f;
 
   WNDCLASSEXW wc = {};
   wc.cbSize = sizeof(wc);
