@@ -911,17 +911,14 @@ bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
 
 namespace {
 bool IsHan(wchar_t c) { return (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xD800 && c <= 0xDFFF); }
-bool IsDachenAscii(wchar_t c) {
-  return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
-         c == L',' || c == L'.' || c == L'/' || c == L';' || c == L'-' || c == L' ';
-}
+bool IsRescuableAscii(wchar_t c) { return c >= 0x20 && c <= 0x7E; }
 }  // namespace
 
 bool TextService::StartReconversion(ITfContext* ctx) {
   if (field_ == Field::Secure || !engine_.Ensure()) return false;
   // First read what to reconvert without mutating document selection: the selection (at most 32
-  // Chinese characters or 120 ASCII Dachen keys), or else the run of Chinese characters (up to 8)
-  // or ASCII Dachen keys (up to 48) right before the caret.
+  // Chinese characters or 120 ASCII keys), or else the run of Chinese characters (up to 8)
+  // or printable ASCII keys (up to 120) right before the caret.
   std::wstring text;
   bool scannedBackward = false;
   auto* readSession = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
@@ -946,7 +943,7 @@ bool TextService::StartReconversion(ITfContext* ctx) {
       }
     } else {
       LONG moved = 0;
-      if (SUCCEEDED(r->ShiftStart(ec, -48, &moved, nullptr)) && moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 48, &n)) && n > 0) {
+      if (SUCCEEDED(r->ShiftStart(ec, -120, &moved, nullptr)) && moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 120, &n)) && n > 0) {
         if (IsHan(buf[n - 1])) {
           ULONG minK = n > 8 ? n - 8 : 0;
           ULONG k = n;
@@ -957,9 +954,9 @@ bool TextService::StartReconversion(ITfContext* ctx) {
             text.assign(buf + k, n - k);
             scannedBackward = true;
           }
-        } else if (IsDachenAscii(buf[n - 1])) {
+        } else if (IsRescuableAscii(buf[n - 1])) {
           ULONG k = n;
-          while (k > 0 && IsDachenAscii(buf[k - 1])) {
+          while (k > 0 && IsRescuableAscii(buf[k - 1])) {
             if (buf[k - 1] == L' ' && k >= 2 && buf[k - 2] == L' ') break;
             --k;
           }

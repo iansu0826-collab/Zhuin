@@ -361,7 +361,7 @@ struct XRayWndState {
       SetWindowTextW(hKeys, L"suu3cll3jji372kqq/6uu.3");
     } else if (id == kIdBtnRescue) {
       SetWindowTextW(hCtx, L"");
-      SetWindowTextW(hKeys, L"rup wu0 wu0 fu4cp3cl3");
+      SetWindowTextW(hKeys, L"ji3vu;3ul4a93u w96iPhoneyji4jo6g/ b4xu3j4");
     } else if (id == kIdBtnClear) {
       SetWindowTextW(hCtx, L"");
       SetWindowTextW(hKeys, L"");

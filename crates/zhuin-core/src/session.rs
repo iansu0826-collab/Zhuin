@@ -1152,24 +1152,35 @@ impl Session {
         true
     }
 
-    /// Rescue a forgotten-to-switch-IME ASCII Dachen key sequence (e.g. `"rup wu0 wu0 fu4cp3cl3"`
-    /// or toneless `"rupwu0wu0fucpcl"`) directly into a Chinese composition.
+    /// Rescue a forgotten-to-switch-IME ASCII key sequence directly into a Chinese (or mixed
+    /// Chinese-English) composition.
+    ///
+    /// Two-stage strategy:
+    /// 1. **Key-replay stage** (when not in toneless mode): replays the ASCII characters through
+    ///    `Session::handle_key` with mixed-English, number, typo-tolerance, and missed-tone rescue
+    ///    intact. Mixed-case letters (e.g. `iPhone`, `MacBook`) preserve `Shift` so English words
+    ///    stay untouched while surrounding Zhuyin decodes normally (`ji3vu;3ul4a93u w96iPhoneyji4jo6g/ b4xu3j4`
+    ///    -> `我想要買一台iPhone作為生日禮物`). Pure ALL-CAPS strings with tone keys (accidental
+    ///    Caps Lock like `SU3CL3`) are normalized to lowercase before replay.
+    /// 2. **Toneless lattice fallback**: if `opts.toneless` is enabled, or if Stage 1 produced no
+    ///    Chinese characters (e.g. toneless `sucl` / `rupwu0wu0fucpcl`) and all characters are
+    ///    valid Dachen keys (not a plain known English word), decodes via the symbol-level lattice.
     fn reconvert_ascii_keys(&mut self, eng: &mut Engine, text: &str) -> bool {
         let trimmed = text.trim_start_matches(' ');
         let chars: Vec<char> = trimmed.chars().collect();
         if chars.is_empty() || chars.len() > 120 {
             return false;
         }
-        // Every character must be a valid Dachen key (including Space for first tone).
-        if !chars.iter().all(|&c| dachen_key(c).is_some()) {
+        // Only single-line printable ASCII can be rescued as keyboard input.
+        if !chars.iter().all(|&c| c.is_ascii() && !c.is_ascii_control()) {
             return false;
         }
         let is_tone_key = |c: char| matches!(c, '3' | '4' | '6' | '7' | ' ');
-        let has_body = chars.iter().any(|&c| !is_tone_key(c));
+        let has_body = chars.iter().any(|&c| dachen_key(c).is_some() && !is_tone_key(c));
         if !has_body {
             return false;
         }
-        // Do not hijack a plain known English word (e.g. "hello") that has no tone keys.
+        // Do not hijack a plain known English word (e.g. "hello") that has no marked tone keys.
         let has_marked_tone = chars.iter().any(|&c| matches!(c, '3' | '4' | '6' | '7'));
         if !has_marked_tone {
             let trimmed_word = trimmed.trim_end_matches(' ');
@@ -1180,50 +1191,119 @@ impl Session {
             }
         }
 
+        let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
+
+        // Detect accidental Caps Lock (e.g. "SU3CL3", "RUP WU0 WU0 FU4CP3CL3"):
+        // uppercase letters present, zero lowercase letters -> normalize to lowercase.
+        let has_upper = chars.iter().any(|c| c.is_ascii_uppercase());
+        let has_lower = chars.iter().any(|c| c.is_ascii_lowercase());
+        let is_caps_lock = has_upper && !has_lower;
+
+        // Stage 1: full `Session::handle_key` replay (preserves mixed English like iPhone/iphone,
+        // numbers like 16/2025, punctuation, duplicate-key collapse, and missed-tone rescue).
+        if !self.opts.toneless {
+            let saved_opts = self.opts.clone();
+            let saved_learning = eng.learning();
+            self.reset();
+            self.opts.mixed_english = true;
+            self.opts.numbers = true;
+            self.opts.commit_on_punct = false;
+            self.opts.auto_pair = false;
+            self.opts.assoc = false;
+            self.opts.max_items = 120;
+            eng.set_learning(false);
+
+            for &raw_c in &chars {
+                let c = if is_caps_lock { raw_c.to_ascii_lowercase() } else { raw_c };
+                if c.is_ascii_uppercase() {
+                    if !self.is_composing() {
+                        // Capitalized English word at the very start of the rescued text (e.g. "MacBook ...").
+                        self.to_english(c.to_string());
+                        self.refresh(eng);
+                    } else {
+                        let _ = self.handle_key(eng, Key::Char(c.to_ascii_lowercase()), true);
+                    }
+                } else if dachen_key(c).is_some() {
+                    if c == ' ' && !self.is_composing() {
+                        self.items.insert(self.cursor, Item::Punct(" ".to_string()));
+                        self.cursor += 1;
+                    } else {
+                        let _ = self.handle_key(eng, Key::Char(c), false);
+                    }
+                } else if self.eng_item.is_some() && matches!(c, '\'' | '_' | '+' | '#') {
+                    if let Some(i) = self.eng_item {
+                        if let Some(Item::Eng(w)) = self.items.get_mut(i) {
+                            w.push(c);
+                        }
+                    }
+                } else {
+                    self.finalize_pending();
+                    self.eng_item = None;
+                    let p = if self.opts.full_width { to_full(c).to_string() } else { c.to_string() };
+                    self.items.insert(self.cursor, Item::Punct(p));
+                    self.cursor += 1;
+                }
+            }
+
+            // Close any stray menus/commit buffers produced during replay and restore user options.
+            self.choosing = None;
+            self.cand_menu = None;
+            self.quick = None;
+            self.symbols = None;
+            self.assoc = None;
+            self.commit.clear();
+            self.opts = saved_opts;
+            eng.set_learning(saved_learning);
+            self.cursor = self.items.len();
+            self.refresh(eng);
+
+            if !self.items.is_empty() && self.preedit().chars().any(han) {
+                self.reconverted = Some(text.to_string());
+                return true;
+            }
+            self.reset();
+        }
+
+        // Stage 2: toneless symbol-level lattice fallback (for `opts.toneless` or pure toneless
+        // Dachen streams like "sucl" / "rupwu0wu0fucpcl").
+        if !chars.iter().all(|&c| dachen_key(c).is_some()) {
+            return false;
+        }
         let bopo = keys_to_bopomofo(trimmed);
         let parsed = parse_stream(&bopo, 0);
         if parsed.is_empty() || parsed.len() > 60 {
             return false;
         }
 
-        let all_toned = !self.opts.toneless && parsed.iter().all(|s| s.tone() != 0);
         self.reset();
-        if all_toned {
-            for syl in parsed {
-                self.items.push(Item::Syl(crate::keyboard::syllable_keys(syl)));
-            }
-        } else {
-            // Toneless or partially-toned stream: feed as symbol-level `Item::Sym` tokens so the
-            // lattice decoder resolves syllable boundaries and missing tones jointly with ZLM1.
-            let mut prefix_light = false;
-            for &raw_c in &chars {
-                let c = raw_c.to_ascii_lowercase();
-                if matches!(c, '3' | '4' | '6' | '7' | ' ') {
-                    if c == '7' {
-                        let attach_suffix = self.items.last().is_some_and(|it| {
-                            matches!(it, Item::Sym(s) if !sym_has_suffix_tone(s))
-                        });
-                        if attach_suffix && !prefix_light {
-                            if let Some(Item::Sym(s)) = self.items.last_mut() {
-                                s.push('7');
-                            }
-                        } else {
-                            prefix_light = true;
+        let mut prefix_light = false;
+        for &raw_c in &chars {
+            let c = raw_c.to_ascii_lowercase();
+            if matches!(c, '3' | '4' | '6' | '7' | ' ') {
+                if c == '7' {
+                    let attach_suffix = self.items.last().is_some_and(|it| {
+                        matches!(it, Item::Sym(s) if !sym_has_suffix_tone(s))
+                    });
+                    if attach_suffix && !prefix_light {
+                        if let Some(Item::Sym(s)) = self.items.last_mut() {
+                            s.push('7');
                         }
-                    } else if let Some(Item::Sym(s)) = self.items.last_mut() {
-                        if !sym_has_suffix_tone(s) {
-                            s.push(c);
-                        }
+                    } else {
+                        prefix_light = true;
                     }
-                } else {
-                    let mut key = String::with_capacity(2);
-                    if prefix_light {
-                        key.push('7');
-                        prefix_light = false;
+                } else if let Some(Item::Sym(s)) = self.items.last_mut() {
+                    if !sym_has_suffix_tone(s) {
+                        s.push(c);
                     }
-                    key.push(c);
-                    self.items.push(Item::Sym(key));
                 }
+            } else {
+                let mut key = String::with_capacity(2);
+                if prefix_light {
+                    key.push('7');
+                    prefix_light = false;
+                }
+                key.push(c);
+                self.items.push(Item::Sym(key));
             }
         }
 
@@ -1235,7 +1315,6 @@ impl Session {
         self.refresh(eng);
 
         // Require at least one Han character in the decoded preedit so non-Zhuyin garbage fails cleanly.
-        let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
         if !self.preedit().chars().any(han) {
             self.reset();
             return false;

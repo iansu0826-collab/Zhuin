@@ -2423,7 +2423,29 @@ fn forgotten_english_keys_can_be_rescued_by_reconvert() {
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "今天天氣很好");
 
-    // 2. Caps Lock / uppercase Dachen keys are rescued too.
+    // 2. Mixed Chinese + mixed-case English (`iPhone`), lowercase English (`iphone`), digits (`iPhone16`),
+    //    leading capitalized English (`MacBook`), and punctuation (`!`).
+    assert!(s.reconvert(&mut e, "su3iPhonewu0 "));
+    assert_eq!(s.preedit(), "你iPhone天");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你iPhone天");
+
+    assert!(s.reconvert(&mut e, "su3iphonewu0 "));
+    assert_eq!(s.preedit(), "你iphone天");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你iphone天");
+
+    assert!(s.reconvert(&mut e, "su3iPhone16wu0 "));
+    assert_eq!(s.preedit(), "你iPhone16天");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你iPhone16天");
+
+    assert!(s.reconvert(&mut e, "MacBook su3cl3!"));
+    assert_eq!(s.preedit(), "MacBook 你好!");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "MacBook 你好!");
+
+    // 3. Caps Lock / ALL-CAPS Dachen keys are rescued too.
     assert!(s.reconvert(&mut e, "SU3CL3"));
     assert_eq!(s.preedit(), "你好");
     // Esc cancels rescue and restores the original ASCII text verbatim.
@@ -2431,16 +2453,37 @@ fn forgotten_english_keys_can_be_rescued_by_reconvert() {
     assert!(!s.is_composing());
     assert_eq!(s.take_commit(), "SU3CL3");
 
-    // 3. Toneless Dachen stream (no tone keys) is rescued via symbol-level lattice.
+    // 4. Toneless Dachen stream (no tone keys) falls back to symbol-level lattice.
     assert!(s.reconvert(&mut e, "sucl"));
     assert_eq!(s.preedit(), "你好");
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "你好");
 
-    // 4. Plain known English words and non-Dachen strings are rejected cleanly.
+    // 5. Plain known English words, pure digits, and non-Zhuyin strings are rejected cleanly.
     assert!(!s.reconvert(&mut e, "hello"));
+    assert!(!s.reconvert(&mut e, "hello!"));
+    assert!(!s.reconvert(&mut e, "2025"));
     assert!(!s.reconvert(&mut e, "   "));
     assert!(!s.reconvert(&mut e, "3467"));
-    assert!(!s.reconvert(&mut e, "hello!"));
     assert!(!s.is_composing());
+
+    // 6. Real-model verification of long mixed Chinese-English rescue when ZHUIN_MODEL is set.
+    if let Some(dir) = std::env::var_os("ZHUIN_MODEL") {
+        let mut real_e = zhuin_core::load_model(std::path::Path::new(&dir)).unwrap();
+        let mut rs = Session::new();
+        assert!(rs.reconvert(&mut real_e, "ji3vu;3ul4a93u w96iPhoneyji4jo6g/ b4xu3j4"));
+        assert_eq!(rs.preedit(), "我想要買一台iPhone作為生日禮物");
+        rs.handle_key(&mut real_e, Key::Enter, false);
+        assert_eq!(rs.take_commit(), "我想要買一台iPhone作為生日禮物");
+
+        assert!(rs.reconvert(&mut real_e, "ji3vu;3ul4a93u w96iphoneyji4jo6g/ b4xu3j4"));
+        assert_eq!(rs.preedit(), "我想要買一台iphone作為生日禮物");
+        rs.handle_key(&mut real_e, Key::Enter, false);
+        assert_eq!(rs.take_commit(), "我想要買一台iphone作為生日禮物");
+
+        assert!(rs.reconvert(&mut real_e, "ji3vu;3ul4a93u w96iPhone16yji4jo6g/ b4xu3j4"));
+        assert_eq!(rs.preedit(), "我想要買一台iPhone16作為生日禮物");
+        rs.handle_key(&mut real_e, Key::Enter, false);
+        assert_eq!(rs.take_commit(), "我想要買一台iPhone16作為生日禮物");
+    }
 }
