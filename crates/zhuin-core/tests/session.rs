@@ -2246,3 +2246,166 @@ fn duplicate_bopomofo_keys_collapse_without_breaking_english_or_missed_tone_word
     s.handle_key(&mut e, Key::Up, false);
     assert_eq!(s.take_commit(), "ㄏㄏ");
 }
+
+#[test]
+fn zhuyin_number_selection_optimizations_all_steps() {
+    use zhuin_core::session::{FLAG_LEARNED, GROUP_NUMBER};
+
+    let lexicon = "\
+愛\tㄞˋ\t8000
+單\tㄉㄢ\t5000
+但\tㄉㄢˋ\t5000
+班\tㄅㄢ\t5000
+八\tㄅㄚ\t5000
+巴\tㄅㄚ\t3000
+吧\tㄅㄚ\t2000
+芭\tㄅㄚ\t1000
+我\tㄨㄛˇ\t9000
+上\tㄕㄤˋ\t5000
+上班\tㄕㄤˋ ㄅㄢ\t8000
+第\tㄉㄧˋ\t6000
+買\tㄇㄞˇ\t6000
+買單\tㄇㄞˇ ㄉㄢ\t8000
+都\tㄉㄡ\t7000
+豆\tㄉㄡˋ\t5000
+周\tㄓㄡ\t5000
+偶\tㄡˇ\t4000
+也\tㄧㄝˇ\t4000
+黏\tㄋㄧㄢˊ\t8000
+年\tㄋㄧㄢˊ\t500
+";
+    let corpus = "\
+我 上班
+我 買單
+第 一
+我 愛
+";
+    let mut lex = Lexicon::new();
+    lex.load_tsv(lexicon.as_bytes()).unwrap();
+    let lm = train::train(&mut lex, corpus.as_bytes()).unwrap();
+    let mut e = Engine::new(lex, lm);
+
+    let commit = |s: &mut Session, e: &mut Engine, keys: &str| {
+        s.reset();
+        typ(s, e, keys);
+        s.handle_key(e, Key::Enter, false);
+        s.take_commit()
+    };
+
+    // Step 1: Chinese number forms are grouped under GROUP_NUMBER, inserted as Punct (not Eng),
+    // and number punct_menu uses the "數字 / 注音" title.
+    let mut s = Session::new();
+    typ(&mut s, &mut e, "2025");
+    s.handle_key(&mut e, Key::Down, false);
+    assert_eq!(s.title(), "數字 / 注音");
+    s.reset();
+
+    typ(&mut s, &mut e, "10 ");
+    s.handle_key(&mut e, Key::Down, false);
+    let page = s.page_candidates();
+    let info = s.page_info(&e);
+    for form in ["10", "十", "壹拾", "１０"] {
+        let idx = page.iter().position(|(_, t)| t == form).unwrap_or_else(|| panic!("{form} missing on page 1: {page:?}"));
+        assert_eq!(info[idx] & 0xFF, GROUP_NUMBER, "{form} should be GROUP_NUMBER");
+    }
+    let ten_idx = page.iter().position(|(_, t)| t == "十").unwrap();
+    s.select_row(&mut e, ten_idx);
+    // "十" is stored as Item::Punct (not Item::Eng), so Down does not open the English/number menu.
+    s.handle_key(&mut e, Key::Down, false);
+    assert!(!s.is_choosing());
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "十");
+
+    // Step 2: Contiguous pure-digit syllables merge in the candidate list (94 + 20 -> 9420),
+    // in-sentence digits keep current segment first (我愛18), and picking a digit learns conservatively.
+    s.reset();
+    typ(&mut s, &mut e, "9420 ");
+    assert_eq!(s.preedit(), "愛單");
+    s.handle_key(&mut e, Key::Down, false);
+    let list: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    assert_eq!(list.get(1).map(|x| x.as_str()), Some("9420"), "merged number first for standalone run: {list:?}");
+    assert_eq!(list.get(2).map(|x| x.as_str()), Some("20"), "{list:?}");
+    s.select_row(&mut e, 1);
+    assert_eq!(s.preedit(), "9420");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "9420");
+
+    // In-sentence: 我愛八 -> 18 before 9418
+    s.reset();
+    typ(&mut s, &mut e, "ji39418 ");
+    assert_eq!(s.preedit(), "我愛八");
+    s.handle_key(&mut e, Key::Down, false);
+    let list: Vec<String> = s.page_candidates().iter().map(|(_, t)| t.clone()).collect();
+    assert_eq!(list.get(1).map(|x| x.as_str()), Some("18"), "{list:?}");
+    assert_eq!(list.get(2).map(|x| x.as_str()), Some("9418"), "{list:?}");
+    s.select_row(&mut e, 1);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "我愛18");
+
+    // Conservative learning: picking "94" marks it FLAG_LEARNED in candidate list without overriding default "愛".
+    s.reset();
+    typ(&mut s, &mut e, "94");
+    assert_eq!(s.preedit(), "愛");
+    s.handle_key(&mut e, Key::Down, false);
+    let idx94 = s.page_candidates().iter().position(|(_, t)| t == "94").unwrap();
+    s.select_row(&mut e, idx94);
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "94");
+
+    typ(&mut s, &mut e, "94");
+    assert_eq!(s.preedit(), "愛"); // still conservative default
+    s.handle_key(&mut e, Key::Down, false);
+    let page = s.page_candidates();
+    let info = s.page_info(&e);
+    let idx94 = page.iter().position(|(_, t)| t == "94").unwrap();
+    assert_eq!(idx94, 1);
+    assert_ne!(info[idx94] & FLAG_LEARNED, 0, "picked digit should carry FLAG_LEARNED");
+    s.reset();
+
+    // Step 3: Context-aware numbers_first keeps multi-character words (上班, 買單) Chinese,
+    // while non-word digits after Chinese (第 10, 第 20, 我 18) become numbers.
+    s.set_options(Options { numbers_first: true, ..Options::default() });
+    assert_eq!(commit(&mut s, &mut e, "g;410 "), "上班");
+    assert_eq!(commit(&mut s, &mut e, "a9320 "), "買單");
+    assert_eq!(commit(&mut s, &mut e, "2u410 "), "第10");
+    assert_eq!(commit(&mut s, &mut e, "2u420 "), "第20");
+    assert_eq!(commit(&mut s, &mut e, "ji318 "), "我18");
+
+    // Step 4: Decimals and grouped commas work with mixed_english OFF (and typo tolerance ON),
+    // while valid syllables 2. (都), 2.4 (豆), 5. (周) stay Chinese.
+    s.set_options(Options { mixed_english: false, numbers: true, ..Options::default() });
+    e.opts.typo = true;
+    assert_eq!(commit(&mut s, &mut e, "1.5"), "1.5");
+    assert_eq!(commit(&mut s, &mut e, "1.3"), "1.3");
+    assert_eq!(commit(&mut s, &mut e, "3.3"), "3.3");
+    assert_eq!(commit(&mut s, &mut e, "1,000"), "1,000");
+    assert_eq!(commit(&mut s, &mut e, "1,300"), "1,300");
+    assert_eq!(commit(&mut s, &mut e, "2.5"), "2.5");
+    assert_eq!(commit(&mut s, &mut e, "5.2"), "5.2");
+    assert_eq!(commit(&mut s, &mut e, "10204"), "10204");
+    assert_eq!(commit(&mut s, &mut e, "2. "), "都");
+    assert_eq!(commit(&mut s, &mut e, "2.4"), "豆");
+    assert_eq!(commit(&mut s, &mut e, "5. "), "周");
+    e.opts.typo = false;
+
+    // Step 6: after_number measure-word boost extends to Chinese numerals ("十") and full-width ("１０").
+    s.set_options(Options::default());
+    assert_eq!(commit(&mut s, &mut e, "su06"), "黏"); // baseline without number before it
+    s.reset();
+    typ(&mut s, &mut e, "10 ");
+    s.handle_key(&mut e, Key::Down, false);
+    let ten_idx = s.page_candidates().iter().position(|(_, t)| t == "十").unwrap();
+    s.select_row(&mut e, ten_idx);
+    typ(&mut s, &mut e, "su06");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "十年");
+
+    s.reset();
+    typ(&mut s, &mut e, "10 ");
+    s.handle_key(&mut e, Key::Down, false);
+    let fw_idx = s.page_candidates().iter().position(|(_, t)| t == "１０").unwrap();
+    s.select_row(&mut e, fw_idx);
+    typ(&mut s, &mut e, "su06");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "１０年");
+}

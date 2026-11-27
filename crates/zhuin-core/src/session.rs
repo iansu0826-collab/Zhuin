@@ -136,8 +136,11 @@ pub struct Cand {
     pub text: String,
     /// Number of syllables the word covers.
     pub len: usize,
-    /// An English word: choosing it replaces the syllables with English text.
+    /// An English word or raw typed number: choosing it replaces the syllables with `Item::Eng`.
     pub english: bool,
+    /// A derived number form (Chinese numerals, grouped or full-width digits): choosing it
+    /// replaces the syllables with `Item::Punct` and groups it under `GROUP_NUMBER`.
+    pub number_form: bool,
     /// Syllables before the list's first syllable where this candidate starts (a user word that
     /// covers the word at the cursor but begins earlier, e.g. 選字 listed on 自).
     pub back: usize,
@@ -197,6 +200,8 @@ struct StreamRunView {
     first: usize,
     tokens: Vec<StreamToken>,
     best: Vec<StreamSegment>,
+    /// Standalone untoned pure-digit run shown as raw digits in preedit (matching normal-mode Plan A1).
+    raw_digits: Option<String>,
 }
 
 struct Unit {
@@ -524,12 +529,57 @@ fn is_digits(t: &str) -> bool {
 fn is_emoji_cand(c: &Cand) -> bool {
     let t = c.text.trim_end();
     let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
-    !c.english && !t.is_empty() && !t.chars().all(|c| c.is_ascii()) && !t.chars().all(han)
+    !c.english && !c.number_form && !t.is_empty() && !t.chars().all(|c| c.is_ascii()) && !t.chars().all(han)
 }
 
 /// A number typed in Chinese mode (digits, with . or , inside: 3.14, 1,000).
 fn is_number_word(t: &str) -> bool {
     t.starts_with(|c: char| c.is_ascii_digit()) && t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',')
+}
+
+/// True when `t` is a Chinese numeral or full-width number (e.g. 十, 一百二十三, 壹拾, １０).
+fn is_chinese_number_word(t: &str) -> bool {
+    if t.is_empty() || t == "點" {
+        return false;
+    }
+    t.chars().all(|c| {
+        matches!(
+            c,
+            '零' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九'
+                | '十' | '百' | '千' | '萬' | '億' | '兆' | '兩' | '點'
+                | '壹' | '貳' | '參' | '肆' | '伍' | '陸' | '柒' | '捌' | '玖'
+                | '拾' | '佰' | '仟'
+                | '０'..='９' | '．' | '，'
+        )
+    }) && t.chars().any(|c| c != '點' && c != '．' && c != '，')
+}
+
+/// True when `item` represents a typed or converted number (ASCII, full-width, or Chinese numeral)
+/// so following measure words (個, 年, 天, 塊 ...) receive the `after_number` boost.
+fn item_is_number(item: &Item) -> bool {
+    match item {
+        Item::Eng(t) => is_number_word(t.trim_end()),
+        Item::Punct(t) => {
+            let s = t.trim_end();
+            is_number_word(s) || is_chinese_number_word(s)
+        }
+        _ => false,
+    }
+}
+
+/// True when `keys` (consisting of digits with optional `.` or `,`) cannot be a single valid
+/// Bopomofo syllable or syllable prefix (ignoring adjacent-key typo tolerance so `1.` / `1,`
+/// are not intercepted as Bopomofo typos).
+fn is_non_syllable_number(eng: &Engine, keys: &str) -> bool {
+    if !is_number_word(keys) {
+        return false;
+    }
+    let syl = parse_stream(&keys_to_bopomofo(keys), 0);
+    match syl.as_slice() {
+        [] => false,
+        [s] => !eng.is_valid_syllable(*s) && !eng.is_syllable_prefix(*s),
+        _ => true,
+    }
 }
 
 /// A whole number (at most 16 digits) in Chinese: everyday (一百二十三) or formal (壹佰貳拾參).
@@ -756,6 +806,10 @@ fn first_tone_split(eng: &Engine, word: &str, min_keys: usize, auto: bool) -> Op
             continue;
         }
         let prefix = &word[..i];
+        // Never split digits / decimal point / comma off an active number (e.g. 3.3, 1,300, 10204).
+        if is_number_word(word) && suffix.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',') {
+            continue;
+        }
         let known_prefix = prefix.len() >= 2
             && (eng.is_common_english(prefix, 4) || eng.is_english_plus_digits(prefix));
         if auto {
@@ -805,6 +859,10 @@ fn trailing_syllable_start(eng: &Engine, word: &str, tone: char) -> Option<usize
             break;
         }
         let prefix = &word[..i];
+        // Never split digits / decimal point / comma off an active number (e.g. 3.3, 1,300, 10204).
+        if is_number_word(word) && suffix.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ',') {
+            continue;
+        }
         let known_prefix = prefix.len() >= 2
             && (eng.is_common_english(prefix, 4) || eng.is_english_plus_digits(prefix));
         // One key is not enough when it is a digit (1994, 2004), or a letter without a known
@@ -1101,10 +1159,12 @@ impl Session {
 
     /// Kind and flags of each row of [`Session::page_candidates`] (GROUP_* | FLAG_*).
     pub fn page_info(&self, eng: &Engine) -> Vec<u32> {
-        let kind = |text: &str, english: bool| -> u32 {
+        let kind = |text: &str, english: bool, number_form: bool| -> u32 {
             let t = text.trim_end();
             let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
-            let mut g = if english || t.chars().all(|c| c.is_ascii()) {
+            let mut g = if number_form {
+                GROUP_NUMBER
+            } else if english || t.chars().all(|c| c.is_ascii()) {
                 if is_number_word(t) { GROUP_NUMBER } else { GROUP_ENGLISH }
             } else if t.chars().all(han) {
                 if t.chars().count() == 1 { GROUP_CHAR } else { GROUP_WORD }
@@ -1116,7 +1176,7 @@ impl Session {
             }
             if eng.is_user_word(t) {
                 g |= FLAG_USER_WORD;
-            } else if eng.pick_count(t) > 0 {
+            } else if eng.pick_count(t) > 0 || (english && is_digits(t) && eng.mixed_pref(t) == Some(true)) {
                 g |= FLAG_LEARNED;
             }
             g
@@ -1126,11 +1186,11 @@ impl Session {
         }
         if let Some(a) = &self.assoc {
             let pp = self.per_page();
-            return a.cands.iter().skip(a.page * pp).take(pp).map(|t| kind(t, false)).collect();
+            return a.cands.iter().skip(a.page * pp).take(pp).map(|t| kind(t, false, false)).collect();
         }
         let Some(ch) = &self.choosing else { return Vec::new() };
         let ps = self.page_size();
-        ch.cands.iter().skip(ch.page * ps).take(ps).map(|c| kind(&c.text, c.english)).collect()
+        ch.cands.iter().skip(ch.page * ps).take(ps).map(|c| kind(&c.text, c.english, c.number_form)).collect()
     }
 
     /// Title of the open list (the symbol category), empty for ordinary candidates.
@@ -1145,7 +1205,11 @@ impl Session {
             return m.back.cands.get(m.idx).map_or(String::new(), |c| format!("「{}」", c.text.trim_end()));
         }
         if let Some(m) = &self.punct_menu {
-            return if matches!(self.items.get(m.item), Some(Item::Eng(_))) { "英文 / 注音".to_string() } else { "標點符號".to_string() };
+            return match self.items.get(m.item) {
+                Some(Item::Eng(t)) if is_number_word(t.trim_end()) => "數字 / 注音".to_string(),
+                Some(Item::Eng(_)) => "英文 / 注音".to_string(),
+                _ => "標點符號".to_string(),
+            };
         }
         match &self.symbols {
             Some(SymbolMenu { cat: None, .. }) => "符號（選擇分類）".to_string(),
@@ -1501,7 +1565,7 @@ impl Session {
     /// a Chinese word with one character per syllable. Untoned syllables are resolved to real
     /// dictionary tones via [`Engine::resolve_word_reading`].
     fn pin_reading(&self, eng: &Engine, first: usize, c: &Cand) -> Option<String> {
-        if c.english || c.text.is_empty() {
+        if c.english || c.number_form || c.text.is_empty() {
             return None;
         }
         let first = first.saturating_sub(c.back);
@@ -2064,7 +2128,7 @@ impl Session {
                 } else if self.opts.numbers
                     && is_digits(&self.pending)
                     && ((self.opts.numbers_first
-                        && (self.cursor == 0 || !matches!(self.items.get(self.cursor - 1), Some(Item::Syl(_)))))
+                        && !self.digits_form_word_with_prev(eng, &format!("{} ", self.pending)))
                         || !real_syllable(eng, &format!("{} ", self.pending)))
                 {
                     // e.g. '1' + Space (ㄅ alone is not a syllable -> 1), or standalone '10' + Space
@@ -2301,14 +2365,14 @@ impl Session {
             && !is_digits(&test)
             && parse_stream(&keys_to_bopomofo(&test), 0).len() >= 2
             && real_syllable(eng, &self.pending);
+        let non_syl_number = self.opts.numbers && is_non_syllable_number(eng, &test);
         if !prefix_light_done
-            && (self.opts.mixed_english || (self.opts.numbers && is_digits(&test)))
             && !is_terminator(c)
             && c != '7'
-            && looks_english(eng, &test, false)
+            && (non_syl_number || (self.opts.mixed_english && looks_english(eng, &test, false)))
         {
-            if is_digits(&test) {
-                self.to_number(test); // 2025, 100, 10424: digits that cannot be one syllable are a number
+            if self.opts.numbers && is_number_word(&test) {
+                self.to_number(test); // 2025, 100, 1.5, 1,000, 10424: number that cannot be one syllable
             } else {
                 self.to_english(test);
             }
@@ -2316,10 +2380,10 @@ impl Session {
         }
         if self.opts.numbers
             && matches!(c, '3' | '4' | '6' | '7')
-            && is_digits(&self.pending)
+            && is_number_word(&self.pending)
             && (self.pending.starts_with('7') || !real_syllable(eng, &test))
         {
-            self.to_number(test); // 13, 24, 753, 784: digits + tone that make no valid syllable
+            self.to_number(test); // 13, 24, 2.6, 753, 784: digits/decimal + tone that make no valid syllable
             return;
         }
         if (is_terminator(c) || (c == '7' && !self.pending.is_empty()))
@@ -2339,9 +2403,38 @@ impl Session {
         }
     }
 
+    /// Under `numbers_first`, return true when first-tone digit keys (`digits_space`, e.g. `"10 "`)
+    /// merge with preceding Chinese syllables at `self.cursor` into a multi-character word
+    /// (e.g. 上班 `g;410 `, 一般 `u 10 `, 買單 `a9320 `). Standalone digits or digits after Chinese
+    /// that do not form a multi-character word (e.g. 第 `10 `, 共 `20 `, 有 `5 `) return false.
+    fn digits_form_word_with_prev(&self, eng: &Engine, digits_space: &str) -> bool {
+        if self.cursor == 0 || !matches!(self.items.get(self.cursor - 1), Some(Item::Syl(_))) {
+            return false;
+        }
+        if !real_syllable(eng, digits_space) {
+            return false;
+        }
+        let (mut syls, after_number, ctx) = self.syl_run_context(self.cursor);
+        if syls.is_empty() {
+            return false;
+        }
+        let prev_len = syls.len();
+        syls.push(item_syllable(digits_space));
+        let run_start = self.cursor - prev_len;
+        let pins: Vec<(usize, usize, String)> = self
+            .pins
+            .iter()
+            .filter(|p| p.start >= run_start && p.end <= self.cursor)
+            .map(|p| (p.start - run_start, p.end - run_start, p.text.clone()))
+            .collect();
+        eng.convert_best_in_context(&syls, &pins, after_number, &ctx)
+            .and_then(|c| c.segments.into_iter().last())
+            .is_some_and(|seg| !seg.unk && seg.end == syls.len() && seg.end - seg.start >= 2)
+    }
+
     /// Return `(start, digits)` if the items immediately before `self.cursor` form an unpinned,
-    /// untoned pure-digit `Item::Sym` run not preceded by any Chinese syllable/symbol.
-    fn pure_digit_sym_run(&self) -> Option<(usize, String)> {
+    /// untoned pure-digit `Item::Sym` run (regardless of whether Chinese symbols precede it).
+    fn trailing_untoned_digit_syms(&self) -> Option<(usize, String)> {
         if self.cursor == 0 || !self.pending.is_empty() {
             return None;
         }
@@ -2355,9 +2448,6 @@ impl Session {
         if s == self.cursor {
             return None;
         }
-        if s > 0 && matches!(self.items.get(s - 1), Some(Item::Sym(_) | Item::Syl(_))) {
-            return None; // digits inside a Chinese run (e.g. 上班 g;10) stay Bopomofo
-        }
         if self.pins.iter().any(|p| p.start < self.cursor && s < p.end) {
             return None;
         }
@@ -2369,6 +2459,86 @@ impl Session {
             })
             .collect();
         (!digits.is_empty()).then_some((s, digits))
+    }
+
+    /// Return `(start, digits)` if the items immediately before `self.cursor` form an unpinned,
+    /// untoned pure-digit `Item::Sym` run not preceded by any Chinese syllable/symbol.
+    fn pure_digit_sym_run(&self) -> Option<(usize, String)> {
+        let (s, digits) = self.trailing_untoned_digit_syms()?;
+        if s > 0 && matches!(self.items.get(s - 1), Some(Item::Sym(_) | Item::Syl(_))) {
+            return None; // digits inside a Chinese run (e.g. 上班 g;10) stay Bopomofo
+        }
+        Some((s, digits))
+    }
+
+    /// Return `(start, number)` if the items immediately before `self.cursor` form an unpinned,
+    /// standalone untoned digit/decimal/comma `Item::Sym` run (e.g. `2.` before `5` -> `2.5`).
+    fn pure_number_sym_run(&self) -> Option<(usize, String)> {
+        if self.cursor == 0 || !self.pending.is_empty() {
+            return None;
+        }
+        let mut s = self.cursor;
+        while s > 0 {
+            match self.items.get(s - 1) {
+                Some(Item::Sym(k)) if k.len() == 1 && k.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == ',') => {
+                    s -= 1;
+                }
+                _ => break,
+            }
+        }
+        if s == self.cursor {
+            return None;
+        }
+        if s > 0 && matches!(self.items.get(s - 1), Some(Item::Sym(_) | Item::Syl(_))) {
+            return None;
+        }
+        if self.pins.iter().any(|p| p.start < self.cursor && s < p.end) {
+            return None;
+        }
+        let text: String = self.items[s..self.cursor]
+            .iter()
+            .filter_map(|it| match it {
+                Item::Sym(k) => Some(k.as_str()),
+                _ => None,
+            })
+            .collect();
+        is_number_word(&text).then_some((s, text))
+    }
+
+    /// Under `numbers_first` in toneless mode, return true when the trailing untoned digit symbols
+    /// `digit_start..self.cursor` merge with preceding Chinese `Item::Sym` items into a
+    /// multi-character word once locked with first-tone Space (e.g. 上班 `g;410 `).
+    fn digit_syms_form_word_with_prev(&self, eng: &Engine, digit_start: usize, digits: &str) -> bool {
+        if !real_syllable(eng, &format!("{digits} ")) {
+            return false;
+        }
+        let mut run_start = digit_start;
+        while run_start > 0 && matches!(self.items.get(run_start - 1), Some(Item::Sym(_))) {
+            run_start -= 1;
+        }
+        if run_start == digit_start {
+            return false;
+        }
+        let mut tokens = Vec::with_capacity(self.cursor - run_start);
+        for i in run_start..self.cursor {
+            let Some(Item::Sym(k)) = self.items.get(i) else { return false };
+            let key = if i + 1 == self.cursor { format!("{k} ") } else { k.clone() };
+            let Some(tok) = sym_to_token(&key) else { return false };
+            tokens.push(tok);
+        }
+        let pins: Vec<(usize, usize, String)> = self
+            .pins
+            .iter()
+            .filter(|p| p.start >= run_start && p.end <= self.cursor)
+            .map(|p| (p.start - run_start, p.end - run_start, p.text.clone()))
+            .collect();
+        let after_number = self.opts.numbers
+            && run_start.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
+        let ctx = if run_start == 0 { self.context.clone() } else { crate::engine::Context::bos() };
+        let local_digit_start = digit_start - run_start;
+        eng.convert_stream_best_in_context(&tokens, &pins, after_number, &ctx)
+            .and_then(|c| c.segments.into_iter().last())
+            .is_some_and(|seg| !seg.unk && seg.end == tokens.len() && seg.start < local_digit_start && seg.syls.len() >= 2)
     }
 
     /// Collapse `start..self.cursor` of `Item::Sym` into a number `Item::Eng(text)`.
@@ -2396,6 +2566,14 @@ impl Session {
                         self.eng_item = None;
                         return;
                     }
+                } else if self.opts.numbers_first {
+                    if let Some((start, digits)) = self.trailing_untoned_digit_syms() {
+                        if !self.digit_syms_form_word_with_prev(eng, start, &digits) {
+                            self.collapse_syms_to_number(start, digits);
+                            self.eng_item = None;
+                            return;
+                        }
+                    }
                 }
             }
             if let Some(Item::Sym(s)) = self.items.get_mut(self.cursor - 1) {
@@ -2420,8 +2598,8 @@ impl Session {
                 && matches!(self.items.get(self.cursor - 1), Some(Item::Sym(s)) if !sym_has_suffix_tone(s));
             if after_untoned_sym {
                 if self.opts.numbers {
-                    if let Some((start, digits)) = self.pure_digit_sym_run() {
-                        let test = format!("{digits}{c}");
+                    if let Some((start, num)) = self.pure_number_sym_run() {
+                        let test = format!("{num}{c}");
                         if !real_syllable(eng, &test) {
                             self.collapse_syms_to_number(start, test);
                             return;
@@ -2459,12 +2637,13 @@ impl Session {
             return;
         }
 
-        // Pure-digit run at the start of input (e.g. `2025`, `100`, `11`): becomes a number when
-        // it can no longer be a single valid syllable or prefix.
-        if self.opts.numbers && c.is_ascii_digit() && self.pending.is_empty() {
-            if let Some((start, digits)) = self.pure_digit_sym_run() {
-                let test = format!("{digits}{c}");
-                if looks_english(eng, &test, false) {
+        // Pure-digit / decimal / grouped number run at the start of input (e.g. `2025`, `100`,
+        // `1.5`, `2.5`, `1,000`): becomes a number when it can no longer be a single valid
+        // syllable or prefix (protecting valid syllables `2.` = 都 and `5.` = 周).
+        if self.opts.numbers && (c.is_ascii_digit() || matches!(c, '.' | ',')) && self.pending.is_empty() {
+            if let Some((start, num)) = self.pure_number_sym_run() {
+                let test = format!("{num}{c}");
+                if is_non_syllable_number(eng, &test) {
                     self.collapse_syms_to_number(start, test);
                     return;
                 }
@@ -2515,7 +2694,7 @@ impl Session {
             })
             .collect();
         let after_number = self.opts.numbers
-            && matches!(start.checked_sub(1).and_then(|j| self.items.get(j)), Some(Item::Eng(t)) if is_number_word(t.trim_end()));
+            && start.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
         let ctx = if start == 0 { self.context.clone() } else { crate::engine::Context::bos() };
         (prefix, after_number, ctx)
     }
@@ -2826,7 +3005,7 @@ impl Session {
             let prev = self.cursor - 1;
             let pinned = self.pins.iter().any(|p| p.start <= prev && prev < p.end);
             let after_syl = prev > 0 && matches!(self.items.get(prev - 1), Some(Item::Syl(_)));
-            if !pinned && !after_syl && matches!(self.items.get(prev), Some(Item::Syl(k)) if is_digits(k)) {
+            if !pinned && !after_syl && matches!(self.items.get(prev), Some(Item::Syl(k)) if is_number_word(k)) {
                 if let Item::Syl(k) = self.items.remove(prev) {
                     self.pins_remove(prev);
                     self.cursor -= 1;
@@ -3401,8 +3580,9 @@ impl Session {
         if let Some((idx, keys)) = m.english_keys.as_ref() {
             // English/number item: the Bopomofo option turns it back into syllables.
             if chosen.is_some() && chosen.as_deref() == m.cands.get(*idx).map(|s| s.as_str()) {
-                if !is_digits(keys.trim_end()) {
-                    eng.record_mixed_pref(keys, false);
+                let key_trimmed = keys.trim_end();
+                if !key_trimmed.is_empty() {
+                    eng.record_mixed_pref(key_trimmed, false);
                 }
                 self.items.remove(m.item);
                 self.pins_remove(m.item);
@@ -3658,13 +3838,13 @@ impl Session {
         let mut cands: Vec<Cand> = user
             .into_iter()
             .filter(|(back, len, text, _)| seen.insert((*back, *len, self.shown(text))))
-            .map(|(back, len, text, _)| Cand { text, len, english: false, back })
+            .map(|(back, len, text, _)| Cand { text, len, english: false, number_form: false, back })
             .collect();
         cands.extend(
             raw.into_iter()
                 // 臺北 and 台北 are one candidate when both are shown as 台北
                 .filter(|(len, text, _)| seen.insert((0, *len, self.shown(text))))
-                .map(|(len, text, _)| Cand { text, len, english: false, back: 0 }),
+                .map(|(len, text, _)| Cand { text, len, english: false, number_form: false, back: 0 }),
         );
         if self.opts.mixed_english {
             // Short English words that are also valid Bopomofo (so, go, no ...): offer them too.
@@ -3680,29 +3860,10 @@ impl Session {
                 let text = if typed.ends_with(' ') { format!("{word} ") } else { word.to_string() };
                 // User-preferred short English words rise to slot 1 (right after the #1 Chinese char).
                 let slot = if pref == Some(true) { cands.len().min(1) } else { cands.len().min(5) };
-                cands.insert(slot, Cand { text, len: cur_len, english: true, back: 0 });
+                cands.insert(slot, Cand { text, len: cur_len, english: true, number_form: false, back: 0 });
             }
         }
-        {
-            // Bopomofo digits that also spell a syllable (94 = 愛, 0 = 安): offer the number too.
-            let typed: String = (run.first + seg.start..run.first + seg.end)
-                .filter_map(|i| match self.items.get(i) {
-                    Some(Item::Syl(k)) => Some(k.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let digits = typed.trim_end_matches(' ');
-            if self.opts.numbers && is_digits(digits) {
-                let shown_digits = if self.opts.full_width { to_full_str(digits) } else { digits.to_string() };
-                cands.insert(cands.len().min(1), Cand { text: digits.to_string(), len: cur_len, english: true, back: 0 });
-                // ... and written out in Chinese: everyday right after it, the rest at the end
-                let forms = number_forms(digits);
-                for (j, f) in forms.into_iter().filter(|f| f != digits && *f != shown_digits).enumerate() {
-                    let at = if j == 0 { cands.len().min(2) } else { cands.len() };
-                    cands.insert(at, Cand { text: f, len: cur_len, english: true, back: 0 });
-                }
-            }
-        }
+        self.insert_number_candidates(eng, &mut cands, run.first + seg.start, run.first + seg.end, false);
         if self.opts.emoji {
             // Emoji for the word at the cursor first, then for the other words of the sentence
             // (nearest first). They replace the word at the cursor when chosen.
@@ -3724,7 +3885,7 @@ impl Session {
             emojis.sort_by_key(|e| std::cmp::Reverse(eng.pick_count(e)));
             let at = cands.len().min(5); // shown on the first page, under the best words
             for (j, e) in emojis.into_iter().enumerate() {
-                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, back: 0 });
+                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, number_form: false, back: 0 });
             }
         }
         if cands.is_empty() {
@@ -3802,33 +3963,15 @@ impl Session {
         let mut cands: Vec<Cand> = user
             .into_iter()
             .filter(|(back, len, text, _)| seen.insert((*back, *len, self.shown(text))))
-            .map(|(back, len, text, _)| Cand { text, len, english: false, back })
+            .map(|(back, len, text, _)| Cand { text, len, english: false, number_form: false, back })
             .collect();
         cands.extend(
             raw.into_iter()
                 .filter(|(len, text, _)| seen.insert((0, *len, self.shown(text))))
-                .map(|(len, text, _)| Cand { text, len, english: false, back: 0 }),
+                .map(|(len, text, _)| Cand { text, len, english: false, number_form: false, back: 0 }),
         );
 
-        // Bopomofo digits that also spell a syllable (94 = 愛, 0 = 安, 10 = 班): offer the number too.
-        {
-            let typed: String = (run.first + seg.start..run.first + seg.end)
-                .filter_map(|i| match self.items.get(i) {
-                    Some(Item::Sym(k)) => Some(k.as_str()),
-                    _ => None,
-                })
-                .collect();
-            let digits = typed.trim_end_matches(' ');
-            if self.opts.numbers && is_digits(digits) {
-                let shown_digits = if self.opts.full_width { to_full_str(digits) } else { digits.to_string() };
-                cands.insert(cands.len().min(1), Cand { text: digits.to_string(), len: cur_len, english: true, back: 0 });
-                let forms = number_forms(digits);
-                for (j, f) in forms.into_iter().filter(|f| f != digits && *f != shown_digits).enumerate() {
-                    let at = if j == 0 { cands.len().min(2) } else { cands.len() };
-                    cands.insert(at, Cand { text: f, len: cur_len, english: true, back: 0 });
-                }
-            }
-        }
+        self.insert_number_candidates(eng, &mut cands, run.first + seg.start, run.first + seg.end, true);
 
         if self.opts.emoji {
             let mut order: Vec<usize> = (0..run.best.len()).collect();
@@ -3848,7 +3991,7 @@ impl Session {
             emojis.sort_by_key(|e| std::cmp::Reverse(eng.pick_count(e)));
             let at = cands.len().min(5);
             for (j, e) in emojis.into_iter().enumerate() {
-                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, back: 0 });
+                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, number_form: false, back: 0 });
             }
         }
 
@@ -3858,23 +4001,131 @@ impl Session {
         self.choosing = Some(Choosing { cands, page: 0, sel: 0, first_item: run.first + seg.start, expanded: false, reading });
     }
 
+    /// Extract pure ASCII digits from a syllable/symbol item (stripping a trailing first-tone Space).
+    fn item_pure_digits(&self, idx: usize, is_stream: bool) -> Option<&str> {
+        let k = match (is_stream, self.items.get(idx)) {
+            (false, Some(Item::Syl(k))) => k.as_str(),
+            (true, Some(Item::Sym(k))) => k.as_str(),
+            _ => return None,
+        };
+        let d = k.trim_end_matches(' ');
+        is_digits(d).then_some(d)
+    }
+
+    /// Offer numeric candidates (and Chinese / formal / grouped / full-width forms) when the
+    /// active segment consists purely of top-row digit keys (e.g. `94` = 愛, `18 ` = 八, `10 ` = 班).
+    /// Also merges adjacent unpinned pure-digit syllables/symbols (e.g. `94` + `20 ` -> `9420`)
+    /// so multi-syllable digit runs can be converted back to a single number in one step.
+    fn insert_number_candidates(
+        &self,
+        eng: &Engine,
+        cands: &mut Vec<Cand>,
+        seg_first: usize,
+        seg_end: usize,
+        is_stream: bool,
+    ) {
+        if !self.opts.numbers || seg_first >= seg_end {
+            return;
+        }
+        let mut seg_digits = String::new();
+        for i in seg_first..seg_end {
+            let Some(d) = self.item_pure_digits(i, is_stream) else {
+                return;
+            };
+            seg_digits.push_str(d);
+        }
+        if seg_digits.is_empty() {
+            return;
+        }
+        let cur_len = seg_end - seg_first;
+
+        // Expand across adjacent unpinned pure-digit items to offer a merged number (e.g. 9420).
+        let is_pinned = |idx: usize| self.pins.iter().any(|p| p.start <= idx && idx < p.end);
+        let mut run_start = seg_first;
+        while run_start > 0 && !is_pinned(run_start - 1) && self.item_pure_digits(run_start - 1, is_stream).is_some() {
+            run_start -= 1;
+        }
+        let mut run_end = seg_end;
+        while run_end < self.items.len() && !is_pinned(run_end) && self.item_pure_digits(run_end, is_stream).is_some() {
+            run_end += 1;
+        }
+        let merged = if run_start < seg_first || run_end > seg_end {
+            let mut full = String::new();
+            for i in run_start..run_end {
+                if let Some(d) = self.item_pure_digits(i, is_stream) {
+                    full.push_str(d);
+                }
+            }
+            (!full.is_empty() && full != seg_digits).then_some((seg_first - run_start, run_end - run_start, full))
+        } else {
+            None
+        };
+
+        let push_forms = |cands: &mut Vec<Cand>, digits: &str, back: usize, len: usize, daily_at: usize, extra_at: usize| {
+            let shown_digits = if self.opts.full_width { to_full_str(digits) } else { digits.to_string() };
+            let forms = number_forms(digits);
+            let mut extra_offset = 0usize;
+            for (j, f) in forms.into_iter().filter(|f| f != digits && *f != shown_digits).enumerate() {
+                if cands.iter().any(|c| c.text == f && c.back == back && c.len == len) {
+                    continue;
+                }
+                let at = if j == 0 {
+                    cands.len().min(daily_at)
+                } else {
+                    let pos = cands.len().min(extra_at + extra_offset);
+                    extra_offset += 1;
+                    pos
+                };
+                cands.insert(at, Cand { text: f, len, english: false, number_form: true, back });
+            }
+        };
+
+        let seg_pref = eng.mixed_pref(&seg_digits);
+        if let Some((m_back, m_len, m_digits)) = merged {
+            let m_pref = eng.mixed_pref(&m_digits);
+            let merged_first = m_pref == Some(true) || (seg_pref != Some(true) && run_start == 0);
+            if merged_first {
+                let m_slot = if m_pref == Some(false) { cands.len().min(5) } else { cands.len().min(1) };
+                cands.insert(m_slot, Cand { text: m_digits.clone(), len: m_len, english: true, number_form: false, back: m_back });
+                let s_slot = if seg_pref == Some(false) { cands.len().min(6) } else { cands.len().min(m_slot + 1) };
+                cands.insert(s_slot, Cand { text: seg_digits.clone(), len: cur_len, english: true, number_form: false, back: 0 });
+                push_forms(cands, &m_digits, m_back, m_len, s_slot + 1, 6);
+            } else {
+                let s_slot = if seg_pref == Some(false) { cands.len().min(5) } else { cands.len().min(1) };
+                cands.insert(s_slot, Cand { text: seg_digits.clone(), len: cur_len, english: true, number_form: false, back: 0 });
+                let m_slot = if m_pref == Some(false) { cands.len().min(6) } else { cands.len().min(s_slot + 1) };
+                cands.insert(m_slot, Cand { text: m_digits.clone(), len: m_len, english: true, number_form: false, back: m_back });
+                push_forms(cands, &seg_digits, 0, cur_len, m_slot + 1, 6);
+            }
+        } else {
+            let slot = if seg_pref == Some(false) { cands.len().min(5) } else { cands.len().min(1) };
+            cands.insert(slot, Cand { text: seg_digits.clone(), len: cur_len, english: true, number_form: false, back: 0 });
+            push_forms(cands, &seg_digits, 0, cur_len, slot + 1, 5);
+        }
+    }
+
     fn select(&mut self, eng: &mut Engine, idx: usize) {
         let Some(ch) = self.choosing.take() else { return };
         let Some(c) = ch.cands.get(idx) else { return };
-        if c.english {
-            // F1: remember alphabetic short English words chosen from the candidate list.
+        if c.english || c.number_form {
+            // F1: remember alphabetic short English words and pure numbers chosen from the list.
             let w = c.text.trim();
-            if !w.is_empty() && w.chars().all(|ch| ch.is_ascii_alphabetic()) {
+            if c.english && !w.is_empty() && (w.chars().all(|ch| ch.is_ascii_alphabetic()) || is_digits(w)) {
                 eng.record_mixed_pref(w, true);
             }
-            // Replace the syllables with the English word.
-            let first = ch.first_item;
+            // Replace the covered syllables/symbols with the English/number item (or Punct for derived number forms).
+            let first = ch.first_item.saturating_sub(c.back);
             for _ in 0..c.len.min(self.items.len().saturating_sub(first)) {
                 self.items.remove(first);
                 self.pins_remove(first);
             }
             self.pins_insert(first);
-            self.items.insert(first, Item::Eng(c.text.clone()));
+            let item = if c.number_form {
+                Item::Punct(c.text.clone())
+            } else {
+                Item::Eng(c.text.clone())
+            };
+            self.items.insert(first, item);
             self.cursor = first + 1;
             return;
         }
@@ -4057,9 +4308,9 @@ impl Session {
                         pins.push((0, 1, t.to_string()));
                     }
                 }
-                // right after a typed number, measure words come first (30個, 2025年)
+                // right after a typed or converted number, measure words come first (30個, 2025年, 十個)
                 let after_number = self.opts.numbers
-                    && matches!(first.checked_sub(1).and_then(|j| self.items.get(j)), Some(Item::Eng(t)) if is_number_word(t.trim_end()));
+                    && first.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
                 let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
                 let best = eng
                     .convert_best_in_context(&input, &pins, after_number, &ctx)
@@ -4082,7 +4333,7 @@ impl Session {
                     .map(|p| (p.start - first, p.end - first, p.text.clone()))
                     .collect();
                 let after_number = self.opts.numbers
-                    && matches!(first.checked_sub(1).and_then(|j| self.items.get(j)), Some(Item::Eng(t)) if is_number_word(t.trim_end()));
+                    && first.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
                 let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
                 let mut best = eng
                     .convert_stream_best_in_context(&tokens, &pins, after_number, &ctx)
@@ -4104,7 +4355,29 @@ impl Session {
                         }
                     }
                 }
-                stream_runs.push(StreamRunView { first, tokens, best });
+                // Show standalone untoned pure-digit Sym runs as raw digits in preedit (matching
+                // normal-mode Plan A1) until a non-digit key, tone, pin, or candidate menu joins them.
+                let standalone_run = first == 0
+                    || !matches!(self.items.get(first - 1), Some(Item::Syl(_) | Item::Sym(_)));
+                let raw_digits = if self.opts.numbers
+                    && self.pending.is_empty()
+                    && self.choosing.is_none()
+                    && pins.is_empty()
+                    && standalone_run
+                    && self.items[first..i].iter().all(|it| matches!(it, Item::Sym(k) if sym_is_digit_untoned(k)))
+                {
+                    let d: String = self.items[first..i]
+                        .iter()
+                        .filter_map(|it| match it {
+                            Item::Sym(k) => sym_body_char(k),
+                            _ => None,
+                        })
+                        .collect();
+                    (!d.is_empty()).then_some(d)
+                } else {
+                    None
+                };
+                stream_runs.push(StreamRunView { first, tokens, best, raw_digits });
             } else {
                 i += 1;
             }
@@ -4125,6 +4398,13 @@ impl Session {
             }
         }
         for run in &stream_runs {
+            if let Some(digits) = &run.raw_digits {
+                let text = if self.opts.full_width { to_full_str(digits) } else { digits.clone() };
+                let end = run.first + run.tokens.len();
+                let syl_ends = (run.first + 1..=end).collect();
+                units.push(Unit { start: run.first, end, text, syl_ends });
+                continue;
+            }
             for s in &run.best {
                 let start = run.first + s.start;
                 let end = run.first + s.end;

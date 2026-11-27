@@ -463,3 +463,57 @@ fn toneless_extra_keys_recover_duplicate_and_adjacent_typos() {
     s_raw.handle_key(&mut eng, Key::Up, false);
     assert_eq!(s_raw.take_commit(), "ㄋㄧㄏㄠㄨㄨㄛ");
 }
+
+#[test]
+fn toneless_digit_preview_decimals_and_context_numbers_first() {
+    let mut eng = build_engine();
+
+    // Step 5: Standalone untoned pure digits preview as raw digits (matching Plan A1),
+    // switching seamlessly to Chinese when a non-digit key joins or candidate list opens.
+    let mut s = toneless_session();
+    type_str(&mut s, &mut eng, "1");
+    assert_eq!(s.preedit(), "1");
+    type_str(&mut s, &mut eng, "0");
+    assert_eq!(s.preedit(), "10");
+    assert_eq!(s.cursor_utf16(), 2);
+    s.handle_key(&mut eng, Key::Down, false);
+    assert!(s.is_choosing());
+    assert!(s.page_candidates().iter().any(|(_, t)| t == "班"));
+    assert!(s.page_candidates().iter().any(|(_, t)| t == "10"));
+    s.handle_key(&mut eng, Key::Esc, false);
+    assert_eq!(s.preedit(), "10");
+    s.handle_key(&mut eng, Key::Enter, false);
+    assert_eq!(s.take_commit(), "10");
+
+    // Non-digit key turns the live digit preview into normal Chinese immediately (1j -> 不).
+    let mut s = toneless_session();
+    type_str(&mut s, &mut eng, "1");
+    assert_eq!(s.preedit(), "1");
+    type_str(&mut s, &mut eng, "jg");
+    assert_eq!(s.preedit(), "不是");
+
+    // Mid-sentence digits stay Chinese immediately (g;10 -> 上班).
+    let mut s = toneless_session();
+    type_str(&mut s, &mut eng, "g;10");
+    assert_eq!(s.preedit(), "上班");
+
+    // Step 4: Decimals and grouped commas in toneless mode (even with mixed_english off).
+    let mut s = toneless_session();
+    let mut o = s.options().clone();
+    o.mixed_english = false;
+    s.set_options(o);
+    assert_eq!(type_and_commit(&mut s, &mut eng, "1.5"), "1.5");
+    assert_eq!(type_and_commit(&mut s, &mut eng, "1.5su0"), "1.5年");
+    assert_eq!(type_and_commit(&mut s, &mut eng, "2.5"), "2.5");
+    assert_eq!(type_and_commit(&mut s, &mut eng, "1,000"), "1,000");
+    assert_eq!(type_and_commit(&mut s, &mut eng, "1,300"), "1,300");
+
+    // Step 3: Context-aware numbers_first in toneless mode.
+    let mut s = toneless_session();
+    let mut o = s.options().clone();
+    o.numbers_first = true;
+    s.set_options(o);
+    assert_eq!(type_and_commit(&mut s, &mut eng, "g;410 "), "上班");
+    assert_eq!(type_and_commit(&mut s, &mut eng, "g;10 "), "上班");
+    assert_eq!(type_and_commit(&mut s, &mut eng, "ji10 "), "我10");
+}
