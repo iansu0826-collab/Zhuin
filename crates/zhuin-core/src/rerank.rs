@@ -87,7 +87,7 @@ impl Rerank {
         let mut lp: Vec<Option<f64>> = Vec::with_capacity(n);
         let mut missing: Vec<&str> = Vec::new();
         {
-            let cache = self.cache.lock().unwrap();
+            let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             for c in &cands[..n] {
                 let key = cache_key(prefix, &c.text);
                 let v = cache.get(&key).copied();
@@ -104,7 +104,7 @@ impl Rerank {
                 self.scorer.logprob_with_prefix(prefix, &missing)
             };
             let Some(scores) = scores else { return };
-            let mut cache = self.cache.lock().unwrap();
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if cache.len() + missing.len() > CACHE_MAX {
                 cache.clear();
             }
@@ -243,9 +243,10 @@ mod onnx {
             let shape = [rows.len(), len];
             let ids = Tensor::from_array((shape, ids)).map_err(err)?;
             let mask = Tensor::from_array((shape, mask)).map_err(err)?;
-            let mut s = self.session.lock().unwrap();
+            let mut s = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let out = s.run(ort::inputs!["input_ids" => ids, "attention_mask" => mask]).map_err(err)?;
-            let (_, lp) = out["logprob"].try_extract_tensor::<f32>().map_err(err)?;
+            let tensor = out.get("logprob").ok_or_else(|| "rerank.onnx missing 'logprob' output".to_string())?;
+            let (_, lp) = tensor.try_extract_tensor::<f32>().map_err(err)?;
             Ok(lp.iter().map(|&x| x as f64).collect())
         }
     }

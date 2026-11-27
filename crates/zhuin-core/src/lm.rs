@@ -213,29 +213,70 @@ impl Lm {
     pub fn open(backing: Arc<Backing>, start: usize, len: usize) -> std::io::Result<Lm> {
         let bad = |m: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, m.to_string());
         let all = backing.bytes();
-        if start + len > all.len() || len < HEADER {
+        let end = start.checked_add(len).ok_or_else(|| bad("LM section offset overflow"))?;
+        if end > all.len() || len < HEADER {
             return Err(bad("truncated LM section"));
         }
-        let s = &all[start..start + len];
+        let s = &all[start..end];
         if &s[0..4] != MAGIC {
             return Err(bad("bad LM magic"));
         }
-        let off: [usize; 7] = std::array::from_fn(|i| u64_at(s, 72 + 8 * i) as usize);
-        let lm = Lm {
+        let to_usize = |v: u64| usize::try_from(v).map_err(|_| bad("LM field overflows usize"));
+        let mut off = [0usize; 7];
+        for i in 0..7 {
+            off[i] = to_usize(u64_at(s, 72 + 8 * i))?;
+        }
+        let n_words = u32_at(s, 4) as usize;
+        let d3 = f64_at(s, 8);
+        let d2c = f64_at(s, 16);
+        let d2r = f64_at(s, 24);
+        let cont1_total = f64_at(s, 32);
+        let vocab = f64_at(s, 40);
+        let prior_total = f64_at(s, 136);
+        if ![d3, d2c, d2r, cont1_total, vocab, prior_total].iter().all(|v| v.is_finite() && *v >= 0.0) {
+            return Err(bad("invalid floating-point header field in LM"));
+        }
+        let n_bi = to_usize(u64_at(s, 48))?;
+        let n_ctx3 = to_usize(u64_at(s, 56))?;
+        let n_tri = to_usize(u64_at(s, 64))?;
+
+        let check_range = |base: usize, count: usize, stride: usize| -> std::io::Result<usize> {
+            if base < HEADER {
+                return Err(bad("LM section overlaps header"));
+            }
+            let bytes = count.checked_mul(stride).ok_or_else(|| bad("LM section size overflow"))?;
+            let section_end = base.checked_add(bytes).ok_or_else(|| bad("LM section end overflow"))?;
+            if section_end > len {
+                return Err(bad("LM section shorter than its header claims"));
+            }
+            Ok(section_end)
+        };
+        let n_words_plus1 = n_words.checked_add(1).ok_or_else(|| bad("n_words overflow"))?;
+        let n_ctx3_plus1 = n_ctx3.checked_add(1).ok_or_else(|| bad("n_ctx3 overflow"))?;
+        check_range(off[0], n_words, 12)?;
+        check_range(off[1], n_words, 4)?;
+        check_range(off[2], n_words_plus1, 4)?;
+        check_range(off[3], n_bi, 6)?;
+        check_range(off[4], n_words_plus1, 4)?;
+        check_range(off[5], n_ctx3_plus1, 12)?;
+        let prior_off = check_range(off[6], n_tri, 4)?;
+        check_range(prior_off, n_words, 4)?;
+
+        Ok(Lm {
             order: 3,
             alpha: 0.1,
             start_mix: 1.0,
-            n_words: u32_at(s, 4) as usize,
-            d3: f64_at(s, 8),
-            d2c: f64_at(s, 16),
-            d2r: f64_at(s, 24),
-            cont1_total: f64_at(s, 32),
-            vocab: f64_at(s, 40),
-            prior_total: f64_at(s, 136),
-            prior_off: 0,
-            n_bi: u64_at(s, 48) as usize,
-            n_ctx3: u64_at(s, 56) as usize,
-            n_tri: u64_at(s, 64) as usize,
+            n_words,
+            d3,
+            d2c,
+            d2r,
+            cont1_total,
+            vocab,
+            prior_total,
+            prior_off,
+            n_bi,
+            n_ctx3,
+            n_tri,
             off,
             backing,
             start,
@@ -244,14 +285,7 @@ impl Lm {
             user_boost: FastMap::default(),
             use_overlay: true,
             raw_total: std::sync::OnceLock::new(),
-        };
-        let mut lm = lm;
-        lm.prior_off = lm.off[6] + 4 * lm.n_tri;
-        let need = lm.prior_off + 4 * lm.n_words;
-        if need > len {
-            return Err(bad("LM section shorter than its header claims"));
-        }
-        Ok(lm)
+        })
     }
 
     /// An LM with no n-gram data (unigram prior only).
@@ -302,14 +336,14 @@ impl Lm {
         c + if self.use_overlay { self.ov.cont1.get(&w).copied().unwrap_or(0.0) as f64 } else { 0.0 }
     }
 
-    fn bi(&self, v: u32, w: u32) -> Bi {
+    fn bi_with_overlay(&self, v: u32, w: u32, include_overlay: bool) -> Bi {
         let mut b = Bi::default();
         if (v as usize) < self.n_words {
             let s = self.s();
             let mut lo = u32_at(s, self.off[2] + 4 * v as usize) as usize;
-            let mut hi = u32_at(s, self.off[2] + 4 * (v as usize + 1)) as usize;
+            let mut hi = (u32_at(s, self.off[2] + 4 * (v as usize + 1)) as usize).min(self.n_bi);
             while lo < hi {
-                let mid = (lo + hi) / 2;
+                let mid = lo + (hi - lo) / 2;
                 let o = self.off[3] + 6 * mid;
                 let x = u32_at(s, o);
                 let k = x & WORD_MASK;
@@ -323,11 +357,17 @@ impl Lm {
                 }
             }
         }
-        if let Some(&(c, cont)) = self.ov.bi.get(&(v, w)).filter(|_| self.use_overlay) {
-            b.c += c;
-            b.cont += cont;
+        if include_overlay {
+            if let Some(&(c, cont)) = self.ov.bi.get(&(v, w)) {
+                b.c += c;
+                b.cont += cont;
+            }
         }
         b
+    }
+
+    fn bi(&self, v: u32, w: u32) -> Bi {
+        self.bi_with_overlay(v, w, self.use_overlay)
     }
 
     /// Context stats plus the stored trigram range for `(u, v)`.
@@ -337,9 +377,9 @@ impl Lm {
         let (mut ts, mut te) = (0, 0);
         if (v as usize) < self.n_words {
             let mut lo = u32_at(s, self.off[4] + 4 * v as usize) as usize;
-            let mut hi = u32_at(s, self.off[4] + 4 * (v as usize + 1)) as usize;
+            let mut hi = (u32_at(s, self.off[4] + 4 * (v as usize + 1)) as usize).min(self.n_ctx3);
             while lo < hi {
-                let mid = (lo + hi) / 2;
+                let mid = lo + (hi - lo) / 2;
                 let o = self.off[5] + 12 * mid;
                 let k = u32_at(s, o);
                 if k < u {
@@ -348,8 +388,11 @@ impl Lm {
                     hi = mid;
                 } else {
                     c = Ctx3 { tot: d16(u16_at(s, o + 4)), types: d16(u16_at(s, o + 6)) };
-                    ts = u32_at(s, o + 8) as usize;
-                    te = u32_at(s, o + 12 + 8) as usize;
+                    ts = (u32_at(s, o + 8) as usize).min(self.n_tri);
+                    te = (u32_at(s, o + 12 + 8) as usize).min(self.n_tri);
+                    if ts > te {
+                        ts = te;
+                    }
                     break;
                 }
             }
@@ -361,12 +404,12 @@ impl Lm {
         (c, ts, te)
     }
 
-    fn tri_in(&self, ts: usize, te: usize, u: u32, v: u32, w: u32) -> f32 {
+    fn tri_in_with_overlay(&self, ts: usize, te: usize, u: u32, v: u32, w: u32, include_overlay: bool) -> f32 {
         let s = self.s();
-        let (mut lo, mut hi) = (ts, te);
+        let (mut lo, mut hi) = (ts.min(self.n_tri), te.min(self.n_tri));
         let mut c = 0.0;
         while lo < hi {
-            let mid = (lo + hi) / 2;
+            let mid = lo + (hi - lo) / 2;
             let x = u32_at(s, self.off[6] + 4 * mid);
             let k = x & WORD_MASK;
             if k < w {
@@ -378,7 +421,11 @@ impl Lm {
                 break;
             }
         }
-        c + if self.use_overlay { self.ov.tri.get(&(u, v, w)).copied().unwrap_or(0.0) } else { 0.0 }
+        c + if include_overlay { self.ov.tri.get(&(u, v, w)).copied().unwrap_or(0.0) } else { 0.0 }
+    }
+
+    fn tri_in(&self, ts: usize, te: usize, u: u32, v: u32, w: u32) -> f32 {
+        self.tri_in_with_overlay(ts, te, u, v, w, self.use_overlay)
     }
 
     /// Words seen after `v`, with their (raw) bigram counts, user learning included; unsorted.
@@ -387,10 +434,13 @@ impl Lm {
         if (v as usize) < self.n_words {
             let s = self.s();
             let lo = u32_at(s, self.off[2] + 4 * v as usize) as usize;
-            let hi = u32_at(s, self.off[2] + 4 * (v as usize + 1)) as usize;
-            for i in lo..hi {
-                let x = u32_at(s, self.off[3] + 6 * i);
-                out.push((x & WORD_MASK, d13(x)));
+            let hi = (u32_at(s, self.off[2] + 4 * (v as usize + 1)) as usize).min(self.n_bi);
+            if lo < hi {
+                out.reserve(hi - lo);
+                for i in lo..hi {
+                    let x = u32_at(s, self.off[3] + 6 * i);
+                    out.push((x & WORD_MASK, d13(x)));
+                }
             }
         }
         if self.use_overlay {
@@ -430,11 +480,13 @@ impl Lm {
 
     /// `boost`: include the user words' pseudo-frequency (see [`Lm::add_boost`]).
     fn p1b(&self, w: u32, boost: bool) -> f64 {
-        let user = if boost { self.user_boost.get(&w).copied().unwrap_or(0.0) } else { 0.0 };
-        let learned = if self.use_overlay { self.ov.boost.get(&w).copied().unwrap_or(0.0) } else { 0.0 };
-        let learned_total = if self.use_overlay { self.ov.cont1_total } else { 0.0 };
-        let c = self.cont1(w) + self.prior1(w) + user + learned;
-        (c + self.alpha) / (self.cont1_total + self.prior_total + learned_total + self.alpha * self.vocab)
+        let user = if boost { self.user_boost.get(&w).copied().unwrap_or(0.0).max(0.0) } else { 0.0 };
+        let learned = if self.use_overlay { self.ov.boost.get(&w).copied().unwrap_or(0.0).max(0.0) } else { 0.0 };
+        let learned_total = if self.use_overlay { self.ov.cont1_total.max(0.0) } else { 0.0 };
+        let c = self.cont1(w).max(0.0) + self.prior1(w).max(0.0) + user + learned;
+        let denom = (self.cont1_total + self.prior_total + learned_total + self.alpha * self.vocab).max(1e-30);
+        let p = (c + self.alpha).max(1e-30) / denom;
+        if p.is_finite() && p > 0.0 { p } else { 1e-30 }
     }
 
     fn p2_cont(&self, v: u32, w: u32, boost: bool) -> f64 {
@@ -538,22 +590,30 @@ impl Lm {
     }
 
     pub fn add_boost(&mut self, w: u32, weight: f64) {
+        if !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
         *self.user_boost.entry(w).or_default() += weight;
     }
 
     /// Record a user-committed word with its two-word history.
     pub fn add_observation(&mut self, u: u32, v: u32, w: u32, weight: f64) {
+        if !weight.is_finite() || weight <= 0.0 {
+            return;
+        }
         let wt = weight as f32;
         *self.ov.boost.entry(w).or_default() += weight;
         let (_, ts, te) = self.ctx3(u, v);
-        let new_tri = self.tri_in(ts, te, u, v, w) <= 0.0;
+        // Always include existing overlay entries when checking novelty, even if `use_overlay` is
+        // temporarily false (e.g., loading or rebuilding overlay while learning is paused).
+        let new_tri = self.tri_in_with_overlay(ts, te, u, v, w, true) <= 0.0;
         *self.ov.tri.entry((u, v, w)).or_default() += wt;
         let c3 = self.ov.ctx3.entry((u, v)).or_default();
         c3.0 += wt;
         if new_tri {
             c3.1 += 1.0;
         }
-        let new_bi = self.bi(v, w).cont <= 0.0;
+        let new_bi = self.bi_with_overlay(v, w, true).cont <= 0.0;
         let b = self.ov.bi.entry((v, w)).or_default();
         b.0 += wt;
         if new_bi {

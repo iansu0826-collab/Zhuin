@@ -18,6 +18,11 @@ if (-not (Test-Path (Join-Path $Model 'model.bin'))) { throw "model.bin not foun
 
 New-Item -ItemType Directory -Force -Path "$Dest\model" | Out-Null
 Copy-Item (Join-Path $Model 'model.bin') "$Dest\model\model.bin" -Force
+$rerankSrc = Join-Path $Model 'rerank'
+if (Test-Path $rerankSrc) {
+  New-Item -ItemType Directory -Force -Path "$Dest\model\rerank" | Out-Null
+  Copy-Item "$rerankSrc\*" "$Dest\model\rerank" -Recurse -Force
+}
 
 foreach ($arch in 'x64', 'x86') {
   $src = Join-Path $Package $arch

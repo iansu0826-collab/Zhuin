@@ -196,7 +196,7 @@ int SettingsUI::HelpPage() const {
 void SettingsUI::SetSearch(const std::wstring& query) {
   if (query == search_) return;
   search_ = query;
-  BuildPages();
+  RebuildHelpPage();
   scroll_ = 0;
   hoverItem_ = -1;
   Layout();
@@ -251,6 +251,29 @@ void SettingsUI::SetLearningStats(size_t picks, size_t sentences) {
   Layout();
 }
 
+void SettingsUI::SetWordsAndStats(std::vector<UserWord> words, size_t picks, size_t sentences) {
+  words_ = std::move(words);
+  learnedPicks_ = picks;
+  learnedSentences_ = sentences;
+  BuildPages();
+  Layout();
+  ClampScroll();
+}
+
+void SettingsUI::RefreshSettingsLayout() {
+  sysThemeValid_ = false;
+  Layout();
+  ClampScroll();
+}
+
+void SettingsUI::EnsureSystemTheme() const {
+  if (sysThemeValid_) return;
+  sysHighContrast_ = HighContrast();
+  sysDark_ = UserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
+  sysAccent_ = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  sysThemeValid_ = true;
+}
+
 
 void SettingsUI::SetSize(float wDip, float hDip) {
   w_ = wDip;
@@ -290,7 +313,8 @@ COLORREF SettingsUI::EffectiveAccent() const {
 int SettingsUI::EffectiveShade() const { return s_.uiAccent == 0 ? s_.accentShade : s_.uiAccentShade; }
 
 COLORREF SettingsUI::SwatchColor(const Item& it, int code) const {
-  const COLORREF system = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  EnsureSystemTheme();
+  const COLORREF system = sysAccent_;
   if (code == kSwatchWindows) return system;
   if (code == kSwatchCustom) return it.customGet ? it.customGet(s_) : system;
   if (code == kSwatchSame) {  // the candidate window's accent, shade included
@@ -366,21 +390,24 @@ float SettingsUI::NavHighlightTop() const {
 }
 
 bool SettingsUI::UsesPreset() const {
+  EnsureSystemTheme();
   CandidateWindow::PresetColors pr;
-  return !(s_.theme == 0 && HighContrast()) && CandidateWindow::Preset(EffectivePalette(), &pr);
+  return !(s_.theme == 0 && sysHighContrast_) && CandidateWindow::Preset(EffectivePalette(), &pr);
 }
 
 bool SettingsUI::Dark() const {
-  if (HighContrast() && s_.theme == 0) return false;
+  EnsureSystemTheme();
+  if (sysHighContrast_ && s_.theme == 0) return false;
   CandidateWindow::PresetColors pr;
   if (CandidateWindow::Preset(EffectivePalette(), &pr)) return pr.dark;
   if (s_.theme == 1) return false;
   if (s_.theme == 2) return true;
-  return UserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
+  return sysDark_;
 }
 
 SettingsUI::Palette SettingsUI::Colors() const {
-  if (s_.theme == 0 && HighContrast()) {
+  EnsureSystemTheme();
+  if (s_.theme == 0 && sysHighContrast_) {
     const COLORREF win = GetSysColor(COLOR_WINDOW), text = GetSysColor(COLOR_WINDOWTEXT), hl = GetSysColor(COLOR_HIGHLIGHT);
     return {win, win, text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT), win, text, text, hl,
             1, 1, 1, 1, 1, 0.3f, 0.5f, true};
@@ -410,7 +437,7 @@ SettingsUI::Palette SettingsUI::Colors() const {
             pr.text,
             1, 1, 1, 1, 1, pr.dark ? 0.06f : 0.045f, pr.dark ? 0.10f : 0.07f, false};
   }
-  const COLORREF system = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  const COLORREF system = sysAccent_;
   const COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : system, EffectiveShade());
   if (Dark()) {
     const COLORREF a = Mix(accent, white, 0.35f);
@@ -442,8 +469,9 @@ SettingsUI::Palette SettingsUI::Colors() const {
 }
 
 void SettingsUI::EditColors(COLORREF* bg, COLORREF* text) const {
+  EnsureSystemTheme();
   // Edit boxes are opaque child windows: the colour of a control over the window background.
-  if (s_.theme == 0 && HighContrast()) {
+  if (s_.theme == 0 && sysHighContrast_) {
     *bg = GetSysColor(COLOR_WINDOW);
     *text = GetSysColor(COLOR_WINDOWTEXT);
   } else if (UsesPreset()) {
@@ -759,6 +787,49 @@ void SettingsUI::BuildPages() {
   if (page_ >= PageCount()) page_ = 0;
 }
 
+void SettingsUI::RebuildHelpPage() {
+  const int hp = HelpPage();
+  if (hp < 0 || hp >= PageCount() || pages_[hp].name != L"說明") {
+    BuildPages();
+    return;
+  }
+  auto header = [](const std::wstring& t) {
+    Item it{Kind::Header};
+    it.title = t;
+    return it;
+  };
+  auto info = [](const wchar_t* t, std::wstring d) {
+    Item it{Kind::Info};
+    it.title = t;
+    it.desc = std::move(d);
+    return it;
+  };
+  auto topic = [](const HelpTopic& t, bool withCategory) {
+    Item it{Kind::Help};
+    it.title = t.title;
+    it.desc = t.body;
+    if (withCategory) it.tag = t.category;
+    return it;
+  };
+  std::vector<Item> help;
+  help.push_back(Item{Kind::Search});
+  const auto& topics = HelpTopics();
+  if (search_.find_first_not_of(L" \x3000") == std::wstring::npos) {
+    for (const std::wstring& cat : HelpCategories()) {
+      help.push_back(header(cat));
+      for (const HelpTopic& t : topics)
+        if (cat == t.category) help.push_back(topic(t, false));
+    }
+  } else {
+    const std::vector<int> found = SearchHelp(search_);
+    help.push_back(header(L"搜尋結果（" + std::to_wstring(found.size()) + L" 項）"));
+    if (found.empty())
+      help.push_back(info(L"找不到符合的說明", L"換個說法試試，例如：全形、希臘字母、刪除詞、emoji、數字、聯想"));
+    for (int i : found) help.push_back(topic(topics[i], true));
+  }
+  pages_[hp].items = std::move(help);
+}
+
 float SettingsUI::Measure(const std::wstring& s, IDWriteTextFormat* fmt) const {
   IDWriteTextLayout* layout = nullptr;
   float w = 0;
@@ -810,11 +881,12 @@ void SettingsUI::Layout() {
       st.zoom = false;
       sample_->SetStyle(st);
       sample_->SetFontSize(s_.fontSize);
-      float sw = 0, sh = 0;
-      sample_->DrawSample(nullptr, SampleList(s_), 0, 0, &sw, &sh);
+      previewW_ = 0;
+      previewH_ = 0;
+      sample_->DrawSample(nullptr, SampleList(s_), 0, 0, &previewW_, &previewH_);
       const float avail = (x1 - x0) - 48;
-      const float scale = sw > avail && sw > 0 ? avail / sw : 1.0f;
-      h = sh * scale + lineBody + 40 + 32;  // a caption, then the sample on a backdrop
+      const float scale = previewW_ > avail && previewW_ > 0 ? avail / previewW_ : 1.0f;
+      h = previewH_ * scale + lineBody + 40 + 32;  // a caption, then the sample on a backdrop
     }
     it.card = {x0, y, x1, y + h};
     const float cy = y + h / 2;
@@ -992,8 +1064,7 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
     if (it.kind == Kind::Swatches) tr -= Measure(L"和候選字視窗相同", smallFmt_) + 16;
     if (it.kind == Kind::Preview) {
       text(L"預覽", headerFmt_, {tx, c.top + 10, c.right - 20, c.top + 10 + lineBody}, p.text);
-      float sw = 0, sh = 0;
-      sample_->DrawSample(nullptr, SampleList(s_), 0, 0, &sw, &sh);
+      const float sw = previewW_, sh = previewH_;
       const float avail = (c.right - c.left) - 48;
       const float scale = sw > avail && sw > 0 ? avail / sw : 1.0f;
       // A backdrop like a desktop behind the window: the accent fading into the card.
@@ -1248,9 +1319,8 @@ bool SettingsUI::MouseDown(float x, float y) {
 }
 
 bool SettingsUI::MouseMove(float x, float y) {
-  if (dragItem_ >= 0) {  // dragging a slider: the thumb follows the mouse
-    SliderAt(dragItem_, x);
-    return true;
+  if (dragItem_ >= 0) {  // dragging a slider: only repaint when value actually changed
+    return SliderAt(dragItem_, x);
   }
   int nav = -1, item = -1, swatch = -1;
   if (x < navW_) {

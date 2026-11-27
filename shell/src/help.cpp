@@ -294,54 +294,91 @@ bool IsAsciiWord(const std::wstring& s) {
 }
 
 // Typing mistakes between two words: insertions, deletions, substitutions and swapped
-// neighbours (optimal string alignment distance).
+// neighbours (optimal string alignment distance) using O(m) flat rows.
 size_t EditDistance(const std::wstring& a, const std::wstring& b) {
   const size_t n = a.size(), m = b.size();
-  std::vector<std::vector<size_t>> d(n + 1, std::vector<size_t>(m + 1));
-  for (size_t i = 0; i <= n; ++i) d[i][0] = i;
-  for (size_t j = 0; j <= m; ++j) d[0][j] = j;
+  if (n == 0) return m;
+  if (m == 0) return n;
+  std::vector<size_t> prev2(m + 1), prev1(m + 1), cur(m + 1);
+  for (size_t j = 0; j <= m; ++j) prev1[j] = j;
   for (size_t i = 1; i <= n; ++i) {
+    cur[0] = i;
     for (size_t j = 1; j <= m; ++j) {
-      d[i][j] = std::min({d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
-      if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) d[i][j] = std::min(d[i][j], d[i - 2][j - 2] + 1);
+      size_t best = std::min({prev1[j] + 1, cur[j - 1] + 1, prev1[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1)});
+      if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]) {
+        best = std::min(best, prev2[j - 2] + 1);
+      }
+      cur[j] = best;
     }
+    prev2.swap(prev1);
+    prev1.swap(cur);
   }
-  return d[n][m];
+  return prev1[m];
 }
 
-// How well one query word matches a topic.
-double ScoreWord(const HelpTopic& t, const std::wstring& raw) {
-  const std::wstring w = Normalize(raw);
+struct IndexedTopic {
+  std::wstring title, keys, body, cat, head;
+  std::vector<std::wstring> exactKeywords;
+  std::vector<std::wstring> asciiWords;
+};
+
+const std::vector<IndexedTopic>& TopicIndex() {
+  static const std::vector<IndexedTopic> idx = [] {
+    std::vector<IndexedTopic> out;
+    out.reserve(kTopics.size());
+    for (const HelpTopic& t : kTopics) {
+      IndexedTopic it;
+      it.title = Normalize(t.title);
+      it.keys = Normalize(t.keywords);
+      it.body = Normalize(t.body);
+      it.cat = Normalize(t.category);
+      it.head = it.title + it.keys;
+      for (const std::wstring& k : Words(t.keywords)) {
+        std::wstring kn = Normalize(k);
+        if (!kn.empty()) it.exactKeywords.push_back(kn);
+      }
+      for (const std::wstring& k : Words(std::wstring(t.keywords) + L" " + t.title)) {
+        std::wstring kn = Normalize(k);
+        if (IsAsciiWord(kn)) it.asciiWords.push_back(std::move(kn));
+      }
+      out.push_back(std::move(it));
+    }
+    return out;
+  }();
+  return idx;
+}
+
+// How well one normalized query word matches an indexed topic.
+double ScoreWord(const IndexedTopic& t, const std::wstring& w) {
   if (w.empty()) return 0;
-  const std::wstring title = Normalize(t.title), keys = Normalize(t.keywords), body = Normalize(t.body);
-  const std::wstring cat = Normalize(t.category);
-  if (title.find(w) != std::wstring::npos) return title.rfind(w, 0) == 0 ? 130 : 100;
-  for (const std::wstring& k : Words(t.keywords))
-    if (Normalize(k) == w) return 95;  // a keyword exactly
-  if (keys.find(w) != std::wstring::npos) return 85;
-  if (cat.find(w) != std::wstring::npos) return 45;
-  if (body.find(w) != std::wstring::npos) return 40;
+  if (t.title.find(w) != std::wstring::npos) return t.title.rfind(w, 0) == 0 ? 130 : 100;
+  for (const std::wstring& k : t.exactKeywords)
+    if (k == w) return 95;  // a keyword exactly
+  if (t.keys.find(w) != std::wstring::npos) return 85;
+  if (t.cat.find(w) != std::wstring::npos) return 45;
+  if (t.body.find(w) != std::wstring::npos) return 40;
   double score = 0;
   // Typos in English words: "grek" -> greek, "emjoi" -> emoji.
   if (IsAsciiWord(w) && w.size() >= 3) {
     const size_t allowed = w.size() >= 6 ? 2 : 1;
-    for (const std::wstring& k : Words(std::wstring(t.keywords) + L" " + t.title)) {
-      std::wstring kn = Normalize(k);
-      if (!IsAsciiWord(kn) || kn.size() + 2 < w.size()) continue;
+    for (const std::wstring& kn : t.asciiWords) {
+      if (kn.size() + 2 < w.size()) continue;
       // also against the start of longer words ("emoj" for "emoji")
       const bool close = EditDistance(w, kn) <= allowed ||
                          (kn.size() > w.size() && EditDistance(w, kn.substr(0, w.size())) <= 1);
-      if (close) score = std::max(score, 60.0);
+      if (close) {
+        score = 60.0;
+        break;
+      }
     }
   }
   // Letters in common mean nothing for English words: only whole words or typos count.
   if (IsAsciiWord(w)) return score;
   // Characters in common, wherever they are ("刪詞" -> 自訂詞彙 / 刪除詞).
-  const std::wstring head = title + keys;
   size_t inHead = 0, inBody = 0;
   for (wchar_t c : w) {
-    if (head.find(c) != std::wstring::npos) ++inHead;
-    else if (body.find(c) != std::wstring::npos) ++inBody;
+    if (t.head.find(c) != std::wstring::npos) ++inHead;
+    else if (t.body.find(c) != std::wstring::npos) ++inBody;
   }
   const double cover = static_cast<double>(inHead) / w.size(), coverAll = static_cast<double>(inHead + inBody) / w.size();
   if (w.size() >= 2 && cover >= 0.5) score += 55 * cover;
@@ -349,8 +386,8 @@ double ScoreWord(const HelpTopic& t, const std::wstring& raw) {
   // Two-character pieces in common.
   for (size_t i = 0; i + 1 < w.size(); ++i) {
     const std::wstring bi = w.substr(i, 2);
-    if (head.find(bi) != std::wstring::npos) score += 15;
-    else if (body.find(bi) != std::wstring::npos) score += 5;
+    if (t.head.find(bi) != std::wstring::npos) score += 15;
+    else if (t.body.find(bi) != std::wstring::npos) score += 5;
   }
   return score;
 }
@@ -366,13 +403,18 @@ std::vector<std::wstring> HelpCategories() {
 }
 
 std::vector<int> SearchHelp(const std::wstring& query) {
-  const std::vector<std::wstring> words = Words(query);
+  std::vector<std::wstring> words;
+  for (const std::wstring& raw : Words(query)) {
+    std::wstring n = Normalize(raw);
+    if (!n.empty()) words.push_back(std::move(n));
+  }
+  const auto& idx = TopicIndex();
   std::vector<std::pair<double, int>> scored;
-  for (size_t i = 0; i < kTopics.size(); ++i) {
+  for (size_t i = 0; i < idx.size(); ++i) {
     double total = 0;
     bool all = true;
     for (const std::wstring& w : words) {
-      const double s = ScoreWord(kTopics[i], w);
+      const double s = ScoreWord(idx[i], w);
       total += s;
       if (s < 20) all = false;
     }

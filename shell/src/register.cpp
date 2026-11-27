@@ -1,6 +1,7 @@
 // COM + TSF registration (regsvr32 zhuin_tip.dll).
 #include "globals.h"
 #include <string>
+#include <vector>
 
 STDAPI DllUnregisterServer();
 
@@ -16,6 +17,17 @@ std::wstring GuidString(REFGUID g) {
   wchar_t buf[64];
   StringFromGUID2(g, buf, 64);
   return buf;
+}
+
+std::wstring ModulePath() {
+  std::vector<wchar_t> buf(MAX_PATH);
+  for (;;) {
+    DWORD n = GetModuleFileNameW(g_hInst, buf.data(), static_cast<DWORD>(buf.size()));
+    if (n == 0) return {};
+    if (n < buf.size()) return std::wstring(buf.data(), n);
+    if (buf.size() >= 32768) return {};
+    buf.resize(buf.size() * 2);
+  }
 }
 
 LONG SetString(HKEY root, const std::wstring& path, const wchar_t* name, const std::wstring& value) {
@@ -39,14 +51,17 @@ const GUID* const kCategories[] = {
 }  // namespace
 
 STDAPI DllRegisterServer() {
-  wchar_t path[MAX_PATH];
-  if (!GetModuleFileNameW(g_hInst, path, MAX_PATH)) return E_FAIL;
+  const std::wstring path = ModulePath();
+  if (path.empty()) return E_FAIL;
 
-  std::wstring clsid = L"CLSID\\" + GuidString(c_clsidZhuin);
-  if (SetString(HKEY_CLASSES_ROOT, clsid, nullptr, ZHUIN_PROFILE_NAME) != ERROR_SUCCESS) return E_FAIL;
-  if (SetString(HKEY_CLASSES_ROOT, clsid + L"\\InprocServer32", nullptr, path) != ERROR_SUCCESS) return E_FAIL;
-  if (SetString(HKEY_CLASSES_ROOT, clsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment") != ERROR_SUCCESS)
-    return E_FAIL;
+  // Register explicitly under HKLM\Software\Classes (never HKCR, which can redirect to HKCU).
+  std::wstring clsid = L"Software\\Classes\\CLSID\\" + GuidString(c_clsidZhuin);
+  LONG r = SetString(HKEY_LOCAL_MACHINE, clsid, nullptr, ZHUIN_PROFILE_NAME);
+  if (r != ERROR_SUCCESS) return HRESULT_FROM_WIN32(r);
+  r = SetString(HKEY_LOCAL_MACHINE, clsid + L"\\InprocServer32", nullptr, path);
+  if (r != ERROR_SUCCESS) return HRESULT_FROM_WIN32(r);
+  r = SetString(HKEY_LOCAL_MACHINE, clsid + L"\\InprocServer32", L"ThreadingModel", L"Apartment");
+  if (r != ERROR_SUCCESS) return HRESULT_FROM_WIN32(r);
 
   HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   HRESULT hr = E_FAIL;
@@ -55,8 +70,8 @@ STDAPI DllRegisterServer() {
   if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
                                  IID_ITfInputProcessorProfileMgr, reinterpret_cast<void**>(&mgr)))) {
     hr = mgr->RegisterProfile(c_clsidZhuin, kLangId, c_guidProfile, ZHUIN_PROFILE_NAME,
-                              static_cast<ULONG>(wcslen(ZHUIN_PROFILE_NAME)), path, static_cast<ULONG>(wcslen(path)), 0,
-                              nullptr, 0, TRUE, 0);
+                              static_cast<ULONG>(wcslen(ZHUIN_PROFILE_NAME)), path.c_str(),
+                              static_cast<ULONG>(path.size()), 0, nullptr, 0, TRUE, 0);
     mgr->Release();
   }
 
@@ -64,7 +79,13 @@ STDAPI DllRegisterServer() {
     ITfCategoryMgr* cat = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr,
                                    reinterpret_cast<void**>(&cat)))) {
-      for (const GUID* c : kCategories) cat->RegisterCategory(c_clsidZhuin, *c, c_clsidZhuin);
+      for (const GUID* c : kCategories) {
+        HRESULT catHr = cat->RegisterCategory(c_clsidZhuin, *c, c_clsidZhuin);
+        if (FAILED(catHr)) {
+          hr = catHr;
+          break;
+        }
+      }
       cat->Release();
     } else {
       hr = E_FAIL;
@@ -78,6 +99,7 @@ STDAPI DllRegisterServer() {
 
 STDAPI DllUnregisterServer() {
   HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  HRESULT hr = S_OK;
 
   ITfInputProcessorProfileMgr* mgr = nullptr;
   if (SUCCEEDED(CoCreateInstance(CLSID_TF_InputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
@@ -93,8 +115,10 @@ STDAPI DllUnregisterServer() {
   }
   if (SUCCEEDED(init)) CoUninitialize();
 
-  std::wstring clsid = L"CLSID\\" + GuidString(c_clsidZhuin);
-  RegDeleteKeyW(HKEY_CLASSES_ROOT, (clsid + L"\\InprocServer32").c_str());
-  RegDeleteKeyW(HKEY_CLASSES_ROOT, clsid.c_str());
-  return S_OK;
+  std::wstring clsid = L"Software\\Classes\\CLSID\\" + GuidString(c_clsidZhuin);
+  LONG r1 = RegDeleteKeyW(HKEY_LOCAL_MACHINE, (clsid + L"\\InprocServer32").c_str());
+  if (r1 != ERROR_SUCCESS && r1 != ERROR_FILE_NOT_FOUND) hr = HRESULT_FROM_WIN32(r1);
+  LONG r2 = RegDeleteKeyW(HKEY_LOCAL_MACHINE, clsid.c_str());
+  if (r2 != ERROR_SUCCESS && r2 != ERROR_FILE_NOT_FOUND && SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32(r2);
+  return hr;
 }

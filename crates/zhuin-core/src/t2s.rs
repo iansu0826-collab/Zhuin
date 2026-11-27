@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 struct Table {
-    map: HashMap<String, String>,
+    map: HashMap<&'static str, &'static str>,
     max_len: usize, // in characters
 }
 
 impl Table {
-    fn new(sources: &[&str]) -> Table {
+    fn new(sources: &[&'static str]) -> Table {
         let mut map = HashMap::new();
         let mut max_len = 1;
         for src in sources {
@@ -22,21 +22,27 @@ impl Table {
                     continue;
                 }
                 max_len = max_len.max(from.chars().count());
-                map.entry(from.to_string()).or_insert_with(|| to.to_string());
+                map.entry(from).or_insert(to);
             }
         }
         Table { map, max_len }
     }
 
     fn convert(&self, text: &str) -> String {
-        let chars: Vec<char> = text.chars().collect();
+        if text.is_ascii() {
+            return text.to_string();
+        }
+        let mut offsets: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+        offsets.push(text.len());
+        let n = offsets.len() - 1;
         let mut out = String::with_capacity(text.len());
         let mut i = 0;
-        while i < chars.len() {
+        while i < n {
             let mut done = false;
-            for len in (1..=self.max_len.min(chars.len() - i)).rev() {
-                let piece: String = chars[i..i + len].iter().collect();
-                if let Some(to) = self.map.get(&piece) {
+            let max = self.max_len.min(n - i);
+            for len in (1..=max).rev() {
+                let piece = &text[offsets[i]..offsets[i + len]];
+                if let Some(&to) = self.map.get(piece) {
                     out.push_str(to);
                     i += len;
                     done = true;
@@ -44,7 +50,7 @@ impl Table {
                 }
             }
             if !done {
-                out.push(chars[i]);
+                out.push_str(&text[offsets[i]..offsets[i + 1]]);
                 i += 1;
             }
         }

@@ -327,13 +327,22 @@ impl Lexicon {
             })
     }
 
-    /// Entries whose toneless reading equals `key`.
-    pub fn lookup(&self, key: &[u16]) -> Vec<u32> {
+    /// Entries whose toneless reading equals `key`, borrowing from the sorted array when no
+    /// unfinalized pending entries exist (zero allocation on the hot path).
+    pub fn lookup_cow(&self, key: &[u16]) -> std::borrow::Cow<'_, [u32]> {
         let lo = self.sorted.partition_point(|&e| self.key_cmp(e, key) == std::cmp::Ordering::Less);
         let hi = lo + self.sorted[lo..].partition_point(|&e| self.key_cmp(e, key) == std::cmp::Ordering::Equal);
+        if self.pending.is_empty() {
+            return std::borrow::Cow::Borrowed(&self.sorted[lo..hi]);
+        }
         let mut out: Vec<u32> = self.sorted[lo..hi].to_vec();
         out.extend(self.pending.iter().copied().filter(|&e| self.key_cmp(e, key) == std::cmp::Ordering::Equal));
-        out
+        std::borrow::Cow::Owned(out)
+    }
+
+    /// Entries whose toneless reading equals `key`.
+    pub fn lookup(&self, key: &[u16]) -> Vec<u32> {
+        self.lookup_cow(key).into_owned()
     }
 
     fn push_entry(&mut self, word: u32, reading: &[Syllable], count: f64, alias_of: u32) -> u32 {
@@ -348,7 +357,7 @@ impl Lexicon {
 
     /// Add (or merge) an entry. Call [`Lexicon::finalize`] when done.
     pub fn add(&mut self, word: &str, reading: Vec<Syllable>, count: f64) {
-        if reading.is_empty() || word.is_empty() {
+        if reading.is_empty() || word.is_empty() || !count.is_finite() || count <= 0.0 {
             return;
         }
         let wid = self.intern(word);
@@ -545,7 +554,11 @@ impl Lexicon {
             let (Some(word), Some(reading)) = (it.next(), it.next()) else {
                 continue;
             };
-            let count = it.next().and_then(|c| c.trim().parse().ok()).unwrap_or(1.0);
+            let count = it
+                .next()
+                .and_then(|c| c.trim().parse::<f64>().ok())
+                .filter(|c| c.is_finite() && *c > 0.0)
+                .unwrap_or(1.0);
             self.add(word, parse_reading(reading), count);
             n += 1;
         }

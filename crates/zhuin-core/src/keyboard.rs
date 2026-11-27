@@ -51,29 +51,57 @@ pub fn dachen_key(c: char) -> Option<char> {
     })
 }
 
-/// The four key rows of a standard keyboard; each row sits half a key to the right of the one
-/// above it.
-const ROWS: [&str; 4] = ["1234567890-", "qwertyuiop", "asdfghjkl;", "zxcvbnm,./"];
+/// Static lookup table of keys adjacent to `k` on the standard keyboard.
+pub fn adjacent_keys_slice(k: char) -> &'static [char] {
+    match k.to_ascii_lowercase() {
+        '1' => &['2', 'q'],
+        '2' => &['1', '3', 'q', 'w'],
+        '3' => &['2', '4', 'w', 'e'],
+        '4' => &['3', '5', 'e', 'r'],
+        '5' => &['4', '6', 'r', 't'],
+        '6' => &['5', '7', 't', 'y'],
+        '7' => &['6', '8', 'y', 'u'],
+        '8' => &['7', '9', 'u', 'i'],
+        '9' => &['8', '0', 'i', 'o'],
+        '0' => &['9', '-', 'o', 'p'],
+        '-' => &['0', 'p'],
+        'q' => &['w', '1', '2', 'a'],
+        'w' => &['q', 'e', '2', '3', 'a', 's'],
+        'e' => &['w', 'r', '3', '4', 's', 'd'],
+        'r' => &['e', 't', '4', '5', 'd', 'f'],
+        't' => &['r', 'y', '5', '6', 'f', 'g'],
+        'y' => &['t', 'u', '6', '7', 'g', 'h'],
+        'u' => &['y', 'i', '7', '8', 'h', 'j'],
+        'i' => &['u', 'o', '8', '9', 'j', 'k'],
+        'o' => &['i', 'p', '9', '0', 'k', 'l'],
+        'p' => &['o', '0', '-', 'l', ';'],
+        'a' => &['s', 'q', 'w', 'z'],
+        's' => &['a', 'd', 'w', 'e', 'z', 'x'],
+        'd' => &['s', 'f', 'e', 'r', 'x', 'c'],
+        'f' => &['d', 'g', 'r', 't', 'c', 'v'],
+        'g' => &['f', 'h', 't', 'y', 'v', 'b'],
+        'h' => &['g', 'j', 'y', 'u', 'b', 'n'],
+        'j' => &['h', 'k', 'u', 'i', 'n', 'm'],
+        'k' => &['j', 'l', 'i', 'o', 'm', ','],
+        'l' => &['k', ';', 'o', 'p', ',', '.'],
+        ';' => &['l', 'p', '.', '/'],
+        'z' => &['x', 'a', 's'],
+        'x' => &['z', 'c', 's', 'd'],
+        'c' => &['x', 'v', 'd', 'f'],
+        'v' => &['c', 'b', 'f', 'g'],
+        'b' => &['v', 'n', 'g', 'h'],
+        'n' => &['b', 'm', 'h', 'j'],
+        'm' => &['n', ',', 'j', 'k'],
+        ',' => &['m', '.', 'k', 'l'],
+        '.' => &[',', '/', 'l', ';'],
+        '/' => &['.', ';'],
+        _ => &[],
+    }
+}
 
 /// Keys next to `k` on the keyboard (left, right, and the two touching it above and below).
 pub fn adjacent_keys(k: char) -> Vec<char> {
-    let k = k.to_ascii_lowercase();
-    let Some((r, c)) = ROWS.iter().enumerate().find_map(|(r, row)| row.find(k).map(|c| (r, c))) else {
-        return Vec::new();
-    };
-    let at = |r: usize, c: isize| -> Option<char> {
-        if c < 0 {
-            return None;
-        }
-        ROWS.get(r)?.chars().nth(c as usize)
-    };
-    let c = c as isize;
-    let mut out = vec![at(r, c - 1), at(r, c + 1)];
-    if r > 0 {
-        out.extend([at(r - 1, c), at(r - 1, c + 1)]);
-    }
-    out.extend([at(r + 1, c - 1), at(r + 1, c)]);
-    out.into_iter().flatten().collect()
+    adjacent_keys_slice(k).to_vec()
 }
 
 /// Convert raw keystrokes (Dachen layout) to Bopomofo text.

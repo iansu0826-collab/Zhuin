@@ -6,7 +6,8 @@ namespace {
 
 class Info : public ITfDisplayAttributeInfo {
  public:
-  explicit Info(int kind) : kind_(kind) {}
+  explicit Info(int kind) : kind_(kind) { InterlockedIncrement(&g_dllRefCount); }
+  virtual ~Info() { InterlockedDecrement(&g_dllRefCount); }
   STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
     if (riid == IID_IUnknown || riid == IID_ITfDisplayAttributeInfo) {
@@ -71,6 +72,8 @@ class Info : public ITfDisplayAttributeInfo {
 
 class Enum : public IEnumTfDisplayAttributeInfo {
  public:
+  Enum() { InterlockedIncrement(&g_dllRefCount); }
+  virtual ~Enum() { InterlockedDecrement(&g_dllRefCount); }
   STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
     if (riid == IID_IUnknown || riid == IID_IEnumTfDisplayAttributeInfo) {
@@ -96,6 +99,8 @@ class Enum : public IEnumTfDisplayAttributeInfo {
     return S_OK;
   }
   STDMETHODIMP Next(ULONG count, ITfDisplayAttributeInfo** rgInfo, ULONG* fetched) override {
+    if (count > 0 && !rgInfo) return E_INVALIDARG;
+    if (count > 1 && !fetched) return E_INVALIDARG;
     ULONG n = 0;
     while (n < count && index_ < 3) {
       if (FAILED(CreateDisplayAttributeInfo(&rgInfo[n], index_))) break;
@@ -107,7 +112,12 @@ class Enum : public IEnumTfDisplayAttributeInfo {
   }
   STDMETHODIMP Reset() override { index_ = 0; return S_OK; }
   STDMETHODIMP Skip(ULONG count) override {
-    index_ = index_ + static_cast<int>(count) > 3 ? 3 : index_ + static_cast<int>(count);
+    const ULONG rem = static_cast<ULONG>(3 - index_);
+    if (count > rem) {
+      index_ = 3;
+      return S_FALSE;
+    }
+    index_ += static_cast<int>(count);
     return S_OK;
   }
 

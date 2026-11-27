@@ -19,7 +19,17 @@ fn index() -> &'static HashMap<&'static str, Vec<&'static str>> {
 
 /// Emoji for a word (best first); empty if none.
 pub fn lookup(word: &str) -> &'static [&'static str] {
-    index().get(word).map_or(&[], |v| v.as_slice())
+    let idx = index();
+    if let Some(v) = idx.get(word) {
+        return v.as_slice();
+    }
+    if word.contains('臺') {
+        let norm = word.replace('臺', "台");
+        if let Some(v) = idx.get(norm.as_str()) {
+            return v.as_slice();
+        }
+    }
+    &[]
 }
 
 #[cfg(test)]

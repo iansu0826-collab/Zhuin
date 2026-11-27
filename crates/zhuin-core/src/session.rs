@@ -129,6 +129,9 @@ struct Pin {
     start: usize,
     end: usize,
     text: String,
+    /// True for initial pins created by `Session::reconvert` so committing unedited reconverted
+    /// words does not pollute `last_words` / `last_choice`.
+    from_reconvert: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +144,8 @@ pub struct Cand {
     /// A derived number form (Chinese numerals, grouped or full-width digits): choosing it
     /// replaces the syllables with `Item::Punct` and groups it under `GROUP_NUMBER`.
     pub number_form: bool,
+    /// An emoji suggestion inserted from `crate::emoji`.
+    pub emoji: bool,
     /// Syllables before the list's first syllable where this candidate starts (a user word that
     /// covers the word at the cursor but begins earlier, e.g. 選字 listed on 自).
     pub back: usize,
@@ -190,10 +195,60 @@ pub const FLAG_USER_WORD: u32 = 0x100;
 /// Flag: picked by the user before (learning).
 pub const FLAG_LEARNED: u32 = 0x200;
 
+#[derive(Clone, PartialEq, Eq)]
+struct EngineRenderSig {
+    fuzzy: u8,
+    typo: bool,
+    light_tone_lenient: bool,
+    learning: bool,
+    use_rerank: bool,
+    has_rerank: bool,
+    use_last_words: bool,
+    mutation_gen: u64,
+}
+
+impl EngineRenderSig {
+    fn of(eng: &Engine) -> Self {
+        Self {
+            fuzzy: eng.opts.fuzzy,
+            typo: eng.opts.typo,
+            light_tone_lenient: eng.opts.light_tone_lenient,
+            learning: eng.learning(),
+            use_rerank: eng.use_rerank,
+            has_rerank: eng.rerank.get().is_some(),
+            use_last_words: eng.use_last_words,
+            mutation_gen: eng.mutation_gen(),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RunCacheKey {
+    input: Vec<Syllable>,
+    pins: Vec<(usize, usize, String)>,
+    after_number: bool,
+    ctx_u: u32,
+    ctx_v: u32,
+    ctx_neural: String,
+    eng: EngineRenderSig,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct StreamRunCacheKey {
+    tokens: Vec<StreamToken>,
+    pins: Vec<(usize, usize, String)>,
+    after_number: bool,
+    ctx_u: u32,
+    ctx_v: u32,
+    ctx_neural: String,
+    eng: EngineRenderSig,
+}
+
 struct RunView {
     first: usize,
     input: Vec<Syllable>,
     best: Vec<Segment>,
+    cache_key: RunCacheKey,
 }
 
 struct StreamRunView {
@@ -202,6 +257,7 @@ struct StreamRunView {
     best: Vec<StreamSegment>,
     /// Standalone untoned pure-digit run shown as raw digits in preedit (matching normal-mode Plan A1).
     raw_digits: Option<String>,
+    cache_key: StreamRunCacheKey,
 }
 
 struct Unit {
@@ -524,12 +580,9 @@ fn is_digits(t: &str) -> bool {
     !t.is_empty() && t.chars().all(|c| c.is_ascii_digit())
 }
 
-/// An emoji candidate: neither English / numbers nor Chinese characters (as [`Session::page_info`]
-/// groups them).
+/// An emoji candidate (explicitly flagged when inserted from `crate::emoji`).
 fn is_emoji_cand(c: &Cand) -> bool {
-    let t = c.text.trim_end();
-    let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
-    !c.english && !c.number_form && !t.is_empty() && !t.chars().all(|c| c.is_ascii()) && !t.chars().all(han)
+    c.emoji
 }
 
 /// A number typed in Chinese mode (digits, with . or , inside: 3.14, 1,000).
@@ -869,8 +922,8 @@ fn trailing_syllable_start(eng: &Engine, word: &str, tone: char) -> Option<usize
         // English prefix of length >= 3 (mp3, tab4 stay English; hello + g4 -> hello是).
         let single_alnum = suffix.len() == 1 && suffix.chars().all(|c| c.is_ascii_alphanumeric());
         if single_alnum {
-            let allow_single_letter =
-                suffix.chars().all(|c| c.is_ascii_alphabetic()) && prefix.len() >= 3 && known_prefix;
+            let allow_single_letter = suffix.chars().all(|c| c.is_ascii_alphabetic())
+                && (is_number_word(prefix) || (prefix.len() >= 3 && known_prefix));
             if !allow_single_letter {
                 continue;
             }
@@ -986,7 +1039,39 @@ fn sym_body_char(keys: &str) -> Option<char> {
 }
 
 fn sym_is_digit_untoned(keys: &str) -> bool {
-    !sym_has_suffix_tone(keys) && !keys.starts_with('7') && sym_body_char(keys).is_some_and(|c| c.is_ascii_digit())
+    if keys.starts_with('7') {
+        keys.len() >= 2 && keys.chars().all(|c| c.is_ascii_digit())
+    } else {
+        !sym_has_suffix_tone(keys) && sym_body_char(keys).is_some_and(|c| c.is_ascii_digit())
+    }
+}
+
+fn sym_digit_str(keys: &str) -> Option<&str> {
+    if sym_is_digit_untoned(keys) && keys.chars().all(|c| c.is_ascii_digit()) {
+        Some(keys)
+    } else {
+        None
+    }
+}
+
+fn static_symbol_categories(full_width: bool) -> &'static [(&'static str, Vec<String>)] {
+    static FULL: std::sync::OnceLock<Vec<(&'static str, Vec<String>)>> = std::sync::OnceLock::new();
+    static HALF: std::sync::OnceLock<Vec<(&'static str, Vec<String>)>> = std::sync::OnceLock::new();
+    if full_width {
+        FULL.get_or_init(|| {
+            SYMBOL_CATEGORIES
+                .iter()
+                .map(|(t, syms)| (*t, syms.iter().map(|s| (*s).to_string()).collect()))
+                .collect()
+        })
+    } else {
+        HALF.get_or_init(|| {
+            SYMBOL_CATEGORIES
+                .iter()
+                .map(|(t, syms)| (*t, syms.iter().map(|s| to_half(s)).collect()))
+                .collect()
+        })
+    }
 }
 
 impl Session {
@@ -1026,7 +1111,7 @@ impl Session {
                             for syl in reading {
                                 self.items.push(Item::Syl(crate::keyboard::syllable_keys(syl)));
                             }
-                            self.pins.push(Pin { start, end: self.items.len(), text: word });
+                            self.pins.push(Pin { start, end: self.items.len(), text: word, from_reconvert: true });
                         }
                         _ => self.items.push(Item::Punct(word)), // no reading: kept as it is
                     }
@@ -1071,46 +1156,96 @@ impl Session {
         self.context = eng.context_of(&self.history);
     }
 
+    /// Clear rolling document history and reset LM context (e.g., on password fields or focus switch).
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.context = crate::engine::Context::bos();
+    }
+
     pub fn options(&self) -> &Options {
         &self.opts
     }
-    pub fn set_options(&mut self, opts: Options) {
+    pub fn set_options(&mut self, mut opts: Options) {
+        if opts.select_keys.is_empty() {
+            opts.select_keys = Options::default().select_keys;
+        }
         self.opts = opts;
-        // Fewer or more candidates per page: keep an open list on a page that exists, with its
-        // highlight on that page.
-        let last = self.page_count().max(1) - 1;
-        let fix = |page: &mut usize, sel: Option<&mut usize>| {
-            if *page > last {
-                *page = last;
-                if let Some(sel) = sel {
-                    *sel = 0;
-                }
+        self.view = None;
+        let pp = self.per_page();
+        let clamp_choosing = |c: &mut Choosing| {
+            let ps = if c.expanded { pp.min(6) * GRID_ROWS } else { pp };
+            let pages = ((c.cands.len() + ps - 1) / ps).max(1);
+            if c.page >= pages {
+                c.page = pages - 1;
+                c.sel = 0;
+            }
+            let on_page = ps.min(c.cands.len().saturating_sub(c.page * ps));
+            if on_page == 0 || c.sel >= on_page {
+                c.sel = 0;
             }
         };
         if let Some(c) = self.choosing.as_mut() {
-            fix(&mut c.page, Some(&mut c.sel));
+            clamp_choosing(c);
         }
-        if let Some(m) = self.symbols.as_mut() {
-            fix(&mut m.page, Some(&mut m.sel));
+        if let Some(m) = self.cand_menu.as_mut() {
+            clamp_choosing(&mut m.back);
+            if m.actions.is_empty() || m.sel >= m.actions.len() {
+                m.sel = 0;
+            }
+        }
+        if let Some(q) = self.quick.as_mut() {
+            let n = q.cands.len().min(pp);
+            if n == 0 || q.sel >= n {
+                q.sel = 0;
+            }
         }
         if let Some(m) = self.punct_menu.as_mut() {
-            fix(&mut m.page, Some(&mut m.sel));
+            let pages = ((m.cands.len() + pp - 1) / pp).max(1);
+            if m.page >= pages {
+                m.page = pages - 1;
+                m.sel = 0;
+            }
+            let on_page = pp.min(m.cands.len().saturating_sub(m.page * pp));
+            if on_page == 0 || m.sel >= on_page {
+                m.sel = 0;
+            }
         }
         if let Some(a) = self.assoc.as_mut() {
-            fix(&mut a.page, None);
+            let pages = ((a.cands.len() + pp - 1) / pp).max(1);
+            if a.page >= pages {
+                a.page = pages - 1;
+            }
         }
-        let n = self.page_candidates().len();
-        let sel = self.selected();
-        if n > 0 && sel != usize::MAX && sel >= n {
-            if let Some(c) = self.choosing.as_mut() {
-                c.sel = 0;
+        if self.symbols.is_some() {
+            self.clamp_symbols();
+        }
+    }
+
+    fn clamp_symbols(&mut self) {
+        let ncat = self.symbol_cat_count();
+        let pp = self.per_page();
+        if let Some(m) = self.symbols.as_mut() {
+            if let Some(c) = m.cat {
+                if c >= ncat {
+                    m.cat = None;
+                    m.page = 0;
+                    m.sel = 0;
+                }
             }
-            if let Some(m) = self.symbols.as_mut() {
+        }
+        let ps = self.symbol_page_size();
+        let n = self.symbol_entries_len();
+        if let Some(m) = self.symbols.as_mut() {
+            let pages = ((n + ps - 1) / ps).max(1);
+            if m.page >= pages {
+                m.page = pages - 1;
                 m.sel = 0;
             }
-            if let Some(m) = self.punct_menu.as_mut() {
+            let on_page = ps.min(n.saturating_sub(m.page * ps));
+            if on_page == 0 || m.sel >= on_page {
                 m.sel = 0;
             }
+            let _ = pp;
         }
     }
 
@@ -1159,17 +1294,19 @@ impl Session {
 
     /// Kind and flags of each row of [`Session::page_candidates`] (GROUP_* | FLAG_*).
     pub fn page_info(&self, eng: &Engine) -> Vec<u32> {
-        let kind = |text: &str, english: bool, number_form: bool| -> u32 {
+        let kind = |text: &str, english: bool, number_form: bool, emoji: bool| -> u32 {
             let t = text.trim_end();
-            let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F);
-            let mut g = if number_form {
+            let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
+            let mut g = if emoji {
+                GROUP_EMOJI
+            } else if number_form {
                 GROUP_NUMBER
             } else if english || t.chars().all(|c| c.is_ascii()) {
                 if is_number_word(t) { GROUP_NUMBER } else { GROUP_ENGLISH }
             } else if t.chars().all(han) {
                 if t.chars().count() == 1 { GROUP_CHAR } else { GROUP_WORD }
             } else {
-                GROUP_EMOJI
+                GROUP_WORD
             };
             if t.is_empty() {
                 g = GROUP_OTHER;
@@ -1186,11 +1323,16 @@ impl Session {
         }
         if let Some(a) = &self.assoc {
             let pp = self.per_page();
-            return a.cands.iter().skip(a.page * pp).take(pp).map(|t| kind(t, false, false)).collect();
+            return a.cands.iter().skip(a.page * pp).take(pp).map(|t| kind(t, false, false, false)).collect();
         }
         let Some(ch) = &self.choosing else { return Vec::new() };
         let ps = self.page_size();
-        ch.cands.iter().skip(ch.page * ps).take(ps).map(|c| kind(&c.text, c.english, c.number_form)).collect()
+        ch.cands
+            .iter()
+            .skip(ch.page * ps)
+            .take(ps)
+            .map(|c| kind(&c.text, c.english, c.number_form, c.emoji))
+            .collect()
     }
 
     /// Title of the open list (the symbol category), empty for ordinary candidates.
@@ -1214,8 +1356,9 @@ impl Session {
         match &self.symbols {
             Some(SymbolMenu { cat: None, .. }) => "符號（選擇分類）".to_string(),
             Some(SymbolMenu { cat: Some(c), .. }) => {
-                let cats = self.symbol_categories();
-                format!("{} ({}/{})", cats[*c].0, c + 1, cats.len())
+                let ncat = self.symbol_cat_count();
+                let name = self.symbol_cat_name(*c).unwrap_or("符號");
+                format!("{} ({}/{})", name, (*c + 1).min(ncat), ncat)
             }
             None => String::new(),
         }
@@ -1229,15 +1372,57 @@ impl Session {
         }
     }
 
+    fn symbol_cat_count(&self) -> usize {
+        SYMBOL_CATEGORIES.len() + usize::from(!self.quick_text.is_empty())
+    }
+
+    fn symbol_cat_name(&self, idx: usize) -> Option<&'static str> {
+        if let Some((name, _)) = SYMBOL_CATEGORIES.get(idx) {
+            Some(*name)
+        } else if idx == SYMBOL_CATEGORIES.len() && !self.quick_text.is_empty() {
+            Some("快捷文字")
+        } else {
+            None
+        }
+    }
+
+    fn symbol_cat_slice(&self, idx: usize) -> &[String] {
+        let base = static_symbol_categories(self.opts.full_width);
+        if let Some((_, syms)) = base.get(idx) {
+            syms.as_slice()
+        } else if idx == base.len() && !self.quick_text.is_empty() {
+            self.quick_text.as_slice()
+        } else {
+            &[]
+        }
+    }
+
+    fn symbol_entries_len(&self) -> usize {
+        match &self.symbols {
+            Some(SymbolMenu { cat: Some(c), .. }) => self.symbol_cat_slice(*c).len(),
+            Some(SymbolMenu { cat: None, .. }) => self.symbol_cat_count(),
+            None => 0,
+        }
+    }
+
     /// The entries of the symbol menu's current level: categories (name and a few symbols) or symbols.
     fn symbol_entries(&self) -> Vec<String> {
-        let cats = self.symbol_categories();
         match &self.symbols {
-            Some(SymbolMenu { cat: Some(c), .. }) => cats[*c].1.clone(),
-            Some(SymbolMenu { cat: None, .. }) => cats
-                .iter()
-                .map(|(name, syms)| format!("{name}　{}", syms.iter().take(5).cloned().collect::<Vec<_>>().join(" ")))
-                .collect(),
+            Some(SymbolMenu { cat: Some(c), .. }) => self.symbol_cat_slice(*c).to_vec(),
+            Some(SymbolMenu { cat: None, .. }) => {
+                let base = static_symbol_categories(self.opts.full_width);
+                let mut out: Vec<String> = base
+                    .iter()
+                    .map(|(name, syms)| format!("{name}　{}", syms.iter().take(5).cloned().collect::<Vec<_>>().join(" ")))
+                    .collect();
+                if !self.quick_text.is_empty() {
+                    out.push(format!(
+                        "快捷文字　{}",
+                        self.quick_text.iter().take(5).cloned().collect::<Vec<_>>().join(" ")
+                    ));
+                }
+                out
+            }
             None => Vec::new(),
         }
     }
@@ -1245,6 +1430,9 @@ impl Session {
     /// Extra user symbols/phrases shown as the last category of the symbol menu.
     pub fn set_quick_text(&mut self, items: Vec<String>) {
         self.quick_text = items;
+        if self.symbols.is_some() {
+            self.clamp_symbols();
+        }
     }
 
     /// Quick-text codes: typing `code` (as an English word, letters that are no Bopomofo syllable)
@@ -1292,29 +1480,21 @@ impl Session {
         self.opts.per_page.min(self.opts.select_keys.len()).max(1)
     }
 
-    /// Symbol menu categories; in half-width mode symbols with a half-width form are shown
-    /// (and typed) in that form. Quick text is never converted.
-    fn symbol_categories(&self) -> Vec<(&str, Vec<String>)> {
-        let conv = |s: &str| if self.opts.full_width { s.to_string() } else { to_half(s) };
-        let mut v: Vec<(&str, Vec<String>)> =
-            SYMBOL_CATEGORIES.iter().map(|(t, syms)| (*t, syms.iter().map(|s| conv(s)).collect())).collect();
-        if !self.quick_text.is_empty() {
-            v.push(("快捷文字", self.quick_text.clone()));
-        }
-        v
+    fn select_key(&self, idx: usize) -> char {
+        self.opts.select_keys.get(idx).copied().unwrap_or(' ')
     }
 
     /// Candidates on the current page as `(select key, text)`.
     pub fn page_candidates(&self) -> Vec<(char, String)> {
         let pp = self.per_page();
         if let Some(q) = &self.quick {
-            return q.cands.iter().take(pp).enumerate().map(|(i, t)| (self.opts.select_keys[i], t.clone())).collect();
+            return q.cands.iter().take(pp).enumerate().map(|(i, t)| (self.select_key(i), t.clone())).collect();
         }
         if let Some(m) = &self.cand_menu {
             // Every action is shown (at most four), even with fewer candidates per page: the
             // arrow keys reach all of them.
-            let n = self.opts.select_keys.len();
-            return m.actions.iter().take(n).enumerate().map(|(i, a)| (self.opts.select_keys[i], a.label().to_string())).collect();
+            let n = self.opts.select_keys.len().max(m.actions.len());
+            return m.actions.iter().take(n).enumerate().map(|(i, a)| (self.select_key(i), a.label().to_string())).collect();
         }
         if let Some(m) = &self.punct_menu {
             return m
@@ -1323,7 +1503,7 @@ impl Session {
                 .skip(m.page * pp)
                 .take(pp)
                 .enumerate()
-                .map(|(i, t)| (self.opts.select_keys[i], t.clone()))
+                .map(|(i, t)| (self.select_key(i), t.clone()))
                 .collect();
         }
         if let Some(m) = &self.symbols {
@@ -1331,13 +1511,13 @@ impl Session {
             let entries = self.symbol_entries();
             let page = entries.iter().skip(m.page * ps).take(ps);
             if m.cat.is_none() {
-                return page.enumerate().map(|(i, t)| (self.opts.select_keys[i], t.clone())).collect();
+                return page.enumerate().map(|(i, t)| (self.select_key(i), t.clone())).collect();
             }
             // grid: the select keys pick within the row holding the highlight
             let row = m.sel / SYM_COLS;
             return page
                 .enumerate()
-                .map(|(i, t)| (if i / SYM_COLS == row { self.opts.select_keys[i % SYM_COLS] } else { ' ' }, t.clone()))
+                .map(|(i, t)| (if i / SYM_COLS == row { self.select_key(i % SYM_COLS) } else { ' ' }, t.clone()))
                 .collect();
         }
         if let Some(a) = &self.assoc {
@@ -1347,7 +1527,7 @@ impl Session {
                 .skip(a.page * pp)
                 .take(pp)
                 .enumerate()
-                .map(|(i, t)| (self.opts.select_keys[i], self.shown(t)))
+                .map(|(i, t)| (self.select_key(i), self.shown(t)))
                 .collect();
         }
         let Some(ch) = &self.choosing else { return Vec::new() };
@@ -1363,7 +1543,7 @@ impl Session {
                 .enumerate()
                 .map(|(i, c)| {
                     let t = if c.english && self.opts.full_width { to_full_str(&c.text) } else { self.shown(&c.text) };
-                    (if i / cols == row { self.opts.select_keys[i % cols] } else { ' ' }, t)
+                    (if i / cols == row { self.select_key(i % cols) } else { ' ' }, t)
                 })
                 .collect();
         }
@@ -1378,7 +1558,7 @@ impl Session {
                     return (' ', t);
                 }
                 key += 1;
-                (self.opts.select_keys[key - 1], t)
+                (self.select_key(key - 1), t)
             })
             .collect()
     }
@@ -1439,7 +1619,7 @@ impl Session {
         }
         if self.symbols.is_some() {
             let ps = self.symbol_page_size();
-            return (self.symbol_entries().len() + ps - 1) / ps;
+            return (self.symbol_entries_len() + ps - 1) / ps;
         }
         let ps = self.page_size();
         self.choosing.as_ref().map_or(0, |c| (c.cands.len() + ps - 1) / ps)
@@ -1449,6 +1629,13 @@ impl Session {
     /// Returns true if a list was open.
     pub fn select_row(&mut self, eng: &mut Engine, row: usize) -> bool {
         let pp = self.per_page();
+        if let Some(m) = &self.cand_menu {
+            if row < m.actions.len() {
+                self.run_cand_action(eng, row);
+                self.refresh(eng);
+            }
+            return true;
+        }
         if row >= self.page_size() {
             return self.is_choosing();
         }
@@ -1466,11 +1653,6 @@ impl Session {
             self.open_assoc_if_due(eng);
             return true;
         }
-        if self.cand_menu.is_some() {
-            self.run_cand_action(eng, row);
-            self.refresh(eng);
-            return true;
-        }
         if let Some(m) = &self.punct_menu {
             let chosen = m.cands.get(m.page * pp + row).cloned();
             if chosen.is_some() {
@@ -1482,10 +1664,10 @@ impl Session {
         if let Some(m) = &self.symbols {
             let idx = m.page * self.symbol_page_size() + row;
             if m.cat.is_none() {
-                if idx < self.symbol_categories().len() {
+                if idx < self.symbol_cat_count() {
                     self.symbols = Some(SymbolMenu { cat: Some(idx), page: 0, sel: 0 });
                 }
-            } else if let Some(sym) = self.symbol_entries().get(idx).cloned() {
+            } else if let Some(sym) = self.symbol_cat_slice(m.cat.unwrap()).get(idx).cloned() {
                 self.symbols = None;
                 self.punct(eng, &sym);
             }
@@ -1510,6 +1692,7 @@ impl Session {
         self.pending.clear();
         self.cursor = 0;
         self.pins.clear();
+        self.sel_anchor = None;
         self.choosing = None;
         self.cand_menu = None;
         self.assoc = None;
@@ -1544,9 +1727,9 @@ impl Session {
     /// (use it, pin it as a user word, forget what was learned about it, copy it). Esc returns
     /// to the list. Returns true if the actions opened.
     pub fn open_candidate_menu(&mut self, eng: &mut Engine, row: usize) -> bool {
-        let pp = self.per_page();
+        let ps = self.page_size();
         let Some(ch) = &self.choosing else { return false };
-        let idx = ch.page * pp + row;
+        let idx = ch.page * ps + row;
         let Some(c) = ch.cands.get(idx) else { return false };
         let mut actions = vec![CandAction::Use];
         if eng.is_user_word(&c.text) {
@@ -1557,7 +1740,6 @@ impl Session {
         actions.extend([CandAction::Forget, CandAction::Copy]);
         let back = self.choosing.take().unwrap();
         self.cand_menu = Some(CandMenu { back, idx, actions, sel: 0 });
-        self.refresh(eng);
         true
     }
 
@@ -1868,7 +2050,9 @@ impl Session {
                     || (shift && c.is_ascii_alphabetic() && self.opts.toneless && self.opts.mixed_english)
                     || (self.opts.full_width && (symbol_key(c, shift).is_some() || (shift && c.is_ascii_alphabetic())))
                     || (!self.opts.full_width && self.opts.auto_pair && symbol_key(c, shift).is_some_and(|ch| {
-                        half_pair_key(ch) && closer_for(&ch.to_string()).is_some()
+                        let mut buf = [0u8; 4];
+                        let s = ch.encode_utf8(&mut buf);
+                        half_pair_key(ch) && (closer_for(s).is_some() || self.outside_close.as_deref() == Some(s))
                     }))
             }
             _ => false,
@@ -1889,6 +2073,10 @@ impl Session {
         if self.punct_menu.is_some() {
             self.close_punct_menu(eng, None); // keep the previous default
         }
+        self.cand_menu = None;
+        self.quick = None;
+        self.assoc = None;
+        self.sel_anchor = None;
         self.symbols = None;
         self.choosing = None;
         let p = ctrl_punct_for(c, shift).unwrap();
@@ -1904,14 +2092,23 @@ impl Session {
                     cands.push(x);
                 }
             }
-            if c == ']' && self.pending.is_empty() && self.auto_close == Some(self.cursor) {
-                // the closing bracket is already there: step over it
+            if c == ']' && !self.is_composing() && self.outside_close.take().as_deref() == Some(cands[0].as_str()) {
+                self.commit.push_str(&cands[0]);
+                self.caret_move = 1;
+                return true;
+            }
+            if c == ']'
+                && self.pending.is_empty()
+                && self.auto_close == Some(self.cursor)
+                && matches!(self.items.get(self.cursor), Some(Item::Punct(x)) if *x == cands[0])
+            {
+                // the matching closing bracket is already there: step over it
                 self.auto_close = None;
                 self.cursor += 1;
                 self.refresh(eng);
                 return true;
             }
-            self.finalize_pending();
+            self.finalize_pending_or_number(eng);
             self.pins_insert(self.cursor);
             self.items.insert(self.cursor, Item::Punct(cands[0].clone()));
             self.cursor += 1;
@@ -1927,6 +2124,7 @@ impl Session {
             self.punct(eng, &conv(p));
         }
         self.refresh(eng);
+        self.open_assoc_if_due(eng);
         true
     }
 
@@ -2019,9 +2217,10 @@ impl Session {
             let q = self.quick.as_ref().unwrap();
             (q.cands.len().min(self.per_page()), q.sel)
         };
+        let active_keys = &self.opts.select_keys[..n.min(self.opts.select_keys.len())];
         match key {
-            Key::Char(c) if !shift && self.opts.select_keys[..n].contains(&c) => {
-                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+            Key::Char(c) if !shift && active_keys.contains(&c) => {
+                let k = active_keys.iter().position(|&x| x == c).unwrap();
                 self.pick_quick(k);
                 Some(true)
             }
@@ -2077,10 +2276,15 @@ impl Session {
     /// page, Esc closes; anything else closes the list and is handled normally.
     fn dispatch_assoc(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
         let pp = self.per_page();
-        let page = self.assoc.as_ref().unwrap().page;
+        let (page, len) = {
+            let a = self.assoc.as_ref().unwrap();
+            (a.page, a.cands.len())
+        };
+        let on_page = pp.min(len.saturating_sub(page * pp));
+        let active_keys = &self.opts.select_keys[..on_page.min(self.opts.select_keys.len())];
         match key {
-            Key::Char(c) if shift && self.opts.select_keys.contains(&c.to_ascii_lowercase()) => {
-                let k = self.opts.select_keys.iter().position(|&x| x == c.to_ascii_lowercase()).unwrap();
+            Key::Char(c) if shift && active_keys.contains(&c.to_ascii_lowercase()) => {
+                let k = active_keys.iter().position(|&x| x == c.to_ascii_lowercase()).unwrap();
                 self.pick_assoc(eng, page * pp + k);
                 self.assoc = None;
                 true
@@ -2212,7 +2416,8 @@ impl Session {
                         let steps_over = self.pending.is_empty()
                             && self.auto_close == Some(self.cursor)
                             && matches!(self.items.get(self.cursor), Some(Item::Punct(x)) if *x == p);
-                        if closer_for(&p).is_some() || steps_over || composing {
+                        let steps_outside = !composing && self.outside_close.as_deref() == Some(p.as_str());
+                        if closer_for(&p).is_some() || steps_over || steps_outside || composing {
                             self.punct(eng, &p);
                             return true;
                         }
@@ -2256,7 +2461,10 @@ impl Session {
                                     stripped = true;
                                 }
                             }
-                            if !stripped {
+                            if stripped {
+                                let pos = self.cursor - 1;
+                                self.pins.retain(|p| p.end <= pos || pos + 1 <= p.start);
+                            } else {
                                 self.items.remove(self.cursor - 1);
                                 self.pins_remove(self.cursor - 1);
                                 self.cursor -= 1;
@@ -2454,7 +2662,7 @@ impl Session {
         let digits: String = self.items[s..self.cursor]
             .iter()
             .filter_map(|it| match it {
-                Item::Sym(k) => sym_body_char(k),
+                Item::Sym(k) => sym_digit_str(k),
                 _ => None,
             })
             .collect();
@@ -2480,7 +2688,10 @@ impl Session {
         let mut s = self.cursor;
         while s > 0 {
             match self.items.get(s - 1) {
-                Some(Item::Sym(k)) if k.len() == 1 && k.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == ',') => {
+                Some(Item::Sym(k))
+                    if (k.len() == 1 && k.chars().all(|ch| ch.is_ascii_digit() || ch == '.' || ch == ','))
+                        || sym_digit_str(k).is_some() =>
+                {
                     s -= 1;
                 }
                 _ => break,
@@ -2556,7 +2767,13 @@ impl Session {
     /// untoned `Item::Sym`; otherwise opens the candidate list.
     fn space_toneless(&mut self, eng: &mut Engine) {
         if !self.pending.is_empty() {
-            return; // lone prefix light tone '7'
+            // Standalone prefix '7' + Space with numbers enabled -> number "7".
+            if self.opts.numbers && self.pending == "7" {
+                self.pending.clear();
+                self.to_number("7".to_string());
+                self.eng_item = None;
+            }
+            return;
         }
         if self.cursor > 0 && matches!(self.items.get(self.cursor - 1), Some(Item::Sym(s)) if !sym_has_suffix_tone(s)) {
             if self.opts.numbers {
@@ -2576,7 +2793,13 @@ impl Session {
                     }
                 }
             }
-            if let Some(Item::Sym(s)) = self.items.get_mut(self.cursor - 1) {
+            let pos = self.cursor - 1;
+            if self.pins.iter().any(|p| p.start <= pos && pos < p.end) {
+                // Already pinned: Space opens candidate list rather than mutating pinned reading.
+                self.open_choosing(eng);
+                return;
+            }
+            if let Some(Item::Sym(s)) = self.items.get_mut(pos) {
                 s.push(' ');
             }
         } else {
@@ -2620,9 +2843,17 @@ impl Session {
                         }
                     }
                 }
-                if let Some(Item::Sym(s)) = self.items.get_mut(self.cursor - 1) {
+                let pos = self.cursor - 1;
+                self.pins.retain(|p| p.end <= pos || pos + 1 <= p.start);
+                if let Some(Item::Sym(s)) = self.items.get_mut(pos) {
                     s.push(c);
                 }
+                return;
+            }
+            if !self.pending.is_empty() && self.opts.numbers && is_digits(&self.pending) {
+                let mut num = std::mem::take(&mut self.pending);
+                num.push(c);
+                self.to_number(num);
                 return;
             }
             if c == '7' {
@@ -3139,11 +3370,25 @@ impl Session {
                 }
                 Some(true)
             }
+            Key::Char(' ') if shift => {
+                self.eng_item = None;
+                return Some(false);
+            }
             Key::Char(c) => {
-                // In toneless mode, typing a non-digit lowercase Bopomofo letter immediately after
-                // a number (e.g. `2025su0` = 2025年, `100djo` = 100塊) ends the number and starts
-                // toneless Chinese directly.
-                if self.opts.toneless
+                // Typing the auto-paired closing bracket/quote immediately after an English/number
+                // item ends the item and lets `dispatch_normal` -> `punct` step over the closer.
+                if self.opts.auto_pair && self.auto_close == Some(self.cursor) {
+                    let typed_ch = if shift { shifted(c) } else { c };
+                    let mut buf = [0u8; 4];
+                    let typed_s = typed_ch.encode_utf8(&mut buf);
+                    if matches!(self.items.get(self.cursor), Some(Item::Punct(close)) if close == typed_s) {
+                        self.eng_item = None;
+                        return None;
+                    }
+                }
+                // After a number, typing a non-digit lowercase Bopomofo key ends the number and
+                // starts Chinese directly in toneless mode or when mixed English is off.
+                if (self.opts.toneless || !self.opts.mixed_english)
                     && !shift
                     && c != ' '
                     && c != '.'
@@ -3260,18 +3505,20 @@ impl Session {
                 if real_syllable(eng, &k) {
                     let syl = parse_stream(&keys_to_bopomofo(&k), 0);
                     if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
-                        if c.text != word && !cands.contains(&c.text) {
+                        let shown = self.shown(&c.text);
+                        if shown != word && !cands.contains(&shown) {
                             keys = Some((cands.len(), k));
-                            cands.push(c.text);
+                            cands.push(shown);
                         }
                     }
                 }
             } else {
                 let syl = parse_stream(&keys_to_bopomofo(&word), 0);
                 if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
-                    if c.text != word {
+                    let shown = self.shown(&c.text);
+                    if shown != word {
                         keys = Some((cands.len(), word.clone()));
-                        cands.push(c.text);
+                        cands.push(shown);
                     }
                 }
             }
@@ -3283,7 +3530,7 @@ impl Session {
             if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
                 split = Some((cands.len(), at));
                 let head = if self.opts.full_width { to_full_str(&word[..at]) } else { word[..at].to_string() };
-                cands.push(format!("{head}{}", c.text));
+                cands.push(format!("{head}{}", self.shown(&c.text)));
             }
         }
         self.eng_item = None;
@@ -3449,8 +3696,13 @@ impl Session {
         }
         self.finalize_pending_or_number(eng);
         self.refresh(eng);
-        // A single character / word chosen from the list becomes remembered for future typing.
+        // A single character / word chosen from the list becomes remembered for future typing
+        // (initial pins created by `reconvert` do not count as deliberate user picks).
+        let is_han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
         for p in &self.pins {
+            if p.from_reconvert {
+                continue;
+            }
             if matches!(self.items.get(p.start), Some(Item::Sym(_))) {
                 let seg_syls = self.view.as_ref().and_then(|v| {
                     v.stream_runs.iter().find_map(|sr| {
@@ -3464,10 +3716,7 @@ impl Session {
                     let nchars = p.text.chars().count();
                     if syls.len() >= 2 && nchars == syls.len() {
                         eng.record_last_word(&syls, &p.text);
-                    } else if syls.len() == 1
-                        && nchars == 1
-                        && p.text.chars().all(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF))
-                    {
+                    } else if syls.len() == 1 && nchars == 1 && p.text.chars().all(is_han) {
                         eng.record_last_choice(syls[0], &p.text);
                     }
                 }
@@ -3485,25 +3734,9 @@ impl Session {
                     eng.record_last_word(&syls, &p.text);
                 }
             }
-            if p.end == p.start + 1 && p.text.chars().count() == 1 && p.text.chars().all(|c| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)) {
+            if p.end == p.start + 1 && p.text.chars().count() == 1 && p.text.chars().all(is_han) {
                 if let Some(Item::Syl(k)) = self.items.get(p.start) {
                     eng.record_last_choice(item_syllable(k), &p.text);
-                }
-            }
-        }
-        // F1: remember committed OOV English words (len >= 3) as personal English words so
-        // future typing protects them from splitting/rescue just like built-in lexicon words.
-        if self.opts.mixed_english {
-            for item in &self.items {
-                if let Item::Eng(t) = item {
-                    let w = t.trim_end();
-                    if w.len() >= 3
-                        && w.len() <= 24
-                        && w.chars().all(|c| c.is_ascii_alphabetic())
-                        && !crate::english::is_word(w)
-                    {
-                        eng.record_mixed_pref(w, true);
-                    }
                 }
             }
         }
@@ -3538,6 +3771,9 @@ impl Session {
                 }
             }
             for run in &v.stream_runs {
+                if run.raw_digits.is_some() {
+                    continue;
+                }
                 let words: Vec<&str> = run.best.iter().map(|s| s.text.as_str()).collect();
                 eng.learn(&words);
                 if run.first + run.tokens.len() == self.items.len() {
@@ -3604,6 +3840,7 @@ impl Session {
             if let Some(t) = chosen {
                 if m.cands.first().map(|s| s.as_str()) != Some(t.as_str()) {
                     self.items[m.item] = Item::Punct(t);
+                    self.cursor = m.item + 1;
                 }
             }
             return;
@@ -3634,12 +3871,14 @@ impl Session {
             let m = self.punct_menu.as_ref().unwrap();
             (m.cands.len(), m.page, m.sel)
         };
-        let pages = (n + pp - 1) / pp;
-        let on_page = pp.min(n - page * pp);
+        let pages = ((n + pp - 1) / pp).max(1);
+        let on_page = pp.min(n.saturating_sub(page * pp)).max(1);
+        let active_keys = &self.opts.select_keys[..on_page.min(self.opts.select_keys.len())];
         let pick = |s: &Self, i: usize| s.punct_menu.as_ref().unwrap().cands.get(i).cloned();
         match key {
-            Key::Char(c) if !shift && self.opts.select_keys.contains(&c) => {
-                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+            Key::Char(' ') if shift => false,
+            Key::Char(c) if !shift && active_keys.contains(&c) => {
+                let k = active_keys.iter().position(|&x| x == c).unwrap();
                 if let Some(t) = pick(self, page * pp + k) {
                     self.close_punct_menu(eng, Some(t));
                 }
@@ -3685,16 +3924,16 @@ impl Session {
     // ------------------------------------------------------------ symbol menu
 
     fn dispatch_symbols(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
-        let entries = self.symbol_entries();
-        let n = entries.len();
-        let ncat = self.symbol_categories().len();
+        let ncat = self.symbol_cat_count();
         let ps = self.symbol_page_size();
+        let n = self.symbol_entries_len();
         let (cat, page, sel) = {
             let m = self.symbols.as_ref().unwrap();
             (m.cat, m.page, m.sel)
         };
         let pages = ((n + ps - 1) / ps).max(1);
         let on_page = ps.min(n.saturating_sub(page * ps)).max(1);
+        let cat_keys = &self.opts.select_keys[..on_page.min(self.opts.select_keys.len())];
         let set = |s: &mut Self, page: usize, sel: usize| {
             let m = s.symbols.as_mut().unwrap();
             m.page = page;
@@ -3702,31 +3941,37 @@ impl Session {
         };
         let open_cat = |s: &mut Self, c: usize| s.symbols = Some(SymbolMenu { cat: Some(c), page: 0, sel: 0 });
         match (cat, key) {
+            (_, Key::Char(' ')) if shift => return false,
             (_, Key::Char('`')) if !shift => self.symbols = None,
             // ---- the list of categories
-            (None, Key::Char(c)) if !shift && self.opts.select_keys.contains(&c) => {
-                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+            (None, Key::Char(c)) if !shift && cat_keys.contains(&c) => {
+                let k = cat_keys.iter().position(|&x| x == c).unwrap();
                 if page * ps + k < ncat {
                     open_cat(self, page * ps + k);
                 }
             }
-            (None, Key::Enter) => open_cat(self, page * ps + sel),
+            (None, Key::Enter) => {
+                let idx = page * ps + sel;
+                if idx < ncat {
+                    open_cat(self, idx);
+                }
+            }
             (None, Key::Down) => set(self, page, (sel + 1) % on_page),
             (None, Key::Up) => set(self, page, (sel + on_page - 1) % on_page),
             (None, Key::Right | Key::PageDown | Key::Char(' ')) => set(self, (page + 1) % pages, 0),
             (None, Key::Left | Key::PageUp) => set(self, (page + pages - 1) % pages, 0),
             (None, Key::Esc | Key::Backspace) => self.symbols = None,
             // ---- a grid of symbols
-            (Some(_), Key::Char(c)) if !shift && self.opts.select_keys[..SYM_COLS.min(self.opts.select_keys.len())].contains(&c) => {
+            (Some(c_idx), Key::Char(c)) if !shift && self.opts.select_keys[..SYM_COLS.min(self.opts.select_keys.len())].contains(&c) => {
                 let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
                 let idx = page * ps + (sel / SYM_COLS) * SYM_COLS + k;
-                if let Some(sym) = entries.get(idx).cloned() {
+                if let Some(sym) = self.symbol_cat_slice(c_idx).get(idx).cloned() {
                     self.symbols = None;
                     self.punct(eng, &sym);
                 }
             }
-            (Some(_), Key::Enter) => {
-                if let Some(sym) = entries.get(page * ps + sel).cloned() {
+            (Some(c_idx), Key::Enter) => {
+                if let Some(sym) = self.symbol_cat_slice(c_idx).get(page * ps + sel).cloned() {
                     self.symbols = None;
                     self.punct(eng, &sym);
                 }
@@ -3738,7 +3983,7 @@ impl Session {
                     set(self, page, sel + SYM_COLS);
                 } else {
                     let np = (page + 1) % pages;
-                    let m = ps.min(n - np * ps);
+                    let m = ps.min(n.saturating_sub(np * ps)).max(1);
                     set(self, np, (sel % SYM_COLS).min(m - 1));
                 }
             }
@@ -3747,7 +3992,7 @@ impl Session {
                     set(self, page, sel - SYM_COLS);
                 } else {
                     let np = (page + pages - 1) % pages;
-                    let m = ps.min(n - np * ps);
+                    let m = ps.min(n.saturating_sub(np * ps)).max(1);
                     set(self, np, (((m - 1) / SYM_COLS) * SYM_COLS + sel % SYM_COLS).min(m - 1));
                 }
             }
@@ -3824,12 +4069,19 @@ impl Session {
         // the syllable at the cursor but start earlier (選字 when the cursor is on 自). Longest
         // first, then best score.
         let mut user: Vec<(usize, usize, String, f64)> = Vec::new(); // (back, len, text, score)
-        for s in seg.start.saturating_sub(eng.lex.max_len().saturating_sub(1))..=seg.start {
-            let back = seg.start - s;
-            let ctx = if s == seg.start { here.clone() } else { crate::engine::Context::bos() };
-            for (len, text, score) in eng.word_candidates(&run.input, s, &ctx) {
-                if s + len > local && eng.is_user_word(&text) && !user.iter().any(|x| x.0 == back && x.1 == len && x.2 == text) {
-                    user.push((back, len, text, score));
+        if eng.has_user_words() {
+            for (len, text, score) in &raw {
+                if eng.is_user_word(text) && !user.iter().any(|x| x.0 == 0 && x.1 == *len && x.2 == *text) {
+                    user.push((0, *len, text.clone(), *score));
+                }
+            }
+            for s in seg.start.saturating_sub(eng.lex.max_len().saturating_sub(1))..seg.start {
+                let back = seg.start - s;
+                let ctx = crate::engine::Context::bos();
+                for (len, text, score) in eng.word_candidates(&run.input, s, &ctx) {
+                    if s + len > local && eng.is_user_word(&text) && !user.iter().any(|x| x.0 == back && x.1 == len && x.2 == text) {
+                        user.push((back, len, text, score));
+                    }
                 }
             }
         }
@@ -3838,13 +4090,13 @@ impl Session {
         let mut cands: Vec<Cand> = user
             .into_iter()
             .filter(|(back, len, text, _)| seen.insert((*back, *len, self.shown(text))))
-            .map(|(back, len, text, _)| Cand { text, len, english: false, number_form: false, back })
+            .map(|(back, len, text, _)| Cand { text, len, english: false, number_form: false, emoji: false, back })
             .collect();
         cands.extend(
             raw.into_iter()
                 // 臺北 and 台北 are one candidate when both are shown as 台北
                 .filter(|(len, text, _)| seen.insert((0, *len, self.shown(text))))
-                .map(|(len, text, _)| Cand { text, len, english: false, number_form: false, back: 0 }),
+                .map(|(len, text, _)| Cand { text, len, english: false, number_form: false, emoji: false, back: 0 }),
         );
         if self.opts.mixed_english {
             // Short English words that are also valid Bopomofo (so, go, no ...): offer them too.
@@ -3860,7 +4112,7 @@ impl Session {
                 let text = if typed.ends_with(' ') { format!("{word} ") } else { word.to_string() };
                 // User-preferred short English words rise to slot 1 (right after the #1 Chinese char).
                 let slot = if pref == Some(true) { cands.len().min(1) } else { cands.len().min(5) };
-                cands.insert(slot, Cand { text, len: cur_len, english: true, number_form: false, back: 0 });
+                cands.insert(slot, Cand { text, len: cur_len, english: true, number_form: false, emoji: false, back: 0 });
             }
         }
         self.insert_number_candidates(eng, &mut cands, run.first + seg.start, run.first + seg.end, false);
@@ -3885,7 +4137,7 @@ impl Session {
             emojis.sort_by_key(|e| std::cmp::Reverse(eng.pick_count(e)));
             let at = cands.len().min(5); // shown on the first page, under the best words
             for (j, e) in emojis.into_iter().enumerate() {
-                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, number_form: false, back: 0 });
+                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, number_form: false, emoji: true, back: 0 });
             }
         }
         if cands.is_empty() {
@@ -3947,13 +4199,20 @@ impl Session {
         });
 
         let mut user: Vec<(usize, usize, String, f64)> = Vec::new();
-        let max_back = (eng.lex.max_len().saturating_sub(1) * 3).min(seg.start);
-        for s in seg.start.saturating_sub(max_back)..=seg.start {
-            let back = seg.start - s;
-            let ctx = if s == seg.start { here.clone() } else { crate::engine::Context::bos() };
-            for (len, text, score, _) in eng.stream_word_candidates(&run.tokens, s, &ctx) {
-                if s + len > local && eng.is_user_word(&text) && !user.iter().any(|x| x.0 == back && x.1 == len && x.2 == text) {
-                    user.push((back, len, text, score));
+        if eng.has_user_words() {
+            for (len, text, score) in &raw {
+                if eng.is_user_word(text) && !user.iter().any(|x| x.0 == 0 && x.1 == *len && x.2 == *text) {
+                    user.push((0, *len, text.clone(), *score));
+                }
+            }
+            let max_back = (eng.lex.max_len().saturating_sub(1) * 3).min(seg.start);
+            for s in seg.start.saturating_sub(max_back)..seg.start {
+                let back = seg.start - s;
+                let ctx = crate::engine::Context::bos();
+                for (len, text, score, _) in eng.stream_word_candidates(&run.tokens, s, &ctx) {
+                    if s + len > local && eng.is_user_word(&text) && !user.iter().any(|x| x.0 == back && x.1 == len && x.2 == text) {
+                        user.push((back, len, text, score));
+                    }
                 }
             }
         }
@@ -3963,12 +4222,12 @@ impl Session {
         let mut cands: Vec<Cand> = user
             .into_iter()
             .filter(|(back, len, text, _)| seen.insert((*back, *len, self.shown(text))))
-            .map(|(back, len, text, _)| Cand { text, len, english: false, number_form: false, back })
+            .map(|(back, len, text, _)| Cand { text, len, english: false, number_form: false, emoji: false, back })
             .collect();
         cands.extend(
             raw.into_iter()
                 .filter(|(len, text, _)| seen.insert((0, *len, self.shown(text))))
-                .map(|(len, text, _)| Cand { text, len, english: false, number_form: false, back: 0 }),
+                .map(|(len, text, _)| Cand { text, len, english: false, number_form: false, emoji: false, back: 0 }),
         );
 
         self.insert_number_candidates(eng, &mut cands, run.first + seg.start, run.first + seg.end, true);
@@ -3991,7 +4250,7 @@ impl Session {
             emojis.sort_by_key(|e| std::cmp::Reverse(eng.pick_count(e)));
             let at = cands.len().min(5);
             for (j, e) in emojis.into_iter().enumerate() {
-                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, number_form: false, back: 0 });
+                cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, number_form: false, emoji: true, back: 0 });
             }
         }
 
@@ -4076,7 +4335,7 @@ impl Session {
                     extra_offset += 1;
                     pos
                 };
-                cands.insert(at, Cand { text: f, len, english: false, number_form: true, back });
+                cands.insert(at, Cand { text: f, len, english: false, number_form: true, emoji: false, back });
             }
         };
 
@@ -4086,20 +4345,20 @@ impl Session {
             let merged_first = m_pref == Some(true) || (seg_pref != Some(true) && run_start == 0);
             if merged_first {
                 let m_slot = if m_pref == Some(false) { cands.len().min(5) } else { cands.len().min(1) };
-                cands.insert(m_slot, Cand { text: m_digits.clone(), len: m_len, english: true, number_form: false, back: m_back });
+                cands.insert(m_slot, Cand { text: m_digits.clone(), len: m_len, english: true, number_form: false, emoji: false, back: m_back });
                 let s_slot = if seg_pref == Some(false) { cands.len().min(6) } else { cands.len().min(m_slot + 1) };
-                cands.insert(s_slot, Cand { text: seg_digits.clone(), len: cur_len, english: true, number_form: false, back: 0 });
+                cands.insert(s_slot, Cand { text: seg_digits.clone(), len: cur_len, english: true, number_form: false, emoji: false, back: 0 });
                 push_forms(cands, &m_digits, m_back, m_len, s_slot + 1, 6);
             } else {
                 let s_slot = if seg_pref == Some(false) { cands.len().min(5) } else { cands.len().min(1) };
-                cands.insert(s_slot, Cand { text: seg_digits.clone(), len: cur_len, english: true, number_form: false, back: 0 });
+                cands.insert(s_slot, Cand { text: seg_digits.clone(), len: cur_len, english: true, number_form: false, emoji: false, back: 0 });
                 let m_slot = if m_pref == Some(false) { cands.len().min(6) } else { cands.len().min(s_slot + 1) };
-                cands.insert(m_slot, Cand { text: m_digits.clone(), len: m_len, english: true, number_form: false, back: m_back });
+                cands.insert(m_slot, Cand { text: m_digits.clone(), len: m_len, english: true, number_form: false, emoji: false, back: m_back });
                 push_forms(cands, &seg_digits, 0, cur_len, m_slot + 1, 6);
             }
         } else {
             let slot = if seg_pref == Some(false) { cands.len().min(5) } else { cands.len().min(1) };
-            cands.insert(slot, Cand { text: seg_digits.clone(), len: cur_len, english: true, number_form: false, back: 0 });
+            cands.insert(slot, Cand { text: seg_digits.clone(), len: cur_len, english: true, number_form: false, emoji: false, back: 0 });
             push_forms(cands, &seg_digits, 0, cur_len, slot + 1, 5);
         }
     }
@@ -4133,12 +4392,12 @@ impl Session {
         let first = ch.first_item.saturating_sub(c.back);
         let (start, end) = (first, (first + c.len).min(self.items.len()));
         self.pins.retain(|p| p.end <= start || end <= p.start);
-        self.pins.push(Pin { start, end, text: c.text.clone() });
+        self.pins.push(Pin { start, end, text: c.text.clone(), from_reconvert: false });
         self.cursor = end;
     }
 
     /// Expand the candidate list into a grid, or back (Tab, or the window's expand button).
-    pub fn toggle_grid(&mut self, eng: &mut Engine) -> bool {
+    pub fn toggle_grid(&mut self, _eng: &mut Engine) -> bool {
         if self.choosing.is_none() {
             return false;
         }
@@ -4151,7 +4410,6 @@ impl Session {
         let ps_new = if ch.expanded { cols * GRID_ROWS } else { pp };
         ch.page = global / ps_new;
         ch.sel = global % ps_new;
-        self.refresh(eng);
         true
     }
 
@@ -4161,16 +4419,18 @@ impl Session {
             let c = self.choosing.as_ref().unwrap();
             (c.cands.len(), c.page, c.sel)
         };
-        let pages = (len + ps - 1) / ps;
-        let on_page = ps.min(len - page * ps);
+        let pages = ((len + ps - 1) / ps).max(1);
+        let on_page = ps.min(len.saturating_sub(page * ps)).max(1);
+        let grid_keys = &self.opts.select_keys[..cols.min(self.opts.select_keys.len())];
         let set = |s: &mut Self, page: usize, sel: usize| {
             let c = s.choosing.as_mut().unwrap();
             c.page = page;
             c.sel = sel;
         };
         match key {
-            Key::Char(c) if !shift && self.opts.select_keys[..cols].contains(&c) => {
-                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
+            Key::Char(' ') if shift => return false,
+            Key::Char(c) if !shift && grid_keys.contains(&c) => {
+                let k = grid_keys.iter().position(|&x| x == c).unwrap();
                 let idx = page * ps + (sel / cols) * cols + k;
                 if idx < len {
                     self.select(eng, idx);
@@ -4183,7 +4443,7 @@ impl Session {
                     set(self, page, sel + cols);
                 } else {
                     let np = (page + 1) % pages;
-                    let n = ps.min(len - np * ps);
+                    let n = ps.min(len.saturating_sub(np * ps)).max(1);
                     set(self, np, (sel % cols).min(n - 1));
                 }
             }
@@ -4192,7 +4452,7 @@ impl Session {
                     set(self, page, sel - cols);
                 } else {
                     let np = (page + pages - 1) % pages;
-                    let n = ps.min(len - np * ps);
+                    let n = ps.min(len.saturating_sub(np * ps)).max(1);
                     let last_row = (n - 1) / cols;
                     set(self, np, (last_row * cols + sel % cols).min(n - 1));
                 }
@@ -4223,14 +4483,18 @@ impl Session {
             let c = self.choosing.as_ref().unwrap();
             (c.cands.len(), c.page, c.sel)
         };
-        let pages = (len + pp - 1) / pp;
-        let on_page = pp.min(len - page * pp);
+        let pages = ((len + pp - 1) / pp).max(1);
+        let on_page = pp.min(len.saturating_sub(page * pp)).max(1);
+        let active_keys = &self.opts.select_keys[..on_page.min(self.opts.select_keys.len())];
         match key {
-            Key::Char(c) if !shift && self.opts.select_keys.contains(&c) => {
-                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
-                let idx = page * pp + self.keyed_row(self.choosing.as_ref().unwrap(), pp, k);
-                if idx < len {
-                    self.select(eng, idx);
+            Key::Char(c) if !shift && active_keys.contains(&c) => {
+                let k = active_keys.iter().position(|&x| x == c).unwrap();
+                let row = self.keyed_row(self.choosing.as_ref().unwrap(), pp, k);
+                if row < on_page {
+                    let idx = page * pp + row;
+                    if idx < len {
+                        self.select(eng, idx);
+                    }
                 }
                 true
             }
@@ -4284,6 +4548,11 @@ impl Session {
 
     fn render(&self, eng: &Engine) -> View {
         // Split into runs of syllables (`Item::Syl`) and toneless symbol streams (`Item::Sym`).
+        // Reuse decoded segments from `self.view` for any run whose inputs, pins, context, and
+        // engine state signature are unchanged (eliminates redundant Viterbi + neural reranking).
+        let eng_sig = EngineRenderSig::of(eng);
+        let prev_runs = self.view.as_ref().map(|v| v.runs.as_slice()).unwrap_or(&[]);
+        let prev_stream_runs = self.view.as_ref().map(|v| v.stream_runs.as_slice()).unwrap_or(&[]);
         let mut runs: Vec<RunView> = Vec::new();
         let mut stream_runs: Vec<StreamRunView> = Vec::new();
         let mut i = 0;
@@ -4312,11 +4581,23 @@ impl Session {
                 let after_number = self.opts.numbers
                     && first.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
                 let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
-                let best = eng
-                    .convert_best_in_context(&input, &pins, after_number, &ctx)
-                    .map(|c| c.segments)
-                    .unwrap_or_default();
-                runs.push(RunView { first, input, best });
+                let cache_key = RunCacheKey {
+                    input: input.clone(),
+                    pins: pins.clone(),
+                    after_number,
+                    ctx_u: ctx.u,
+                    ctx_v: ctx.v,
+                    ctx_neural: ctx.neural().to_string(),
+                    eng: eng_sig.clone(),
+                };
+                let best = if let Some(hit) = prev_runs.iter().find(|r| r.cache_key == cache_key) {
+                    hit.best.clone()
+                } else {
+                    eng.convert_best_in_context(&input, &pins, after_number, &ctx)
+                        .map(|c| c.segments)
+                        .unwrap_or_default()
+                };
+                runs.push(RunView { first, input, best, cache_key });
             } else if let Item::Sym(_) = self.items[i] {
                 let first = i;
                 let mut tokens = Vec::new();
@@ -4335,26 +4616,40 @@ impl Session {
                 let after_number = self.opts.numbers
                     && first.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
                 let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
-                let mut best = eng
-                    .convert_stream_best_in_context(&tokens, &pins, after_number, &ctx)
-                    .map(|c| c.segments)
-                    .unwrap_or_default();
-                // A single decoded syllable typed alone defaults to user_char / last_choice.
-                if pins.is_empty()
-                    && best.len() == 1
-                    && !best[0].unk
-                    && best[0].syls.len() == 1
-                    && best[0].start == 0
-                    && best[0].end == tokens.len()
-                {
-                    let syl = best[0].syls[0];
-                    if let Some(t) = eng.user_char(syl).or_else(|| eng.last_choice(syl)) {
-                        let single_pin = [(0usize, tokens.len(), t.to_string())];
-                        if let Some(c) = eng.convert_stream_best_in_context(&tokens, &single_pin, after_number, &ctx) {
-                            best = c.segments;
+                let cache_key = StreamRunCacheKey {
+                    tokens: tokens.clone(),
+                    pins: pins.clone(),
+                    after_number,
+                    ctx_u: ctx.u,
+                    ctx_v: ctx.v,
+                    ctx_neural: ctx.neural().to_string(),
+                    eng: eng_sig.clone(),
+                };
+                let best = if let Some(hit) = prev_stream_runs.iter().find(|r| r.cache_key == cache_key) {
+                    hit.best.clone()
+                } else {
+                    let mut decoded = eng
+                        .convert_stream_best_in_context(&tokens, &pins, after_number, &ctx)
+                        .map(|c| c.segments)
+                        .unwrap_or_default();
+                    // A single decoded syllable typed alone defaults to user_char / last_choice.
+                    if pins.is_empty()
+                        && decoded.len() == 1
+                        && !decoded[0].unk
+                        && decoded[0].syls.len() == 1
+                        && decoded[0].start == 0
+                        && decoded[0].end == tokens.len()
+                    {
+                        let syl = decoded[0].syls[0];
+                        if let Some(t) = eng.user_char(syl).or_else(|| eng.last_choice(syl)) {
+                            let single_pin = [(0usize, tokens.len(), t.to_string())];
+                            if let Some(c) = eng.convert_stream_best_in_context(&tokens, &single_pin, after_number, &ctx) {
+                                decoded = c.segments;
+                            }
                         }
                     }
-                }
+                    decoded
+                };
                 // Show standalone untoned pure-digit Sym runs as raw digits in preedit (matching
                 // normal-mode Plan A1) until a non-digit key, tone, pin, or candidate menu joins them.
                 let standalone_run = first == 0
@@ -4369,7 +4664,7 @@ impl Session {
                     let d: String = self.items[first..i]
                         .iter()
                         .filter_map(|it| match it {
-                            Item::Sym(k) => sym_body_char(k),
+                            Item::Sym(k) => sym_digit_str(k),
                             _ => None,
                         })
                         .collect();
@@ -4377,7 +4672,7 @@ impl Session {
                 } else {
                     None
                 };
-                stream_runs.push(StreamRunView { first, tokens, best, raw_digits });
+                stream_runs.push(StreamRunView { first, tokens, best, raw_digits, cache_key });
             } else {
                 i += 1;
             }

@@ -7,11 +7,20 @@
 
 namespace {
 
-// Runs a lambda as a TSF edit session.
+// Runs a lambda as a TSF edit session; keeps DLL refcount, optional owner and context alive until released.
 class EditSession : public ITfEditSession {
  public:
-  explicit EditSession(std::function<HRESULT(TfEditCookie)> fn) : fn_(std::move(fn)) {}
-  virtual ~EditSession() = default;
+  EditSession(std::function<HRESULT(TfEditCookie)> fn, IUnknown* holdOwner = nullptr, ITfContext* holdCtx = nullptr)
+      : fn_(std::move(fn)), holdOwner_(holdOwner), holdCtx_(holdCtx) {
+    InterlockedIncrement(&g_dllRefCount);
+    if (holdOwner_) holdOwner_->AddRef();
+    if (holdCtx_) holdCtx_->AddRef();
+  }
+  virtual ~EditSession() {
+    if (holdCtx_) holdCtx_->Release();
+    if (holdOwner_) holdOwner_->Release();
+    InterlockedDecrement(&g_dllRefCount);
+  }
   STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
     if (!ppv) return E_POINTER;
     if (riid == IID_IUnknown || riid == IID_ITfEditSession) {
@@ -33,7 +42,44 @@ class EditSession : public ITfEditSession {
  private:
   LONG refs_ = 1;
   std::function<HRESULT(TfEditCookie)> fn_;
+  IUnknown* holdOwner_ = nullptr;
+  ITfContext* holdCtx_ = nullptr;
 };
+
+bool IsProcessElevatedOrSystem() {
+  static const bool restricted = []() -> bool {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return true;
+    bool res = false;
+    TOKEN_ELEVATION elev = {};
+    DWORD sz = sizeof(elev);
+    if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated) res = true;
+    if (!res) {
+      BYTE sidBuf[SECURITY_MAX_SID_SIZE];
+      DWORD sidSize = sizeof(sidBuf);
+      if (CreateWellKnownSid(WinLocalSystemSid, nullptr, sidBuf, &sidSize)) {
+        BYTE userBuf[256];
+        DWORD userSz = sizeof(userBuf);
+        if (GetTokenInformation(tok, TokenUser, userBuf, sizeof(userBuf), &userSz)) {
+          auto* tu = reinterpret_cast<TOKEN_USER*>(userBuf);
+          if (tu->User.Sid && EqualSid(tu->User.Sid, sidBuf)) res = true;
+        }
+      }
+    }
+    CloseHandle(tok);
+    return res;
+  }();
+  return restricted;
+}
+
+bool IsDefaultDesktop() {
+  HDESK desk = GetThreadDesktop(GetCurrentThreadId());
+  if (!desk) return false;
+  wchar_t name[128] = {};
+  DWORD needed = 0;
+  if (!GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &needed)) return false;
+  return _wcsicmp(name, L"Default") == 0;
+}
 
 template <typename T>
 void SafeRelease(T*& p) {
@@ -130,6 +176,8 @@ STDMETHODIMP TextService::QueryInterface(REFIID riid, void** ppv) {
     *ppv = static_cast<ITfTextInputProcessorEx*>(this);
   } else if (riid == IID_ITfThreadMgrEventSink) {
     *ppv = static_cast<ITfThreadMgrEventSink*>(this);
+  } else if (riid == IID_ITfThreadFocusSink) {
+    *ppv = static_cast<ITfThreadFocusSink*>(this);
   } else if (riid == IID_ITfKeyEventSink) {
     *ppv = static_cast<ITfKeyEventSink*>(this);
   } else if (riid == IID_ITfCompositionSink) {
@@ -153,15 +201,35 @@ STDMETHODIMP_(ULONG) TextService::Release() {
 
 // ------------------------------------------------------------- activation
 
+bool TextService::ComputeRestrictedContext() const {
+  if ((activateFlags_ & TF_TMAE_SECUREMODE) != 0) return true;
+  if (InAppContainer()) return true;
+  if (!IsDefaultDesktop()) return true;
+  if (IsProcessElevatedOrSystem()) return true;
+  return false;
+}
+
 STDMETHODIMP TextService::Activate(ITfThreadMgr* ptim, TfClientId tid) { return ActivateEx(ptim, tid, 0); }
 
-STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) {
+STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD flags) {
   threadMgr_ = ptim;
   threadMgr_->AddRef();
   clientId_ = tid;
+  activateFlags_ = flags;
+  restrictedContext_ = ComputeRestrictedContext();
+  immersive_ = false;
+  ITfThreadMgrEx* ex = nullptr;
+  if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfThreadMgrEx, reinterpret_cast<void**>(&ex))) && ex) {
+    DWORD activeFlags = 0;
+    if (SUCCEEDED(ex->GetActiveFlags(&activeFlags))) immersive_ = (activeFlags & TF_TMF_IMMERSIVEMODE) != 0;
+    ex->Release();
+  }
 
   settings_ = LoadSettings();
   settingsStamp_ = FileStamp(SettingsPath());
+  wordsStamp_ = FileStamp(UserWordsPath());
+  quickStamp_ = FileStamp(QuickTextPath());
+  lastReloadCheck_ = GetTickCount64();
   resetPicks_ = settings_.resetPicks;
   resetSentences_ = settings_.resetSentences;
   reloadLearning_ = settings_.reloadLearning;
@@ -175,6 +243,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   fullWidthZh_ = settings_.startFullWidth;
   fullWidthEn_ = settings_.startFullWidthEnglish;
   engine_.SetFullWidth(fullWidthZh_);
+  if (restrictedContext_) engine_.SetPrivate(true);
   window_.SetFontSize(settings_.fontSize);
   window_.SetOnPick([this](int row) { OnPick(row); });
   window_.SetOnPage([this](int delta) { OnPage(delta); });
@@ -208,6 +277,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD) 
   ITfSource* source = nullptr;
   if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&source)))) {
     source->AdviseSink(IID_ITfThreadMgrEventSink, static_cast<ITfThreadMgrEventSink*>(this), &threadMgrSinkCookie_);
+    source->AdviseSink(IID_ITfThreadFocusSink, static_cast<ITfThreadFocusSink*>(this), &threadFocusSinkCookie_);
     source->Release();
   }
   ITfCategoryMgr* cat = nullptr;
@@ -248,12 +318,13 @@ STDMETHODIMP TextService::Deactivate() {
       }
     }
     ITfSource* source = nullptr;
-    if (threadMgrSinkCookie_ != TF_INVALID_COOKIE &&
-        SUCCEEDED(threadMgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&source)))) {
-      source->UnadviseSink(threadMgrSinkCookie_);
+    if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfSource, reinterpret_cast<void**>(&source)))) {
+      if (threadMgrSinkCookie_ != TF_INVALID_COOKIE) source->UnadviseSink(threadMgrSinkCookie_);
+      if (threadFocusSinkCookie_ != TF_INVALID_COOKIE) source->UnadviseSink(threadFocusSinkCookie_);
       source->Release();
     }
     threadMgrSinkCookie_ = TF_INVALID_COOKIE;
+    threadFocusSinkCookie_ = TF_INVALID_COOKIE;
     ITfKeystrokeMgr* keyMgr = nullptr;
     if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&keyMgr)))) {
       keyMgr->UnpreserveKey(kGuidReconvertKey, &kReconvertKey);
@@ -270,22 +341,34 @@ STDMETHODIMP TextService::Deactivate() {
   return S_OK;
 }
 
+STDMETHODIMP TextService::OnKillThreadFocus() {
+  shiftAlone_ = false;
+  autoClosed_ = 0;
+  if (engine_.Composing() || engine_.Choosing()) {
+    AbortAndReset();
+  } else {
+    HideCandidates();
+  }
+  return S_OK;
+}
+
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev) {
   if (focus != prev) {
-    if (engine_.Composing()) AbortAndReset();
+    if (engine_.Composing() || engine_.Choosing()) AbortAndReset();
+    engine_.ClearHistory();
     field_ = Field::Normal;  // checked again on focus context and with the next key
     fieldOverride_ = false;
     autoClosed_ = 0;
+    lastFieldCtx_ = nullptr;
     Trace(L"focus %p immersive=%d", static_cast<void*>(focus), Immersive() ? 1 : 0);
-    engine_.SetPrivate(false);
-    CheckReload();
+    engine_.SetPrivate(restrictedContext_);
+    CheckReload(true);
     if (focus) {
       ITfContext* top = nullptr;
       if (SUCCEEDED(focus->GetTop(&top)) && top) {
         RefreshField(top);
         top->Release();
       }
-      if (IsChinese()) engine_.Preload();  // the first key then finds the model loaded
     } else if (langBar_) {
       langBar_->Update();
     }
@@ -427,13 +510,17 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, B
   // such as <input type="email"> -> <textarea> within the same ITfDocumentMgr).
   if (field_ == Field::Secure || field_ == Field::English || (!engine_.Composing() && !engine_.Choosing())) {
     RefreshField(ctx);
+    lastFieldCtx_ = ctx;
+    lastFieldTick_ = GetTickCount64();
   }
   KeyInfo k;
   wchar_t w = 0;
   *eaten = (wp != VK_SHIFT && Decide(wp, lp, &k, &w) != Act::None) ? TRUE : FALSE;
   // Programs with their own TSF key handling (WPF, XAML, Start search) only pass on keys that
   // were eaten here, so a lone Shift is watched in the test calls too (OnTestKeyUp).
-  shiftAlone_ = (wp == VK_SHIFT);
+  shiftAlone_ = (wp == VK_SHIFT && field_ != Field::Secure && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) &&
+                 !KeyDown(VK_LWIN) && !KeyDown(VK_RWIN) && !KeyDown(VK_LBUTTON) && !KeyDown(VK_RBUTTON) &&
+                 !KeyDown(VK_MBUTTON));
   return S_OK;
 }
 
@@ -444,15 +531,19 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
     shiftAlone_ = false;
     return S_OK;
   }
-  shiftAlone_ = (wp == VK_SHIFT);
+  shiftAlone_ = (wp == VK_SHIFT && field_ != Field::Secure && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) &&
+                 !KeyDown(VK_LWIN) && !KeyDown(VK_RWIN) && !KeyDown(VK_LBUTTON) && !KeyDown(VK_RBUTTON) &&
+                 !KeyDown(VK_MBUTTON));
   if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU) return S_OK;
 
   CheckReload();
   transitory_ = Transitory(ctx);
   const bool fresh = !engine_.Composing() && !engine_.Choosing();
   if (fresh) EngineHost::CheckUpgrade();  // switches to a newly installed engine between words
-  if (fresh) {  // a new word: what kind of field is this?
+  if (fresh && (ctx != lastFieldCtx_ || GetTickCount64() - lastFieldTick_ >= 50)) {  // avoid duplicate COM check right after OnTestKeyDown
     RefreshField(ctx);
+    lastFieldCtx_ = ctx;
+    lastFieldTick_ = GetTickCount64();
   }
   KeyInfo k;
   wchar_t wide = 0;
@@ -497,9 +588,12 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
         *eaten = TRUE;
       } else if (EnglishCloser(wide)) {  // " with nothing to step over: a new pair
         *eaten = InsertPair(ctx, wide) ? TRUE : FALSE;
-      } else if (fullWidthEn_) {  // nothing to step over: type it as usual
-        InsertText(ctx, std::wstring(1, wide));
-        *eaten = TRUE;
+      } else {
+        autoClosed_ = 0;
+        if (fullWidthEn_) {  // nothing to step over: type it as usual
+          InsertText(ctx, std::wstring(1, wide));
+          *eaten = TRUE;
+        }
       }
       return S_OK;
     case Act::FlushPass:
@@ -527,14 +621,15 @@ STDMETHODIMP TextService::OnPreservedKey(ITfContext* ctx, REFGUID guid, BOOL* ea
   }
   CheckReload();
   field_ = CheckField(ctx);
-  engine_.SetPrivate(field_ == Field::Private);  // a private field learns nothing, here too
+  engine_.SetPrivate(field_ == Field::Private || field_ == Field::Secure || restrictedContext_);
   *eaten = StartReconversion(ctx) ? TRUE : FALSE;
   return S_OK;
 }
 
 STDMETHODIMP TextService::OnTestKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
   if (eaten) *eaten = FALSE;
-  if (wp == VK_SHIFT && shiftAlone_ && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU)) {
+  if (wp == VK_SHIFT && shiftAlone_ && field_ != Field::Secure && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) &&
+      !KeyDown(VK_LWIN) && !KeyDown(VK_RWIN) && !KeyDown(VK_LBUTTON) && !KeyDown(VK_RBUTTON) && !KeyDown(VK_MBUTTON)) {
     shiftAlone_ = false;  // a lone Shift tap toggles Chinese / English (once: OnKeyUp may follow)
     ToggleChinese();
   }
@@ -543,7 +638,8 @@ STDMETHODIMP TextService::OnTestKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eate
 
 STDMETHODIMP TextService::OnKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
   if (eaten) *eaten = FALSE;
-  if (wp == VK_SHIFT && shiftAlone_ && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU)) {
+  if (wp == VK_SHIFT && shiftAlone_ && field_ != Field::Secure && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) &&
+      !KeyDown(VK_LWIN) && !KeyDown(VK_RWIN) && !KeyDown(VK_LBUTTON) && !KeyDown(VK_RBUTTON) && !KeyDown(VK_MBUTTON)) {
     shiftAlone_ = false;  // a lone Shift tap toggles Chinese / English
     ToggleChinese();
   }
@@ -570,7 +666,7 @@ void TextService::SetChinese(bool on, bool remember) {
     fieldOverride_ = on;
   } else {
     chinese_ = on;
-    if (remember && settings_.appModes) SaveAppMode(exe_, on);
+    if (remember && settings_.appModes && !restrictedContext_) SaveAppMode(exe_, on);
   }
   if (langBar_) langBar_->Update();
 }
@@ -578,8 +674,10 @@ void TextService::SetChinese(bool on, bool remember) {
 void TextService::ToggleSimplified() {
   // Saved, so every program switches (they read settings.ini again with their next key).
   settings_.simplified = !settings_.simplified;
-  WritePrivateProfileStringW(L"Zhuin", L"Simplified", settings_.simplified ? L"1" : L"0", SettingsPath().c_str());
-  settingsStamp_ = FileStamp(SettingsPath());
+  if (!restrictedContext_) {
+    WritePrivateProfileStringW(L"Zhuin", L"Simplified", settings_.simplified ? L"1" : L"0", SettingsPath().c_str());
+    settingsStamp_ = FileStamp(SettingsPath());
+  }
   engine_.ApplySettings(settings_);
   if (langBar_) langBar_->Update();
 }
@@ -641,8 +739,11 @@ void TextService::RefreshField(ITfContext* ctx) {
   const Field prev = field_;
   const bool prevZh = IsChinese();
   field_ = CheckField(ctx);
-  if (field_ != prev) fieldOverride_ = false;
-  engine_.SetPrivate(field_ == Field::Private);
+  if (field_ != prev) {
+    fieldOverride_ = false;
+    if (field_ == Field::Secure) engine_.ClearHistory();
+  }
+  engine_.SetPrivate(field_ == Field::Private || field_ == Field::Secure || restrictedContext_);
   if (IsChinese() != prevZh && langBar_) langBar_->Update();
 }
 
@@ -678,21 +779,26 @@ bool TextService::InsertPair(ITfContext* ctx, wchar_t open) {
   return ok;
 }
 
+bool TextService::CheckNextCharInSession(TfEditCookie ec, ITfContext* ctx, wchar_t close) {
+  TF_SELECTION sel = {};
+  ULONG got = 0;
+  if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return false;
+  ITfRange* r = sel.range;
+  BOOL empty = FALSE;
+  r->IsEmpty(ec, &empty);
+  LONG moved = 0;
+  wchar_t next = 0;
+  ULONG n = 0;
+  bool ok = empty && SUCCEEDED(r->ShiftEnd(ec, 1, &moved, nullptr)) && moved == 1 && SUCCEEDED(r->GetText(ec, 0, &next, 1, &n)) &&
+            n == 1 && next == close;
+  r->Release();
+  return ok;
+}
+
 bool TextService::StepOver(ITfContext* ctx, wchar_t close) {
   bool ok = false;
   Run(ctx, [&](TfEditCookie ec) -> HRESULT {
-    TF_SELECTION sel = {};
-    ULONG got = 0;
-    if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
-    ITfRange* r = sel.range;
-    BOOL empty = FALSE;
-    r->IsEmpty(ec, &empty);
-    LONG moved = 0;
-    wchar_t next = 0;
-    ULONG n = 0;
-    ok = empty && SUCCEEDED(r->ShiftEnd(ec, 1, &moved, nullptr)) && moved == 1 && SUCCEEDED(r->GetText(ec, 0, &next, 1, &n)) &&
-         n == 1 && next == close;
-    r->Release();
+    ok = CheckNextCharInSession(ec, ctx, close);
     return S_OK;
   });
   if (ok) {
@@ -728,21 +834,25 @@ void TextService::PressArrows(WORD vk, int times) {
   SendInput(static_cast<UINT>(in.size()), in.data(), sizeof(INPUT));
 }
 
+void TextService::AnchorAtCaretInSession(TfEditCookie ec, ITfContext* ctx) {
+  TF_SELECTION sel = {};
+  ULONG got = 0;
+  if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return;
+  ITfContextView* view = nullptr;
+  if (SUCCEEDED(ctx->GetActiveView(&view)) && view) {
+    RECT rc = {};
+    BOOL clipped = FALSE;
+    if (SUCCEEDED(view->GetTextExt(ec, sel.range, &rc, &clipped)) && (rc.left || rc.top || rc.right || rc.bottom)) anchor_ = rc;
+    HWND w = nullptr;
+    if (SUCCEEDED(view->GetWnd(&w))) viewWnd_ = w;
+    view->Release();
+  }
+  sel.range->Release();
+}
+
 void TextService::AnchorAtCaret(ITfContext* ctx) {
-  Run(ctx, [&](TfEditCookie ec) -> HRESULT {
-    TF_SELECTION sel = {};
-    ULONG got = 0;
-    if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
-    ITfContextView* view = nullptr;
-    if (SUCCEEDED(ctx->GetActiveView(&view)) && view) {
-      RECT rc = {};
-      BOOL clipped = FALSE;
-      if (SUCCEEDED(view->GetTextExt(ec, sel.range, &rc, &clipped)) && (rc.left || rc.top || rc.right || rc.bottom)) anchor_ = rc;
-      HWND w = nullptr;
-      if (SUCCEEDED(view->GetWnd(&w))) viewWnd_ = w;
-      view->Release();
-    }
-    sel.range->Release();
+  Run(ctx, [this, ctx](TfEditCookie ec) -> HRESULT {
+    AnchorAtCaretInSession(ec, ctx);
     return S_OK;
   });
 }
@@ -783,10 +893,11 @@ bool IsHan(wchar_t c) { return (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c
 
 bool TextService::StartReconversion(ITfContext* ctx) {
   if (field_ == Field::Secure || !engine_.Ensure()) return false;
-  // Select what to reconvert: the selection (at most 32 characters), or else the run of Chinese
-  // characters right before the caret (at most 8).
+  // First read what to reconvert without mutating document selection: the selection (at most 32
+  // characters), or else the run of Chinese characters right before the caret (at most 8).
   std::wstring text;
-  auto* session = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
+  bool scannedBackward = false;
+  auto* readSession = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
     TF_SELECTION sel = {};
     ULONG got = 0;
     if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
@@ -802,26 +913,39 @@ bool TextService::StartReconversion(ITfContext* ctx) {
       if (SUCCEEDED(r->ShiftStart(ec, -8, &moved, nullptr)) && moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 8, &n))) {
         ULONG k = n;
         while (k > 0 && IsHan(buf[k - 1])) --k;
-        if (k < n && !(buf[k] >= 0xDC00 && buf[k] <= 0xDFFF)) {  // never start inside a surrogate pair
-          LONG skip = 0;
-          r->ShiftStart(ec, static_cast<LONG>(k), &skip, nullptr);
+        // Never start inside a surrogate pair: advance past an orphaned leading low surrogate.
+        if (k < n && buf[k] >= 0xDC00 && buf[k] <= 0xDFFF) ++k;
+        if (k < n) {
           text.assign(buf + k, n - k);
+          scannedBackward = true;
         }
       }
-    }
-    if (!text.empty()) {  // the composition starts over the selection
-      sel.style.ase = TF_AE_NONE;
-      sel.style.fInterimChar = FALSE;
-      ctx->SetSelection(ec, 1, &sel);
     }
     r->Release();
     return S_OK;
   });
-  if (!session) return false;
+  if (!readSession) return false;
   HRESULT hr = E_FAIL;
-  ctx->RequestEditSession(clientId_, session, TF_ES_SYNC | TF_ES_READWRITE, &hr);
-  session->Release();
+  ctx->RequestEditSession(clientId_, readSession, TF_ES_SYNC | TF_ES_READ, &hr);
+  readSession->Release();
   if (text.empty() || !engine_.Reconvert(text)) return false;
+  // Reconversion succeeded: now expand selection over the backward-scanned run so the composition replaces it.
+  if (scannedBackward) {
+    const LONG chars = static_cast<LONG>(text.size());
+    Run(ctx, [ctx, chars](TfEditCookie ec) -> HRESULT {
+      TF_SELECTION sel = {};
+      ULONG got = 0;
+      if (FAILED(ctx->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel, &got)) || got != 1 || !sel.range) return S_OK;
+      LONG moved = 0;
+      if (SUCCEEDED(sel.range->ShiftStart(ec, -chars, &moved, nullptr)) && moved == -chars) {
+        sel.style.ase = TF_AE_NONE;
+        sel.style.fInterimChar = FALSE;
+        ctx->SetSelection(ec, 1, &sel);
+      }
+      sel.range->Release();
+      return S_OK;
+    });
+  }
   engine_.Key(ZHUIN_KEY_DOWN, false);  // candidates of the first word right away
   ApplyResult(ctx);
   return true;
@@ -835,7 +959,7 @@ void TextService::TogglePunct() {
 
 void TextService::ToggleFullWidth() {
   // Each mode has its own width: toggle the one in use.
-  if (chinese_) {
+  if (IsChinese()) {
     fullWidthZh_ = !fullWidthZh_;
     engine_.SetFullWidth(fullWidthZh_);
   } else {
@@ -845,6 +969,7 @@ void TextService::ToggleFullWidth() {
 }
 
 void TextService::OpenSettings() {
+  if (restrictedContext_) return;
   // Already open: bring it to the front instead of opening a second window.
   if (HWND w = FindWindowW(L"ZhuinSettings", nullptr)) {
     if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
@@ -852,14 +977,22 @@ void TextService::OpenSettings() {
     return;
   }
   std::wstring dir = ModuleDir();
+  if (dir.empty()) return;
   std::wstring exe = dir + L"\\zhuin_settings.exe";
   if (!FileExists(exe)) exe = dir + L"\\..\\x64\\zhuin_settings.exe";
+  if (!FileExists(exe)) return;
   ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-void TextService::OpenUserWords() { OpenUserWordsFile(); }
+void TextService::OpenUserWords() {
+  if (restrictedContext_) return;
+  OpenUserWordsFile();
+}
 
-void TextService::CheckReload() {
+void TextService::CheckReload(bool force) {
+  const ULONGLONG now = GetTickCount64();
+  if (!force && now - lastReloadCheck_ < 500) return;
+  lastReloadCheck_ = now;
   unsigned long long st = FileStamp(SettingsPath());
   if (st != settingsStamp_) {
     settingsStamp_ = st;
@@ -867,22 +1000,27 @@ void TextService::CheckReload() {
     settings_ = LoadSettings();
     window_.SetFontSize(settings_.fontSize);
     window_.SetStyle(WindowStyle(settings_));
+    bool updateBar = false;
     if (settings_.startFullWidth != prev.startFullWidth) {
       fullWidthZh_ = settings_.startFullWidth;
       engine_.SetFullWidth(fullWidthZh_);
-      if (langBar_) langBar_->Update();
+      updateBar = true;
     }
     if (settings_.startFullWidthEnglish != prev.startFullWidthEnglish) {
       fullWidthEn_ = settings_.startFullWidthEnglish;
-      if (langBar_) langBar_->Update();
+      updateBar = true;
     }
+    if (settings_.simplified != prev.simplified || settings_.chinesePunct != prev.chinesePunct) {
+      updateBar = true;
+    }
+    if (updateBar && langBar_) langBar_->Update();
     engine_.ApplySettings(settings_);
     // The settings program cleared learning data: forget it in this process too.
     const bool picks = settings_.resetPicks != resetPicks_, sentences = settings_.resetSentences != resetSentences_;
     if (picks || sentences) engine_.ResetLearning(picks, sentences);
     resetPicks_ = settings_.resetPicks;
     resetSentences_ = settings_.resetSentences;
-    ShareWithSandboxedApps(settings_.appWords);
+    if (!restrictedContext_) ShareWithSandboxedApps(settings_.appWords);
   }
   unsigned long long wt = FileStamp(UserWordsPath());
   // Only marked as seen once loaded: a change while the model is still loading (or while the
@@ -890,7 +1028,7 @@ void TextService::CheckReload() {
   if (wt != wordsStamp_ && engine_.ReloadUserWords()) {
     wordsStamp_ = wt;
     // A rewritten list (a word added from the candidate menu) loses the sharing: set it again.
-    ShareWithSandboxedApps(settings_.appWords);
+    if (!restrictedContext_) ShareWithSandboxedApps(settings_.appWords);
   }
   unsigned long long qt = FileStamp(QuickTextPath());
   if (qt != quickStamp_) {
@@ -924,48 +1062,91 @@ void CopyToClipboard(const std::wstring& text) {
 }
 }  // namespace
 
-void TextService::ApplyResult(ITfContext* ctx) {
+void TextService::FinishNoticeAndHint(bool composing, const std::wstring& notice, const std::wstring& hint) {
+  UpdateCandidates();
+  if (!notice.empty() && !engine_.Choosing()) {
+    window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
+    window_.ShowNotice(anchor_, notice);
+  } else if (composing && !engine_.Choosing() && !hint.empty()) {
+    window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
+    window_.ShowNotice(anchor_, hint, false);
+  }
+}
+
+void TextService::ApplyResult(ITfContext* ctx, bool async) {
   std::wstring clip = engine_.Clipboard();  // "copy" from a candidate's right-click actions
   if (!clip.empty()) CopyToClipboard(clip);
   int move = 0;
   std::wstring commit = engine_.TakeCommit(&move);
-  bool composing = engine_.Composing();
-
-  if (!commit.empty()) {
-    // A closing bracket typed right after a commit that ended inside the pair: step over the
-    // one already there (or type it, if the caret moved meanwhile).
-    const bool stepped = move > 0 && !composition_ && commit.size() == 1 && StepOver(ctx, commit[0]);
-    const int back = move < 0 ? -move : 0;
-    if (!stepped) {
-      Run(ctx, [this, ctx, commit](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &commit); });
-      if (back > 0) PressArrows(VK_LEFT, back);  // ended inside a bracket pair: back between them
-    }
-  }
+  const bool composing = engine_.Composing();
+  const bool choosing = engine_.Choosing();
+  std::wstring pre;
+  unsigned caret = 0;
+  std::pair<unsigned, unsigned> sel = {0, 0};
+  std::pair<unsigned, unsigned> word = {0, 0};
   if (composing) {
-    std::wstring pre = engine_.Preedit();
-    unsigned caret = engine_.Cursor();
-    std::pair<unsigned, unsigned> sel = engine_.Selection();
-    std::pair<unsigned, unsigned> word = engine_.CursorWord();
-    Run(ctx, [this, ctx, pre, caret, sel, word](TfEditCookie ec) { return SetCompositionText(ec, ctx, pre, caret, sel, word); });
-  } else if (commit.empty() && composition_) {
-    std::wstring empty;
-    Run(ctx, [this, ctx, empty](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &empty); });
+    pre = engine_.Preedit();
+    caret = engine_.Cursor();
+    sel = engine_.Selection();
+    word = engine_.CursorWord();
   }
-  if (!composing && engine_.Choosing()) AnchorAtCaret(ctx);
-  UpdateCandidates();
-  // Enter added the selection as a user word: say so for a moment where the list would be.
   std::wstring notice = engine_.Notice();
-  if (!notice.empty() && !engine_.Choosing()) {
-    window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
-    window_.ShowNotice(anchor_, notice);
-  } else if (composing && !engine_.Choosing()) {
-    // Shift+arrows selected part of the composition: name it where the list would be, for
-    // programs that do not draw the highlight (they ignore the IME's display attributes).
-    std::wstring hint = SelectionHint(engine_.Preedit(), engine_.Selection());
-    if (!hint.empty()) {
-      window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
-      window_.ShowNotice(anchor_, hint, false);
-    }
+  std::wstring hint = (composing && !choosing) ? SelectionHint(pre, sel) : std::wstring();
+
+  const bool needEdit = !commit.empty() || composing || composition_ != nullptr || (!composing && choosing);
+  if (!needEdit) {
+    FinishNoticeAndHint(composing, notice, hint);
+    return;
+  }
+
+  // Run the entire commit + preedit + anchor update in one self-contained edit session so async
+  // execution (from mouse clicks / UI-less Abort) cannot suffer stack UAR or ordering bugs.
+  struct ApplyState {
+    std::wstring commit;
+    int move = 0;
+    bool composing = false;
+    bool choosing = false;
+    std::wstring pre;
+    unsigned caret = 0;
+    std::pair<unsigned, unsigned> sel = {0, 0};
+    std::pair<unsigned, unsigned> word = {0, 0};
+    std::wstring notice;
+    std::wstring hint;
+  };
+  ApplyState st{std::move(commit), move, composing, choosing, std::move(pre), caret, sel, word, std::move(notice),
+                std::move(hint)};
+  HRESULT hr = Run(
+      ctx,
+      [this, ctx, st](TfEditCookie ec) -> HRESULT {
+        int arrowVk = 0, arrowTimes = 0;
+        if (!st.commit.empty()) {
+          const bool stepped =
+              st.move > 0 && !composition_ && st.commit.size() == 1 && CheckNextCharInSession(ec, ctx, st.commit[0]);
+          if (stepped) {
+            arrowVk = VK_RIGHT;
+            arrowTimes = 1;
+          } else {
+            EndCompositionWith(ec, ctx, &st.commit);
+            if (st.move < 0) {
+              arrowVk = VK_LEFT;
+              arrowTimes = -st.move;
+            }
+          }
+        }
+        if (st.composing) {
+          SetCompositionText(ec, ctx, st.pre, st.caret, st.sel, st.word);
+        } else if (st.commit.empty() && composition_) {
+          std::wstring empty;
+          EndCompositionWith(ec, ctx, &empty);
+        }
+        if (!st.composing && st.choosing) AnchorAtCaretInSession(ec, ctx);
+        if (arrowTimes > 0) PressArrows(static_cast<WORD>(arrowVk), arrowTimes);
+        FinishNoticeAndHint(st.composing, st.notice, st.hint);
+        return S_OK;
+      },
+      async);
+  if (FAILED(hr)) {
+    FinishNoticeAndHint(st.composing, st.notice, st.hint);
   }
 }
 
@@ -1005,9 +1186,10 @@ void TextService::UpdateCandidates() {
     list.reading = std::move(pg.reading);
     std::vector<std::wstring> texts;
     for (const auto& row : list.rows) texts.push_back(row.second);
+    // Assign shownList_ before BeginUIElement/UpdateUIElement so synchronous cb.show sees the new list.
+    shownList_ = list;
     // Programs that draw candidates themselves (UI-less mode) ask us not to show the window.
     const bool draw = uiElement_ ? uiElement_->Update(threadMgr_, std::move(texts), static_cast<unsigned>(list.selected)) : true;
-    shownList_ = list;
     Trace(L"candidates rows=%zu draw=%d immersive=%d view=%p anchor=%ld,%ld,%ld,%ld", list.rows.size(), draw ? 1 : 0,
           Immersive() ? 1 : 0, static_cast<void*>(viewWnd_), anchor_.left, anchor_.top, anchor_.right, anchor_.bottom);
     if (draw) {
@@ -1020,16 +1202,6 @@ void TextService::UpdateCandidates() {
   }
 }
 
-bool TextService::Immersive() {
-  ITfThreadMgrEx* ex = nullptr;
-  DWORD flags = 0;
-  if (threadMgr_ && SUCCEEDED(threadMgr_->QueryInterface(IID_ITfThreadMgrEx, reinterpret_cast<void**>(&ex))) && ex) {
-    ex->GetActiveFlags(&flags);
-    ex->Release();
-  }
-  return (flags & TF_TMF_IMMERSIVEMODE) != 0;
-}
-
 void TextService::HideCandidates() {
   window_.Hide();
   if (uiElement_) uiElement_->End(threadMgr_);
@@ -1039,9 +1211,7 @@ void TextService::OnListAbort() {
   ITfContext* ctx = FocusContext();
   if (!ctx) return;
   engine_.Key(ZHUIN_KEY_ESC, false);
-  asyncEdit_ = true;
-  ApplyResult(ctx);
-  asyncEdit_ = false;
+  ApplyResult(ctx, true);
   ctx->Release();
 }
 
@@ -1065,13 +1235,11 @@ ITfContext* TextService::FocusContext() {
 }
 
 void TextService::OnPick(int row) {
+  if (!engine_.SelectRow(static_cast<unsigned>(row))) return;
   ITfContext* ctx = FocusContext();
   if (!ctx) return;
-  engine_.SelectRow(static_cast<unsigned>(row));
   // We are in a window message, not a key event: the document is not locked, so edits are async.
-  asyncEdit_ = true;
-  ApplyResult(ctx);
-  asyncEdit_ = false;
+  ApplyResult(ctx, true);
   ctx->Release();
 }
 
@@ -1090,14 +1258,32 @@ void TextService::AbortAndReset(bool keepInside) {
   engine_.Flush();
   int move = 0;
   std::wstring text = engine_.TakeCommit(&move);
-  const int back = move < 0 ? -move : 0;  // ended inside a bracket pair: the caret stays inside
+  const int back = (keepInside && move < 0) ? -move : 0;  // ended inside a bracket pair: the caret stays inside
   HideCandidates();
   if (composition_ && composingCtx_) {
     ITfContext* ctx = composingCtx_;
     ctx->AddRef();
-    Run(ctx, [this, ctx, text](TfEditCookie ec) { return EndCompositionWith(ec, ctx, &text); });
-    if (keepInside && back > 0) PressArrows(VK_LEFT, back);
-    ctx->Release();
+    HRESULT hr = Run(ctx, [this, ctx, text, back](TfEditCookie ec) {
+      HRESULT r = EndCompositionWith(ec, ctx, &text);
+      if (back > 0) PressArrows(VK_LEFT, back);
+      return r;
+    });
+    if (hr == TF_E_SYNCHRONOUS) {
+      // Called outside a key event (e.g. focus loss / language bar): retry asynchronously and let
+      // EndCompositionWith release composition_ / composingCtx_ once the edit session executes.
+      HRESULT ahr = Run(
+          ctx,
+          [this, ctx, text, back](TfEditCookie ec) {
+            HRESULT r = EndCompositionWith(ec, ctx, &text);
+            if (back > 0) PressArrows(VK_LEFT, back);
+            return r;
+          },
+          true);
+      ctx->Release();
+      if (SUCCEEDED(ahr)) return;
+    } else {
+      ctx->Release();
+    }
   }
   SafeRelease(composition_);
   SafeRelease(composingCtx_);
@@ -1114,20 +1300,12 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie, ITfComposition*)
 
 // ------------------------------------------------------------ TSF plumbing
 
-HRESULT TextService::Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn) {
+HRESULT TextService::Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn, bool async) {
   if (!ctx) return E_INVALIDARG;
-  DWORD flags = TF_ES_SYNC | TF_ES_READWRITE;
-  if (asyncEdit_) {
-    // Runs later (or now if possible): keep the context alive until then.
-    flags = TF_ES_ASYNCDONTCARE | TF_ES_READWRITE;
-    ctx->AddRef();
-    fn = [inner = std::move(fn), ctx](TfEditCookie ec) {
-      HRESULT r = inner(ec);
-      ctx->Release();
-      return r;
-    };
-  }
-  auto* session = new (std::nothrow) EditSession(std::move(fn));
+  DWORD flags = async ? (TF_ES_ASYNCDONTCARE | TF_ES_READWRITE) : (TF_ES_SYNC | TF_ES_READWRITE);
+  auto* session = new (std::nothrow) EditSession(std::move(fn),
+                                                 async ? static_cast<ITfTextInputProcessorEx*>(this) : nullptr,
+                                                 async ? ctx : nullptr);
   if (!session) return E_OUTOFMEMORY;
   HRESULT sessionHr = E_FAIL;
   HRESULT hr = ctx->RequestEditSession(clientId_, session, flags, &sessionHr);
@@ -1202,11 +1380,11 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
         pos->ShiftEnd(ec, static_cast<LONG>(caret), &moved, nullptr);
         pos->Collapse(ec, TF_ANCHOR_END);
       }
-      TF_SELECTION sel = {};
-      sel.range = pos;
-      sel.style.ase = TF_AE_NONE;
-      sel.style.fInterimChar = FALSE;
-      ctx->SetSelection(ec, 1, &sel);
+      TF_SELECTION tfSel = {};
+      tfSel.range = pos;
+      tfSel.style.ase = TF_AE_NONE;
+      tfSel.style.fInterimChar = FALSE;
+      ctx->SetSelection(ec, 1, &tfSel);
       pos->Release();
     }
     // Where the candidate window should go.

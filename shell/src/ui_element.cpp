@@ -15,8 +15,11 @@ constexpr DWORD kDocumentMgr = 0x1, kCount = 0x2, kSelection = 0x4, kString = 0x
 
 }  // namespace
 
+CandidateUIElement::CandidateUIElement() { InterlockedIncrement(&g_dllRefCount); }
+
 CandidateUIElement::~CandidateUIElement() {
   if (dim_) dim_->Release();
+  InterlockedDecrement(&g_dllRefCount);
 }
 
 STDMETHODIMP CandidateUIElement::QueryInterface(REFIID riid, void** ppv) {
@@ -164,6 +167,10 @@ void CandidateUIElement::End(ITfThreadMgr* tm) {
   if (tm && SUCCEEDED(tm->QueryInterface(IID_ITfUIElementMgr, reinterpret_cast<void**>(&mgr))) && mgr) {
     mgr->EndUIElement(id_);
     mgr->Release();
+  }
+  if (dim_) {
+    dim_->Release();
+    dim_ = nullptr;
   }
   drawn_ = true;
   rows_.clear();

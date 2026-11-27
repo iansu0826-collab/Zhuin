@@ -130,12 +130,18 @@
         <File Id="FfiX64Dll" Source="$(DistDir)\x64\zhuin_ffi.dll" />
       </Component>
       <Component Id="SettingsExe">
-        <File Id="SettingsExeFile" Source="$(DistDir)\x64\zhuin_settings.exe">
-          <Shortcut Id="SettingsShortcut" Directory="StartMenuDir" Name="Zhuin 設定" WorkingDirectory="X64DIR" />
-        </File>
-        <!-- Not nested in the File: WiX v4 only allows Target on a component-level shortcut. -->
+        <File Id="SettingsExeFile" Source="$(DistDir)\x64\zhuin_settings.exe" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Stable-GUID component for Start Menu shortcuts so MajorUpgrade (afterInstallFinalize) preserves them. -->
+    <ComponentGroup Id="Shortcuts" Directory="StartMenuDir">
+      <Component Id="StartMenuShortcuts" Guid="C8F1A4B2-7E3D-4A91-8C5E-1D2F3A4B5C6D">
+        <RegistryValue Root="HKLM" Key="Software\Zhuin" Name="Shortcuts" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="SettingsShortcut" Directory="StartMenuDir" Name="Zhuin 設定" Target="[X64DIR]zhuin_settings.exe"
+                  WorkingDirectory="X64DIR" Icon="ZhuinIcon" />
         <Shortcut Id="UninstallShortcut" Directory="StartMenuDir" Name="解除安裝 Zhuin" Target="[X64DIR]zhuin_settings.exe"
-                  Arguments="/uninstall" Description="解除安裝 Zhuin（保留學習資料）" />
+                  Arguments="/uninstall" Description="解除安裝 Zhuin（保留學習資料）" Icon="ZhuinIcon" />
         <RemoveFolder Id="RemoveStartMenuDir" Directory="StartMenuDir" On="uninstall" />
       </Component>
     </ComponentGroup>
@@ -192,6 +198,7 @@
     <Feature Id="Main" Title="Zhuin 注音輸入法" Level="1" AllowAdvertise="no">
       <ComponentGroupRef Id="Bin64" />
       <ComponentGroupRef Id="Bin86" />
+      <ComponentGroupRef Id="Shortcuts" />
       <ComponentGroupRef Id="Licenses" />
       <?ifdef ModelDir?>
       <ComponentGroupRef Id="Model" />
@@ -205,6 +212,10 @@
     </Feature>
 
     <!-- Register / unregister the COM server and TSF profile (regsvr32 calls DllRegisterServer). -->
+    <CustomAction Id="RollbackRegTip64" Directory="X64DIR" Execute="rollback" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[System64Folder]regsvr32.exe&quot; /s /u &quot;[X64DIR]zhuin_tip.dll&quot;" />
+    <CustomAction Id="RollbackRegTip86" Directory="X86DIR" Execute="rollback" Impersonate="no" Return="ignore"
+                  ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot; /s /u &quot;[X86DIR]zhuin_tip.dll&quot;" />
     <CustomAction Id="RegTip64" Directory="X64DIR" Execute="deferred" Impersonate="no" Return="check"
                   ExeCommand="&quot;[System64Folder]regsvr32.exe&quot; /s &quot;[X64DIR]zhuin_tip.dll&quot;" />
     <CustomAction Id="RegTip86" Directory="X86DIR" Execute="deferred" Impersonate="no" Return="check"
@@ -215,14 +226,17 @@
                   ExeCommand="&quot;[SystemFolder]regsvr32.exe&quot; /s /u &quot;[X86DIR]zhuin_tip.dll&quot;" />
 
     <!-- Add Zhuin to the installing user's keyboard list after installing; take it off on a real
-         uninstall. Immediate actions, so they run as that user. -->
+         uninstall (deferred + impersonated so a cancelled/failed uninstall never removes the IME). -->
     <CustomAction Id="EnableForUser" FileRef="SettingsExeFile" ExeCommand="/enable" Return="ignore" />
     <!-- After the new version is installed and registered: move older versions out of the way (files in
          use are renamed and deleted at the next restart), so removing the old product finds nothing in
          use and does not ask to close programs. -->
     <CustomAction Id="RetireOld" FileRef="SettingsExeFile" Execute="deferred" Impersonate="no" Return="ignore"
                   ExeCommand="/retire &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot;" />
-    <CustomAction Id="DisableForUser" FileRef="SettingsExeFile" ExeCommand="/disable" Return="ignore" />
+    <CustomAction Id="RollbackDisableForUser" FileRef="SettingsExeFile" Execute="rollback" Impersonate="yes" Return="ignore"
+                  ExeCommand="/enable" />
+    <CustomAction Id="DisableForUser" FileRef="SettingsExeFile" Execute="deferred" Impersonate="yes" Return="ignore"
+                  ExeCommand="/disable" />
     <!-- From the last page (see ZhuinUI). -->
     <CustomAction Id="AfterInstall" FileRef="SettingsExeFile" Return="asyncNoWait"
                   ExeCommand="/after-install &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot;" />
@@ -230,12 +244,15 @@
                   ExeCommand="/after-install &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot; /welcome" />
 
     <InstallExecuteSequence>
-      <Custom Action="DisableForUser" Before="InstallInitialize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="EnableForUser" After="InstallFinalize" Condition="NOT REMOVE" />
-      <Custom Action="RegTip64" After="InstallFiles" Condition="NOT REMOVE" />
-      <Custom Action="RegTip86" After="RegTip64" Condition="NOT REMOVE" />
+      <Custom Action="RollbackRegTip64" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="RegTip64" After="RollbackRegTip64" Condition="NOT REMOVE" />
+      <Custom Action="RollbackRegTip86" After="RegTip64" Condition="NOT REMOVE" />
+      <Custom Action="RegTip86" After="RollbackRegTip86" Condition="NOT REMOVE" />
       <Custom Action="RetireOld" After="RegTip86" Condition="NOT REMOVE" />
       <!-- Not during an upgrade: the new version registers it again, and the IME stays in the keyboard list. -->
+      <Custom Action="RollbackDisableForUser" Before="DisableForUser" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="DisableForUser" Before="UnregTip64" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="UnregTip64" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="UnregTip86" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>

@@ -85,12 +85,13 @@ struct Api {
   ZHUIN_FN(zhuin_session_reload_quick_text)
   ZHUIN_FN(zhuin_session_set_context)
   ZHUIN_FN(zhuin_session_reconvert)
-  ZHUIN_FN(zhuin_session_cursor_word)  // optional: newer than ABI 14
+  ZHUIN_FN(zhuin_session_cursor_word)    // optional: newer than ABI 14
+  ZHUIN_FN(zhuin_session_clear_history)  // optional: newer than ABI 14
 #undef ZHUIN_FN
 };
 Api g;
 
-// The engine: written once by the loader, then only read (the pointer). Published by g_ready.
+// The engine: written under g_call, read under g_call. Published by g_ready.
 ZhuinEngine* g_engine = nullptr;
 
 // Every call into the engine or a session holds this lock: the text services of different
@@ -102,14 +103,69 @@ std::mutex g_call;
 std::once_flag g_started;
 HANDLE g_ready = nullptr;
 
+std::wstring TrimTrailingSlash(std::wstring s) {
+  while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+  return s;
+}
+
+std::wstring ParentDir(const std::wstring& s) {
+  std::wstring t = TrimTrailingSlash(s);
+  size_t slash = t.find_last_of(L"\\/");
+  return slash == std::wstring::npos ? std::wstring() : t.substr(0, slash);
+}
+
+std::wstring BaseName(const std::wstring& s) {
+  std::wstring t = TrimTrailingSlash(s);
+  size_t slash = t.find_last_of(L"\\/");
+  return slash == std::wstring::npos ? t : t.substr(slash + 1);
+}
+
+bool HasDotDotSegment(const std::wstring& p) {
+  size_t i = 0;
+  while (i < p.size()) {
+    size_t j = p.find_first_of(L"\\/", i);
+    size_t len = (j == std::wstring::npos ? p.size() : j) - i;
+    if (len == 2 && p[i] == L'.' && p[i + 1] == L'.') return true;
+    if (j == std::wstring::npos) break;
+    i = j + 1;
+  }
+  return false;
+}
+
+// Upgrade directories must live under the same installation root as this DLL (never UNC or arbitrary user paths).
+bool SameInstallRoot(const std::wstring& mine, const std::wstring& reg) {
+  if (mine.empty() || reg.empty()) return false;
+  if (reg.size() >= 2 && reg[0] == L'\\' && reg[1] == L'\\') return false;  // reject UNC / device paths
+  if (HasDotDotSegment(reg)) return false;
+  const std::wstring mp = ParentDir(mine), rp = ParentDir(reg);
+  if (mp.size() > 3 && _wcsicmp(mp.c_str(), rp.c_str()) == 0) return true;
+  const std::wstring mgp = ParentDir(mp), rgp = ParentDir(rp);
+  if (mgp.size() > 3 && _wcsicmp(mgp.c_str(), rgp.c_str()) == 0 &&
+      _wcsicmp(BaseName(mine).c_str(), BaseName(reg).c_str()) == 0)
+    return true;
+  return false;
+}
+
+bool ModelExistsIn(const std::wstring& dir, std::wstring* modelOut = nullptr) {
+  std::wstring model = dir + L"\\model";
+  if (GetFileAttributesW((model + L"\\model.bin").c_str()) == INVALID_FILE_ATTRIBUTES) {
+    model = dir + L"\\..\\model";
+    if (GetFileAttributesW((model + L"\\model.bin").c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+  }
+  if (modelOut) *modelOut = std::move(model);
+  return true;
+}
+
 // Loads zhuin_ffi.dll of `dir` into `api` and opens its model. nullptr if anything is missing or
 // the library's ABI is not the one this DLL was built for.
 ZhuinEngine* OpenFrom(const std::wstring& dir, Api& api) {
-  HMODULE lib = LoadLibraryW((dir + L"\\zhuin_ffi.dll").c_str());
+  if (dir.empty()) return nullptr;
+  HMODULE lib = LoadLibraryExW((dir + L"\\zhuin_ffi.dll").c_str(), nullptr,
+                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!lib) return nullptr;
-  Api& g = api;  // the loads below fill `api`
+  Api& a = api;  // the loads below fill `api`
   bool ok = true;
-#define ZHUIN_LOAD(name) ok &= Load(lib, #name, g.name##_);
+#define ZHUIN_LOAD(name) ok &= Load(lib, #name, a.name##_);
   ZHUIN_LOAD(zhuin_abi_version)
   ZHUIN_LOAD(zhuin_open)
   ZHUIN_LOAD(zhuin_close)
@@ -160,36 +216,62 @@ ZhuinEngine* OpenFrom(const std::wstring& dir, Api& api) {
   ZHUIN_LOAD(zhuin_session_set_context)
   ZHUIN_LOAD(zhuin_session_reconvert)
 #undef ZHUIN_LOAD
-  Load(lib, "zhuin_session_cursor_word", g.zhuin_session_cursor_word_);  // optional (an older engine lacks it)
-  if (!ok || g.zhuin_abi_version_() != ZHUIN_ABI_VERSION) return nullptr;  // (the library stays loaded)
-  // Model: <dll dir>\model, else the shared <dll dir>\..\model (x64/x86 side by side).
-  std::wstring model = dir + L"\\model";
-  if (GetFileAttributesW((model + L"\\model.bin").c_str()) == INVALID_FILE_ATTRIBUTES) model = dir + L"\\..\\model";
-  const std::string user = ToUtf8(UserDataDir() + L"\\user.tsv");
-  return g.zhuin_open_(ToUtf8(model).c_str(), user.c_str());
+  Load(lib, "zhuin_session_cursor_word", a.zhuin_session_cursor_word_);      // optional
+  Load(lib, "zhuin_session_clear_history", a.zhuin_session_clear_history_);  // optional
+  if (!ok || a.zhuin_abi_version_() != ZHUIN_ABI_VERSION) {
+    FreeLibrary(lib);
+    return nullptr;
+  }
+  std::wstring model;
+  if (!ModelExistsIn(dir, &model)) {
+    FreeLibrary(lib);
+    return nullptr;
+  }
+  const std::wstring udir = UserDataDir();
+  const std::string user = udir.empty() ? std::string() : ToUtf8(udir + L"\\user.tsv");
+  ZhuinEngine* e = a.zhuin_open_(ToUtf8(model).c_str(), user.empty() ? nullptr : user.c_str());
+  if (!e) {
+    FreeLibrary(lib);
+    return nullptr;
+  }
+  return e;
 }
 
 bool HasZlmRerank(const std::wstring& dir) {
-  if (dir.empty()) return false;
-  std::wstring model = dir + L"\\model";
-  if (GetFileAttributesW((model + L"\\model.bin").c_str()) == INVALID_FILE_ATTRIBUTES) model = dir + L"\\..\\model";
+  std::wstring model;
+  if (dir.empty() || !ModelExistsIn(dir, &model)) return false;
   return GetFileAttributesW((model + L"\\rerank\\rerank.zlm").c_str()) != INVALID_FILE_ATTRIBUTES;
 }
 
-// The folder of the IME DLL registered now (after an upgrade: the new version's), "" if unknown.
-std::wstring RegisteredDir() {
-  wchar_t key[128], path[MAX_PATH * 2] = {};
-  wchar_t clsid[64] = {};
-  StringFromGUID2(c_clsidZhuin, clsid, 64);
-  swprintf_s(key, L"CLSID\\%s\\InprocServer32", clsid);
-  DWORD size = sizeof(path);
-  if (RegGetValueW(HKEY_CLASSES_ROOT, key, nullptr, RRF_RT_REG_SZ, nullptr, path, &size) != ERROR_SUCCESS) return {};
-  std::wstring p(path);
-  const size_t slash = p.find_last_of(L'\\');
-  return slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
+// Cached per-dir ZLM check (called with g_call held).
+bool HasZlmRerankCached(const std::wstring& dir) {
+  static std::wstring cachedDir;
+  static bool cachedHas = false;
+  if (dir != cachedDir) {
+    cachedDir = dir;
+    cachedHas = HasZlmRerank(dir);
+  }
+  return cachedHas;
 }
 
-// The folder the running engine came from.
+// The folder of the IME DLL registered in HKLM (after an upgrade: the new version's), "" if unknown/untrusted.
+std::wstring RegisteredDir() {
+  wchar_t key[160], path[MAX_PATH * 2] = {};
+  wchar_t clsid[64] = {};
+  StringFromGUID2(c_clsidZhuin, clsid, 64);
+  swprintf_s(key, L"Software\\Classes\\CLSID\\%s\\InprocServer32", clsid);
+  DWORD size = sizeof(path);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, key, nullptr, RRF_RT_REG_SZ, nullptr, path, &size) != ERROR_SUCCESS) return {};
+  std::wstring p(path);
+  const size_t slash = p.find_last_of(L'\\');
+  if (slash == std::wstring::npos) return {};
+  std::wstring dir = p.substr(0, slash);
+  const std::wstring mine = ModuleDir();
+  if (!SameInstallRoot(mine, dir)) return {};
+  return dir;
+}
+
+// The folder the running engine came from (under g_call).
 std::wstring g_dir;
 
 // Loads the engine. Runs once, on the preload thread or at the first key: the newest installed
@@ -197,17 +279,22 @@ std::wstring g_dir;
 // one next to this DLL.
 void LoadEngine() {
   const std::wstring mine = ModuleDir(), reg = RegisteredDir();
+  Api api;
+  ZhuinEngine* e = nullptr;
+  std::wstring chosenDir = mine;
   if (!reg.empty() && _wcsicmp(reg.c_str(), mine.c_str()) != 0) {
-    Api api;
-    if (ZhuinEngine* e = OpenFrom(reg, api)) {
-      g = api;
-      g_engine = e;
-      g_dir = reg;
-      return;
-    }
+    e = OpenFrom(reg, api);
+    if (e) chosenDir = reg;
   }
-  g_engine = OpenFrom(mine, g);
-  g_dir = mine;
+  if (!e) {
+    api = Api{};
+    e = OpenFrom(mine, api);
+    chosenDir = mine;
+  }
+  std::lock_guard<std::mutex> lock(g_call);
+  g = api;
+  g_engine = e;
+  g_dir = chosenDir;
 }
 
 DWORD WINAPI LoaderThread(LPVOID) {
@@ -235,11 +322,11 @@ void StartLoading(bool background) {
   });
 }
 
-// The engine, once loaded; waits up to `ms` for a load in progress. nullptr if unavailable (yet).
-ZhuinEngine* WaitEngine(DWORD ms) {
+// Waits up to `ms` for initial engine load to finish. Returns true once loading has completed.
+bool WaitEngineReady(DWORD ms) {
   StartLoading(false);
-  if (g_ready && WaitForSingleObject(g_ready, ms) != WAIT_OBJECT_0) return nullptr;
-  return g_engine;
+  if (g_ready && WaitForSingleObject(g_ready, ms) != WAIT_OBJECT_0) return false;
+  return true;
 }
 
 // ---- After an upgrade: the new version's engine, without restarting the program
@@ -250,10 +337,10 @@ ZhuinEngine* WaitEngine(DWORD ms) {
 // background; once no text service of the process is composing, every session is closed and
 // opened again on the new engine (and the old engine closed; its library stays loaded).
 
-std::vector<EngineHost*> g_hosts;    // text services with a session (under g_call)
+std::vector<EngineHost*> g_hosts;     // text services with a session (under g_call)
 std::atomic<bool> g_checking{false};  // a new engine is being opened
-DWORD g_lastCheck = 0;
-std::wstring g_failedDir;            // a folder whose engine could not be used
+ULONGLONG g_lastCheck = 0;            // under g_call
+std::wstring g_failedDir;             // a folder whose engine could not be used (under g_call)
 Api g_next;
 ZhuinEngine* g_nextEngine = nullptr;  // opened, waiting for an idle moment (under g_call)
 std::wstring g_nextDir;
@@ -265,6 +352,7 @@ DWORD WINAPI UpgradeThread(LPVOID p) {
   {
     std::lock_guard<std::mutex> lock(g_call);
     if (e) {
+      if (g_nextEngine) g_next.zhuin_close_(g_nextEngine);
       g_next = api;
       g_nextEngine = e;
       g_nextDir = *dir;
@@ -272,7 +360,7 @@ DWORD WINAPI UpgradeThread(LPVOID p) {
       g_failedDir = *dir;
     }
   }
-  g_checking = false;
+  g_checking.store(false);
   return 0;
 }
 
@@ -298,24 +386,37 @@ bool EngineHost::SwapEngineIfIdle() {
 }
 
 void EngineHost::CheckUpgrade() {
-  if (!g_engine && !g_nextEngine) return;  // not loaded yet: loading takes the newest version
+  std::wstring curDir, failedDir;
   {
     std::lock_guard<std::mutex> lock(g_call);
+    if (!g_engine && !g_nextEngine) return;  // not loaded yet: loading takes the newest version
     if (g_nextEngine) {
       SwapEngineIfIdle();
       return;
     }
+    const ULONGLONG now = GetTickCount64();
+    if (g_checking.load() || now - g_lastCheck < 2000) return;
+    g_lastCheck = now;
+    curDir = g_dir;
+    failedDir = g_failedDir;
   }
-  const DWORD now = GetTickCount();
-  if (g_checking || now - g_lastCheck < 2000) return;
-  g_lastCheck = now;
   const std::wstring dir = RegisteredDir();
-  if (dir.empty() || _wcsicmp(dir.c_str(), g_dir.c_str()) == 0 || _wcsicmp(dir.c_str(), g_failedDir.c_str()) == 0) return;
+  if (dir.empty() || _wcsicmp(dir.c_str(), curDir.c_str()) == 0 || _wcsicmp(dir.c_str(), failedDir.c_str()) == 0) return;
   if (GetFileAttributesW((dir + L"\\zhuin_ffi.dll").c_str()) == INVALID_FILE_ATTRIBUTES) return;
-  g_checking = true;
-  HANDLE t = CreateThread(nullptr, 0, UpgradeThread, new std::wstring(dir), 0, nullptr);
-  if (t) CloseHandle(t);
-  else g_checking = false;
+  if (!ModelExistsIn(dir)) return;  // installer still laying down model.bin: try again later without blacklisting
+  if (g_checking.exchange(true)) return;
+  auto* arg = new (std::nothrow) std::wstring(dir);
+  if (!arg) {
+    g_checking.store(false);
+    return;
+  }
+  HANDLE t = CreateThread(nullptr, 0, UpgradeThread, arg, 0, nullptr);
+  if (t) {
+    CloseHandle(t);
+  } else {
+    delete arg;
+    g_checking.store(false);
+  }
 }
 
 EngineHost::~EngineHost() {
@@ -323,38 +424,44 @@ EngineHost::~EngineHost() {
   std::lock_guard<std::mutex> lock(g_call);
   g_hosts.erase(std::remove(g_hosts.begin(), g_hosts.end(), this), g_hosts.end());
   if (session_) g.zhuin_session_free_(session_);
+  session_ = nullptr;
 }
 
 void EngineHost::Preload() { StartLoading(true); }
 
 bool EngineHost::Ensure() {
-  if (session_) return true;
-  // A key press: wait for the engine (usually loaded in the background long ago), but not
-  // forever: until it is there, keys pass through as on a plain keyboard.
-  ZhuinEngine* engine = WaitEngine(10000);
-  if (!engine) return false;
-  if (tried_) return false;
-  tried_ = true;
   {
     std::lock_guard<std::mutex> lock(g_call);
-    (void)engine;
-    session_ = g_engine ? g.zhuin_session_new_(g_engine) : nullptr;  // the current engine (it may have been upgraded)
-    if (!session_) return false;
-    g_hosts.push_back(this);
-    g.zhuin_session_set_full_width_(session_, fullWidth_ ? 1 : 0);
+    if (session_) return true;
+    if (tried_) return false;
   }
-  ApplySettings(LoadSettings());
+  // A key press: wait for the engine (usually loaded quickly), but not forever: until it is
+  // there, keys pass through as on a plain keyboard.
+  if (!WaitEngineReady(2500)) return false;
+  const ZhuinSettings s = LoadSettings();
+  std::lock_guard<std::mutex> lock(g_call);
+  if (session_) return true;
+  if (!g_engine || tried_) return false;
+  tried_ = true;
+  session_ = g.zhuin_session_new_(g_engine);
+  if (!session_) return false;
+  g_hosts.push_back(this);
+  g.zhuin_session_set_full_width_(session_, fullWidth_ ? 1 : 0);
+  ApplySettingsLocked(s);
   return true;
 }
 
 // Learning is a setting of the shared engine, but a private field is one thread's: set it for
 // this text service before each call that may learn. Call with g_call held.
-void EngineHost::Sync() { g.zhuin_set_learning_(g_engine, learn_ && !private_ ? 1 : 0); }
+void EngineHost::Sync() {
+  if (g_engine && g.zhuin_set_learning_) {
+    g.zhuin_set_learning_(g_engine, (learn_ && !private_ && !InAppContainer()) ? 1 : 0);
+  }
+}
 
-void EngineHost::ApplySettings(const ZhuinSettings& s) {
+void EngineHost::ApplySettingsLocked(const ZhuinSettings& s) {
   learn_ = s.learn;
-  if (!session_) return;
-  std::lock_guard<std::mutex> lock(g_call);
+  if (!session_ || !g_engine) return;
   g.zhuin_session_set_options_(session_, ToUtf8(s.selectKeys).c_str(), static_cast<uint32_t>(s.perPage),
                                s.commitOnPunct ? 1 : 0, s.chinesePunct ? 1 : 0);
   Sync();
@@ -369,7 +476,7 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_session_set_option_(session_, "tai", s.tai ? 1 : 0);
   // ZLM1 (~10 MB mmap, < 1 MB private) runs everywhere including sandboxed AppContainer apps.
   // Legacy ONNX GPT2 (~500 MB private per process) is skipped inside AppContainer.
-  g.zhuin_session_set_option_(session_, "rerank", s.rerank && (HasZlmRerank(g_dir) || !InAppContainer()) ? 1 : 0);
+  g.zhuin_session_set_option_(session_, "rerank", s.rerank && (HasZlmRerankCached(g_dir) || !InAppContainer()) ? 1 : 0);
   // Sandboxed programs (Start search) cannot write user_words.tsv.
   g.zhuin_session_set_option_(session_, "select_to_word", s.selectToWord && !InAppContainer() ? 1 : 0);
   g.zhuin_session_set_option_(session_, "simplified", s.simplified ? 1 : 0);
@@ -382,38 +489,46 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
   g.zhuin_session_set_option_(session_, "half_width_full_punct", s.halfWidthFullPunct ? 1 : 0);
 }
 
+void EngineHost::ApplySettings(const ZhuinSettings& s) {
+  std::lock_guard<std::mutex> lock(g_call);
+  ApplySettingsLocked(s);
+}
+
 // The engine-wide reloads below are asked for by every text service that notices the change;
 // doing them again is harmless.
 void EngineHost::ReloadQuickText() {
-  if (!session_) return;
   std::lock_guard<std::mutex> lock(g_call);
+  if (!session_) return;
   g.zhuin_session_reload_quick_text_(session_);
 }
 
 void EngineHost::ReloadLearning() {
-  if (!session_) return;
   std::lock_guard<std::mutex> lock(g_call);
+  if (!session_ || !g_engine) return;
   g.zhuin_reload_learning_(g_engine);
 }
 
-void EngineHost::SetPrivate(bool on) { private_ = on; }
+void EngineHost::SetPrivate(bool on) {
+  std::lock_guard<std::mutex> lock(g_call);
+  private_ = on;
+}
 
 void EngineHost::SetFullWidth(bool on) {
+  std::lock_guard<std::mutex> lock(g_call);
   fullWidth_ = on;
   if (!session_) return;
-  std::lock_guard<std::mutex> lock(g_call);
   g.zhuin_session_set_full_width_(session_, on ? 1 : 0);
 }
 
 bool EngineHost::ReloadUserWords() {
-  if (!session_) return false;
   std::lock_guard<std::mutex> lock(g_call);
+  if (!session_ || !g_engine) return false;
   return g.zhuin_reload_user_words_(g_engine) >= 0;
 }
 
 void EngineHost::ResetLearning(bool picks, bool sentences) {
-  if (!session_) return;
   std::lock_guard<std::mutex> lock(g_call);
+  if (!session_ || !g_engine) return;
   g.zhuin_reset_learning_(g_engine, picks ? 1 : 0, sentences ? 1 : 0);
 }
 
@@ -421,126 +536,136 @@ void EngineHost::ResetLearning(bool picks, bool sentences) {
 bool EngineHost::WouldHandle(unsigned key, bool shift) {
   if (!Ensure()) return false;
   LOCKED;
+  if (!session_) return false;
   return g.zhuin_session_would_handle_(session_, key, shift ? 1 : 0) != 0;
 }
 bool EngineHost::Key(unsigned key, bool shift) {
   if (!Ensure()) return false;
   LOCKED;
+  if (!session_) return false;
   Sync();
   return g.zhuin_session_key_(session_, key, shift ? 1 : 0) != 0;
 }
 bool EngineHost::WouldHandleCtrl(unsigned key, bool shift) {
   if (!Ensure()) return false;
   LOCKED;
+  if (!session_) return false;
   return g.zhuin_session_would_handle_ctrl_(session_, key, shift ? 1 : 0) != 0;
 }
 bool EngineHost::CtrlKey(unsigned key, bool shift) {
   if (!Ensure()) return false;
   LOCKED;
+  if (!session_) return false;
   Sync();
   return g.zhuin_session_ctrl_key_(session_, key, shift ? 1 : 0) != 0;
 }
 bool EngineHost::SelectRow(unsigned row) {
-  if (!session_) return false;
   LOCKED;
+  if (!session_) return false;
   Sync();
   return g.zhuin_session_select_row_(session_, row) != 0;
 }
 bool EngineHost::TurnPage(int delta) {
-  if (!session_) return false;
   LOCKED;
+  if (!session_) return false;
   return g.zhuin_session_turn_page_(session_, delta) != 0;
 }
 bool EngineHost::CandidateMenu(unsigned row) {
-  if (!session_) return false;
   LOCKED;
+  if (!session_) return false;
   Sync();
   return g.zhuin_session_candidate_menu_(session_, row) != 0;
 }
 bool EngineHost::ToggleGrid() {
-  if (!session_) return false;
   LOCKED;
+  if (!session_) return false;
   return g.zhuin_session_toggle_grid_(session_) != 0;
 }
 std::wstring EngineHost::Clipboard() {
-  if (!session_) return {};
   LOCKED;
+  if (!session_) return {};
   return FromUtf8(g.zhuin_session_clipboard_(session_));
 }
 void EngineHost::SetContext(const std::wstring& before) {
-  if (!session_) return;
   LOCKED;
+  if (!session_) return;
   g.zhuin_session_set_context_(session_, ToUtf8(before).c_str());
 }
 bool EngineHost::Reconvert(const std::wstring& text) {
   if (!Ensure()) return false;
   LOCKED;
+  if (!session_) return false;
   return g.zhuin_session_reconvert_(session_, ToUtf8(text).c_str()) != 0;
 }
 void EngineHost::Flush() {
-  if (!session_) return;
   LOCKED;
+  if (!session_) return;
   Sync();
   g.zhuin_session_flush_(session_);
 }
 void EngineHost::Reset() {
-  if (!session_) return;
   LOCKED;
+  if (!session_) return;
   g.zhuin_session_reset_(session_);
+}
+void EngineHost::ClearHistory() {
+  LOCKED;
+  if (!session_ || !g.zhuin_session_clear_history_) return;
+  g.zhuin_session_clear_history_(session_);
 }
 std::wstring EngineHost::TakeCommit(int* caretMove) {
   if (caretMove) *caretMove = 0;
-  if (!session_) return {};
   LOCKED;
+  if (!session_) return {};
   std::wstring text = FromUtf8(g.zhuin_session_commit_(session_));
   int move = g.zhuin_session_caret_move_(session_);
   if (caretMove) *caretMove = move;
   return text;
 }
 std::pair<unsigned, unsigned> EngineHost::Selection() {
-  if (!session_) return {0, 0};
   LOCKED;
+  if (!session_) return {0, 0};
   uint32_t a = 0, b = 0;
   if (!g.zhuin_session_selection_(session_, &a, &b)) return {0, 0};
   return {a, b};
 }
 std::pair<unsigned, unsigned> EngineHost::CursorWord() {
-  if (!session_) return {0, 0};
   LOCKED;
+  if (!session_) return {0, 0};
   uint32_t a = 0, b = 0;
   if (!g.zhuin_session_cursor_word_ || !g.zhuin_session_cursor_word_(session_, &a, &b)) return {0, 0};
   return {a, b};
 }
 std::wstring EngineHost::Notice() {
-  if (!session_) return {};
   LOCKED;
+  if (!session_) return {};
   return FromUtf8(g.zhuin_session_notice_(session_));
 }
 bool EngineHost::Composing() {
-  if (!session_) return false;
   LOCKED;
+  if (!session_) return false;
   return g.zhuin_session_composing_(session_) != 0;
 }
 std::wstring EngineHost::Preedit() {
-  if (!session_) return {};
   LOCKED;
+  if (!session_) return {};
   return FromUtf8(g.zhuin_session_preedit_(session_));
 }
 unsigned EngineHost::Cursor() {
-  if (!session_) return 0;
   LOCKED;
+  if (!session_) return 0;
   return g.zhuin_session_cursor_(session_);
 }
 bool EngineHost::Choosing() {
-  if (!session_) return false;
   LOCKED;
+  if (!session_) return false;
   return g.zhuin_session_choosing_(session_) != 0;
 }
 
 EngineHost::Page EngineHost::GetPage() {
   Page p;
-  if (!session_) return p;
   LOCKED;
+  if (!session_) return p;
   unsigned n = g.zhuin_session_candidate_count_(session_);
   for (unsigned i = 0; i < n; ++i) {
     p.rows.emplace_back(FromUtf8(g.zhuin_session_candidate_label_(session_, i)),

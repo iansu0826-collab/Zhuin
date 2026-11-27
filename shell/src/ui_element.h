@@ -32,7 +32,7 @@ class CandidateUIElement : public ZCandidateListUIElementBehavior {
     std::function<void(int)> pick;   // Finalize: the program picked this row
     std::function<void()> abort;     // Abort: the program closed the list
   };
-  CandidateUIElement() = default;
+  CandidateUIElement();
 
   // IUnknown
   STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;

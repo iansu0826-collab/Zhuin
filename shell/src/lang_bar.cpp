@@ -44,7 +44,9 @@ struct Entry {
 };
 std::vector<Entry> Entries(ModeController* o) {
   std::vector<Entry> out;
+  const bool allowExternal = o->AllowExternalApps();
   for (const MenuEntry& m : kMenu) {
+    if (!allowExternal && (m.id == kMenuUserWords || m.id == kMenuSettings)) continue;
     if (!m.text) {
       out.push_back({0, L"", false});
       continue;
@@ -54,22 +56,8 @@ std::vector<Entry> Entries(ModeController* o) {
                          (m.id == kMenuSimplified && o->IsSimplified());
     out.push_back({m.id, m.text, checked});
   }
+  while (!out.empty() && out.back().text.empty()) out.pop_back();
   return out;
-}
-
-// Hidden window that owns the popup menu (TrackPopupMenu needs a window on this thread).
-HWND MenuOwner() {
-  static HWND hwnd = nullptr;
-  if (hwnd && IsWindow(hwnd)) return hwnd;
-  WNDCLASSEXW wc = {};
-  wc.cbSize = sizeof(wc);
-  wc.lpfnWndProc = DefWindowProcW;
-  wc.hInstance = g_hInst;
-  wc.lpszClassName = L"ZhuinMenuOwner";
-  RegisterClassExW(&wc);  // fails harmlessly if already registered
-  hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, g_hInst,
-                         nullptr);
-  return hwnd;
 }
 
 // The taskbar icon: the mode's character in the taskbar's text colour on a transparent
@@ -152,7 +140,9 @@ HICON MakeIcon(const wchar_t* ch, bool chinese, bool fullWidth, bool simplified)
   SelectObject(dc, old);
   DeleteDC(dc);
 
-  HBITMAP mask = CreateBitmap(cx, cy, 1, 1, nullptr);  // unused with an alpha channel, but required
+  const size_t maskRowBytes = static_cast<size_t>((cx + 15) / 16) * 2;
+  std::vector<BYTE> maskBits(maskRowBytes * static_cast<size_t>(std::max(1, cy)), 0);
+  HBITMAP mask = CreateBitmap(cx, cy, 1, 1, maskBits.data());  // unused with an alpha channel, but required
   ICONINFO ii = {};
   ii.fIcon = TRUE;
   ii.hbmMask = mask;
@@ -171,7 +161,22 @@ LangBarButton::LangBarButton(ModeController* owner) : owner_(owner) { Interlocke
 
 LangBarButton::~LangBarButton() {
   if (sink_) sink_->Release();
+  if (menuOwner_ && IsWindow(menuOwner_)) DestroyWindow(menuOwner_);
+  menuOwner_ = nullptr;
   InterlockedDecrement(&g_dllRefCount);
+}
+
+HWND LangBarButton::EnsureMenuOwner() {
+  if (menuOwner_ && IsWindow(menuOwner_)) return menuOwner_;
+  WNDCLASSEXW wc = {};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = DefWindowProcW;
+  wc.hInstance = g_hInst;
+  wc.lpszClassName = L"ZhuinMenuOwner";
+  RegisterClassExW(&wc);  // fails harmlessly if already registered
+  menuOwner_ = CreateWindowExW(WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr,
+                               g_hInst, nullptr);
+  return menuOwner_;
 }
 
 void LangBarButton::Detach() { owner_ = nullptr; }
@@ -257,7 +262,11 @@ void LangBarButton::ShowContextMenu(POINT pt) {
     }
     AppendMenuW(menu, MF_STRING | (m.checked ? MF_CHECKED : 0), m.id, m.text.c_str());
   }
-  HWND owner = MenuOwner();
+  HWND owner = EnsureMenuOwner();
+  if (!owner) {
+    DestroyMenu(menu);
+    return;
+  }
   SetForegroundWindow(owner);  // so the menu closes when the user clicks elsewhere
   UINT cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
                                                 pt.x, pt.y, owner, nullptr));

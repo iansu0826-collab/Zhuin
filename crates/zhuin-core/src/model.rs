@@ -26,29 +26,31 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-fn lexicon_bytes(lex: &Lexicon) -> Vec<u8> {
+fn lexicon_bytes(lex: &Lexicon) -> io::Result<Vec<u8>> {
     let mut b = Vec::new();
     b.extend_from_slice(&(lex.num_words() as u32).to_le_bytes());
     for i in 0..lex.num_words() {
         let s = lex.word_str(i as u32).as_bytes();
-        b.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        let len = u32::try_from(s.len()).map_err(|_| bad("word string too long"))?;
+        b.extend_from_slice(&len.to_le_bytes());
         b.extend_from_slice(s);
     }
     b.extend_from_slice(&(lex.num_entries() as u32).to_le_bytes());
     for e in lex.real_entries() {
+        let n_syl = u8::try_from(e.reading.len()).map_err(|_| bad("reading exceeds 255 syllables"))?;
         b.extend_from_slice(&e.word.to_le_bytes());
         b.extend_from_slice(&e.count.to_le_bytes());
-        b.push(e.reading.len() as u8);
+        b.push(n_syl);
         for s in &e.reading {
             b.extend_from_slice(&s.raw().to_le_bytes());
         }
     }
-    b
+    Ok(b)
 }
 
 /// Write a model file. Only the stored LM is written (not user overlay).
 pub fn write_bin<W: Write>(lex: &Lexicon, lm: &Lm, mut w: W) -> io::Result<()> {
-    let lb = lexicon_bytes(lex);
+    let lb = lexicon_bytes(lex)?;
     w.write_all(MAGIC)?;
     w.write_all(&(lb.len() as u64).to_le_bytes())?;
     w.write_all(&lb)?;
@@ -70,8 +72,12 @@ fn f64_<R: Read>(r: &mut R) -> io::Result<f64> {
 
 fn read_lexicon(mut r: &[u8]) -> io::Result<Lexicon> {
     let mut lex = Lexicon::new();
-    let n = u32_(&mut r)?;
-    let mut strings = Vec::with_capacity(n as usize);
+    let n = u32_(&mut r)? as usize;
+    // Each serialized string needs at least 4 bytes for its length prefix.
+    if n > r.len() / 4 {
+        return Err(bad("truncated lexicon string count"));
+    }
+    let mut strings = Vec::with_capacity(n);
     for i in 0..n {
         let len = u32_(&mut r)? as usize;
         if len > r.len() {
@@ -80,22 +86,35 @@ fn read_lexicon(mut r: &[u8]) -> io::Result<Lexicon> {
         let (head, tail) = r.split_at(len);
         r = tail;
         let s = std::str::from_utf8(head).map_err(|_| bad("bad utf8"))?;
-        if lex.intern(s) != i {
+        if lex.intern(s) as usize != i {
             return Err(bad("duplicate string in model"));
         }
         strings.push(s.to_string());
     }
-    let n = u32_(&mut r)?;
+    let n = u32_(&mut r)? as usize;
+    // Each entry needs at least 4 (word) + 8 (count) + 1 (n_syl) = 13 bytes.
+    if n > r.len() / 13 {
+        return Err(bad("truncated lexicon entry count"));
+    }
     for _ in 0..n {
         let word = u32_(&mut r)? as usize;
         let count = f64_(&mut r)?;
+        if !count.is_finite() || count <= 0.0 {
+            return Err(bad("invalid entry count"));
+        }
         let mut l = [0u8; 1];
         r.read_exact(&mut l)?;
-        let mut reading = Vec::with_capacity(l[0] as usize);
-        for _ in 0..l[0] {
+        let n_syl = l[0] as usize;
+        if n_syl * 2 > r.len() {
+            return Err(bad("truncated entry reading"));
+        }
+        let mut reading = Vec::with_capacity(n_syl);
+        for _ in 0..n_syl {
             let mut b = [0; 2];
             r.read_exact(&mut b)?;
-            reading.push(Syllable::from_raw(u16::from_le_bytes(b)));
+            let syl = Syllable::try_from_raw(u16::from_le_bytes(b))
+                .ok_or_else(|| bad("invalid syllable in model"))?;
+            reading.push(syl);
         }
         let w = strings.get(word).ok_or_else(|| bad("bad word id"))?;
         lex.add(w, reading, count);
@@ -110,13 +129,15 @@ fn open_backing(backing: Backing) -> io::Result<(Lexicon, Lm)> {
     if all.len() < 12 || &all[0..4] != MAGIC {
         return Err(bad("not a zhuin model.bin (rebuild with `zhuin train`)"));
     }
-    let lex_len = u64::from_le_bytes(all[4..12].try_into().unwrap()) as usize;
-    let lex_end = 12 + lex_len;
+    let lex_len_u64 = u64::from_le_bytes(all[4..12].try_into().unwrap());
+    let lex_len = usize::try_from(lex_len_u64).map_err(|_| bad("lexicon too large"))?;
+    let lex_end = 12usize.checked_add(lex_len).ok_or_else(|| bad("lexicon length overflow"))?;
     if lex_end > all.len() {
         return Err(bad("truncated model"));
     }
     let lex = read_lexicon(&all[12..lex_end])?;
-    let start = lex_end + (8 - lex_end % 8) % 8;
+    let pad = (8 - lex_end % 8) % 8;
+    let start = lex_end.checked_add(pad).ok_or_else(|| bad("model offset overflow"))?;
     let len = all.len().saturating_sub(start);
     let lm = Lm::open(backing.clone(), start, len)?;
     Ok((lex, lm))

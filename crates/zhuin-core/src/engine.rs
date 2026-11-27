@@ -74,6 +74,11 @@ impl Context {
     pub fn pair(&self) -> (u32, u32) {
         (self.u, self.v)
     }
+
+    /// Preceding neural context string (up to 64 chars).
+    pub fn neural(&self) -> &str {
+        &self.neural
+    }
     /// Preceding paragraph text (up to [`NEURAL_CONTEXT_CHARS`] chars) for neural conditioning.
     pub fn neural_prefix(&self) -> &str {
         &self.neural
@@ -133,7 +138,7 @@ pub const TYPO_PENALTY_INVALID: f64 = -2.0;
 /// typed by a key next to the one for `v` that types the same part.
 fn neighbour_parts(slot: usize, v: u8) -> Vec<u8> {
     use crate::bopomofo::{FINALS, INITIALS, MEDIALS};
-    use crate::keyboard::{adjacent_keys, dachen_key};
+    use crate::keyboard::{adjacent_keys_slice, dachen_key};
     let table: &[char] = match slot {
         0 => &INITIALS,
         1 => &MEDIALS,
@@ -142,9 +147,9 @@ fn neighbour_parts(slot: usize, v: u8) -> Vec<u8> {
     let Some(&sym) = (v as usize).checked_sub(1).and_then(|i| table.get(i)) else { return Vec::new() };
     const KEYS: &str = "1qaz2wsxedcrfv5tgbyhnujm8ik,9ol.0p;/-";
     let Some(key) = KEYS.chars().find(|&k| dachen_key(k) == Some(sym)) else { return Vec::new() };
-    adjacent_keys(key)
-        .into_iter()
-        .filter_map(|k| dachen_key(k))
+    adjacent_keys_slice(key)
+        .iter()
+        .filter_map(|&k| dachen_key(k))
         .filter_map(|b| table.iter().position(|&x| x == b))
         .map(|i| i as u8 + 1)
         .collect()
@@ -245,8 +250,26 @@ pub fn bopomofo_to_stream_tokens(s: &str) -> Vec<StreamToken> {
                 }
             }
             Some(BopomofoSym::Space) => {
-                if let Some(last) = out.last_mut().filter(|tok| tok.suffix_tone == 0 && tok.prefix_tone == 0) {
-                    last.suffix_tone = 1;
+                if let Some(last_idx) = out.len().checked_sub(1) {
+                    if out[last_idx].suffix_tone == 0 {
+                        // Check if this syllable was started with a prefix light tone (`˙`).
+                        let mut has_prefix_light = out[last_idx].prefix_tone == 5;
+                        let mut cur_slot = out[last_idx].slot;
+                        let mut j = last_idx;
+                        while !has_prefix_light && j > 0 && last_idx - j < 2 {
+                            let prev = out[j - 1];
+                            if prev.suffix_tone != 0 || prev.slot >= cur_slot {
+                                break;
+                            }
+                            if prev.prefix_tone == 5 {
+                                has_prefix_light = true;
+                                break;
+                            }
+                            cur_slot = prev.slot;
+                            j -= 1;
+                        }
+                        out[last_idx].suffix_tone = if has_prefix_light { 5 } else { 1 };
+                    }
                 }
             }
             None => {}
@@ -389,6 +412,8 @@ const MAX_USER_SPANS: usize = 6;
 pub const MAX_USER_TRIGRAMS: usize = 30_000;
 /// Most picked candidates remembered.
 pub const MAX_PICKS: usize = 20_000;
+/// Most multi-character last-chosen words remembered.
+pub const MAX_LAST_WORDS: usize = 10_000;
 /// Most mixed Chinese-English preferences / personal English words remembered (F1).
 pub const MAX_MIXED_PREFS: usize = 5_000;
 /// Bonus (ln) for a measure word right after a number.
@@ -414,6 +439,9 @@ pub struct Engine {
     /// Lexicon entries (word + reading) the user defined in user_words.tsv: they get
     /// [`USER_WORD_BONUS`] and no penalty for an uncommon reading.
     user_entries: HashSet<u32>,
+    /// Lexicon entry ids physically created by `add_user_word` (not in the base dictionary),
+    /// so custom readings added to existing words can also be cleanly hidden upon removal.
+    user_added_entries: HashSet<u32>,
     /// Entries of built-in words the trained lexicon lacked (see [`Engine::add_builtin_words`]).
     builtin_entries: HashSet<u32>,
     /// Readings of user-only words that were removed or changed in user_words.tsv: the lexicon
@@ -425,10 +453,11 @@ pub struct Engine {
     /// Last character the user chose for a single syllable (keyed by the syllable as typed).
     last_choice: HashMap<u16, String>,
     unsaved_last_choice: Vec<(u16, String)>,
-    /// Words of two or more characters the user chose from the list, by their toneless reading:
-    /// the latest choice for a reading is used wherever that reading is typed (like a user word,
-    /// see [`Engine::convert_in_context`]).
+    /// Words of two or more characters the user chose from the list, keyed by toned reading
+    /// (in toned mode) or toneless reading (in toneless mode / legacy files).
     last_words: HashMap<Vec<u16>, String>,
+    /// Reference-counted set of texts present in `last_words` for O(1) rerank lookup.
+    last_word_text_counts: HashMap<String, u32>,
     unsaved_last_words: Vec<(Vec<u16>, String)>,
     /// User mixed-input preferences and personal English words (F1), keyed by lowercase ASCII:
     /// `true` = prefer English / known personal English word, `false` = prefer Chinese.
@@ -451,6 +480,9 @@ pub struct Engine {
     /// Built-in words (internet / game terms): the neural model often does not know them, so the
     /// reranker never replaces one of them (nor a user word) that the n-gram result contains.
     rerank_keep: HashSet<String>,
+    /// Monotonic counter incremented on any state mutation (learning, user words, picks, etc.)
+    /// so `Session` can safely cache decoded runs across cursor moves and menu navigation.
+    mutation_gen: u64,
 }
 
 impl Engine {
@@ -479,6 +511,7 @@ impl Engine {
             picks: HashMap::new(),
             user_word_texts: HashSet::new(),
             user_entries: HashSet::new(),
+            user_added_entries: HashSet::new(),
             builtin_entries: HashSet::new(),
             hidden_entries: HashSet::new(),
             user_chars: HashMap::new(),
@@ -488,6 +521,7 @@ impl Engine {
             last_choice: HashMap::new(),
             unsaved_last_choice: Vec::new(),
             last_words: HashMap::new(),
+            last_word_text_counts: HashMap::new(),
             unsaved_last_words: Vec::new(),
             mixed_prefs: HashMap::new(),
             unsaved_mixed_prefs: Vec::new(),
@@ -499,7 +533,18 @@ impl Engine {
             rerank: Default::default(),
             use_rerank: false,
             rerank_keep: HashSet::new(),
+            mutation_gen: 0,
         }
+    }
+
+    /// Monotonic counter incremented whenever user words, learning, picks, or choices change.
+    pub fn mutation_gen(&self) -> u64 {
+        self.mutation_gen
+    }
+
+    #[inline]
+    fn bump_gen(&mut self) {
+        self.mutation_gen = self.mutation_gen.wrapping_add(1);
     }
 
     /// Minimum per-syllable log-probability gain required to collapse a suspected duplicate
@@ -519,7 +564,7 @@ impl Engine {
         match self.rerank.get().filter(|_| self.use_rerank) {
             Some(r) if input.len() >= 2 => {
                 let mut out = self.convert_in_context(input, r.nbest, pins, after_number, ctx);
-                self.rerank_candidates_in_context(&mut out, &ctx.neural);
+                self.rerank_candidates_in_context_for_input(&mut out, &ctx.neural, Some(input));
                 out.into_iter().next()
             }
             _ => self.convert_in_context(input, 1, pins, after_number, ctx).into_iter().next(),
@@ -594,14 +639,27 @@ impl Engine {
 
     /// Like [`Engine::rerank_candidates`], conditioned on up to 64 characters of preceding text.
     pub fn rerank_candidates_in_context(&self, cands: &mut Vec<Candidate>, prefix: &str) {
+        self.rerank_candidates_in_context_for_input(cands, prefix, None);
+    }
+
+    fn rerank_candidates_in_context_for_input(&self, cands: &mut Vec<Candidate>, prefix: &str, input: Option<&[Syllable]>) {
         let Some(r) = self.rerank.get() else { return };
         if cands.len() < 2 {
             return;
         }
+        let check_last = self.learning && self.use_last_words;
         let keep: Vec<(usize, usize, String)> = cands[0]
             .segments
             .iter()
-            .filter(|g| self.rerank_keep.contains(&g.text) || self.user_word_texts.contains(&g.text) || self.last_words.values().any(|w| *w == g.text))
+            .filter(|g| {
+                self.rerank_keep.contains(&g.text)
+                    || self.user_word_texts.contains(&g.text)
+                    || (check_last
+                        && match input {
+                            Some(inp) if g.end <= inp.len() => self.last_word(&inp[g.start..g.end]) == Some(g.text.as_str()),
+                            _ => self.last_word_text_counts.contains_key(&g.text),
+                        })
+            })
             .map(|g| (g.start, g.end, g.text.clone()))
             .collect();
         // A typo read into a real syllable (ㄌㄧˇ as ㄋㄧˇ) is the n-gram model's call: the reranker
@@ -642,22 +700,37 @@ impl Engine {
         } else {
             self.opts.prior_gamma
         });
-        let mut nodes = Vec::new();
+        let mut nodes: Vec<Node> = Vec::new();
         for s in 0..n {
+            // Deduplicate identical (end, word) keeping the highest emit score so alias/fuzzy/typo
+            // duplicates do not crowd out distinct candidates in the beam.
+            let mut best_for: HashMap<(usize, u32), usize> = HashMap::new();
             for (len, eid, penalty, typo) in self.matches_at_ex(input, s) {
                 let e = self.lex.entry(eid);
                 if !self.hidden.contains(&e.word) {
                     let (prior, chain) = self.user_prior_chain(eid, e.word);
-                    nodes.push(Node {
-                        start: s,
-                        end: s + len,
-                        word: e.word,
-                        emit: e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading),
-                        text: None,
-                        custom: false,
-                        chain,
-                        typo,
-                    });
+                    let emit = e.lp_reading + penalty + gamma * prior + self.user_adjust(eid, e.lp_reading);
+                    let end = s + len;
+                    if let Some(&idx) = best_for.get(&(end, e.word)) {
+                        if emit > nodes[idx].emit {
+                            nodes[idx].emit = emit;
+                            nodes[idx].chain = chain;
+                            nodes[idx].typo = typo;
+                        }
+                    } else {
+                        let idx = nodes.len();
+                        best_for.insert((end, e.word), idx);
+                        nodes.push(Node {
+                            start: s,
+                            end,
+                            word: e.word,
+                            emit,
+                            text: None,
+                            custom: false,
+                            chain,
+                            typo,
+                        });
+                    }
                 }
             }
             // Fallback so every input converts, even unknown syllables.
@@ -805,36 +878,35 @@ impl Engine {
     /// left to right; at most a few.
     fn user_spans(&self, input: &[Syllable]) -> Vec<(usize, usize, String, bool)> {
         let mut out = Vec::new();
+        let want_learned = self.learning && self.use_last_words && !self.last_words.is_empty();
+        let mut learned = Vec::new();
         for s in 0..input.len() {
             for (len, eid, penalty) in self.matches_at(input, s) {
+                if penalty != 0.0 {
+                    continue;
+                }
                 let e = self.lex.entry(eid);
-                if penalty == 0.0 && self.user_entries.contains(&e.source(eid)) && !self.hidden.contains(&e.word) {
+                if self.hidden.contains(&e.word) {
+                    continue;
+                }
+                if self.user_entries.contains(&e.source(eid)) {
                     out.push((s, s + len, self.lex.word_str(e.word).to_string(), false));
+                } else if want_learned && len >= 2 {
+                    let text = self.lex.word_str(e.word);
+                    if self.last_word(&input[s..s + len]) == Some(text) {
+                        let span = (s, s + len, text.to_string(), true);
+                        if !learned.contains(&span) {
+                            learned.push(span);
+                        }
+                    }
                 }
             }
         }
         out.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
         out.dedup();
         out.truncate(MAX_USER_SPANS);
-        // Then words the user chose from the list before (the latest choice for a reading).
-        if self.learning && self.use_last_words && !self.last_words.is_empty() {
-            let mut learned = Vec::new();
-            for s in 0..input.len() {
-                for (len, eid, penalty) in self.matches_at(input, s) {
-                    if len < 2 || penalty != 0.0 {
-                        continue;
-                    }
-                    let key: Vec<u16> = input[s..s + len].iter().map(|x| x.toneless().raw()).collect();
-                    let e = self.lex.entry(eid);
-                    let text = self.lex.word_str(e.word);
-                    if self.last_words.get(&key).is_some_and(|t| t == text) && !self.hidden.contains(&e.word) {
-                        let span = (s, s + len, text.to_string(), true);
-                        if !out.iter().any(|o| o.0 == span.0 && o.1 == span.1 && o.2 == span.2) && !learned.contains(&span) {
-                            learned.push(span);
-                        }
-                    }
-                }
-            }
+        if !learned.is_empty() {
+            learned.retain(|span| !out.iter().any(|o| o.0 == span.0 && o.1 == span.1 && o.2 == span.2));
             learned.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
             learned.truncate(MAX_USER_SPANS);
             out.extend(learned);
@@ -895,7 +967,8 @@ impl Engine {
             for (ps, pe, pt) in pins {
                 let have = nodes.iter().any(|nd| nd.start == *ps && nd.end == *pe);
                 if !have && *pe <= n && ps < pe {
-                    nodes.push(Node { start: *ps, end: *pe, word: UNK, emit: 0.0, text: Some(pt.clone()), custom: true, chain: None, typo: false });
+                    let wid = self.lex.word_id(pt).unwrap_or(UNK);
+                    nodes.push(Node { start: *ps, end: *pe, word: wid, emit: 0.0, text: Some(pt.clone()), custom: true, chain: None, typo: false });
                 }
             }
         }
@@ -1174,7 +1247,7 @@ impl Engine {
             }
             keys = next;
             for (key, cost, _, real_typo) in &keys {
-                for eid in self.lex.lookup(key) {
+                for &eid in self.lex.lookup_cow(key).iter() {
                     if self.hidden_entries.contains(&self.lex.entry(eid).source(eid)) {
                         continue;
                     }
@@ -1239,7 +1312,7 @@ impl Engine {
     /// that a name such as 巴哈姆特 is not split into characters that join their neighbours. Words
     /// the lexicon already has are skipped. Returns how many were added.
     pub fn add_builtin_words(&mut self, tsv: &str) -> usize {
-        let mut added = 0;
+        let mut newly_added: Vec<(&str, Vec<Syllable>)> = Vec::new();
         for line in tsv.lines() {
             let t = line.trim();
             if t.is_empty() || t.starts_with('#') {
@@ -1252,17 +1325,15 @@ impl Engine {
                 continue;
             }
             self.lex.add(word, reading.clone(), 1.0);
-            added += 1;
+            newly_added.push((word, reading));
         }
+        let added = newly_added.len();
         if added > 0 {
             self.lex.finalize();
             // entry ids are final only after finalize
-            for line in tsv.lines().filter(|l| !l.trim().starts_with('#')) {
-                if let Some((word, reading)) = line.trim().split_once('\t') {
-                    let reading = crate::bopomofo::parse_reading(reading.trim());
-                    if let Some(eid) = self.lex.exact_word_id(word).and_then(|id| self.lex.find_entry(id, &reading)) {
-                        self.builtin_entries.insert(eid);
-                    }
+            for (word, reading) in newly_added {
+                if let Some(eid) = self.lex.exact_word_id(word).and_then(|id| self.lex.find_entry(id, &reading)) {
+                    self.builtin_entries.insert(eid);
                 }
             }
         }
@@ -1334,19 +1405,26 @@ impl Engine {
     /// Returns false if the word or reading is empty. Call
     /// [`Engine::finish_user_words`] after a batch.
     pub fn add_user_word(&mut self, word: &str, reading: Vec<Syllable>, weight: f64) -> bool {
-        if word.is_empty() || reading.is_empty() || reading.len() != word.chars().count() {
+        if word.is_empty() || reading.is_empty() || reading.len() != word.chars().count() || !weight.is_finite() || weight <= 0.0 {
             return false;
         }
-        let known = self.lex.word_id(word).is_some_and(|id| id > UNK && self.lex.has_entries(id));
-        if !known && !self.user_word_texts.contains(word) {
+        let existing_id = self.lex.exact_word_id(word);
+        let has_base_entry = existing_id.is_some_and(|id| {
+            id > UNK && self.lex.word_entry_ids(id).any(|eid| !self.user_added_entries.contains(&eid))
+        });
+        if !has_base_entry {
             self.user_only.insert(word.to_string());
         }
+        let had_reading = existing_id.and_then(|id| self.lex.find_entry(id, &reading)).is_some();
         self.lex.add(word, reading.clone(), 1.0);
-        if let Some(id) = self.lex.word_id(word) {
+        if let Some(id) = self.lex.exact_word_id(word) {
             self.lm.add_boost(id, weight);
             self.hidden.remove(&id);
             if let Some(eid) = self.lex.find_entry(id, &reading) {
                 self.user_entries.insert(eid);
+                if !had_reading {
+                    self.user_added_entries.insert(eid);
+                }
                 self.hidden_entries.remove(&eid);
             }
             if reading.len() == 1 {
@@ -1354,6 +1432,7 @@ impl Engine {
             }
         }
         self.user_word_texts.insert(word.to_string());
+        self.bump_gen();
         true
     }
 
@@ -1362,22 +1441,27 @@ impl Engine {
     pub fn retain_user_words(&mut self, keep: &HashSet<String>) {
         let gone: Vec<String> = self.user_word_texts.iter().filter(|w| !keep.contains(*w)).cloned().collect();
         for w in gone {
-            if let Some(id) = self.lex.word_id(&w) {
+            if let Some(id) = self.lex.exact_word_id(&w).or_else(|| self.lex.word_id(&w)) {
                 self.lm.remove_boost(id);
                 let lex = &self.lex;
                 self.user_entries.retain(|&eid| lex.entry(eid).word != id);
                 self.user_chars.retain(|_, t| *t != w);
-                // a word the dictionary does not have disappears completely
+                // Hide any custom readings physically added by the user for this word.
+                let added_eids: Vec<u32> = self
+                    .lex
+                    .word_entry_ids(id)
+                    .filter(|eid| self.user_added_entries.contains(eid))
+                    .collect();
+                self.hidden_entries.extend(added_eids);
+                // A word the base dictionary does not have disappears completely.
                 if self.user_only.remove(&w) {
                     self.hidden.insert(id);
-                    // and each of its readings, so that a changed reading does not stay valid
-                    let eids: Vec<u32> = self.lex.word_entry_ids(id).collect();
-                    self.hidden_entries.extend(eids);
                 }
             }
             self.user_word_texts.remove(&w);
             // so that adding the word again loads it again
             self.user_words_seen.retain(|line| line.split('\t').next().map(str::trim) != Some(w.as_str()));
+            self.bump_gen();
         }
     }
 
@@ -1414,6 +1498,7 @@ impl Engine {
             self.last_choice.clear();
             self.unsaved_last_choice.clear();
             self.last_words.clear();
+            self.last_word_text_counts.clear();
             self.unsaved_last_words.clear();
             self.mixed_prefs.clear();
             self.unsaved_mixed_prefs.clear();
@@ -1423,11 +1508,19 @@ impl Engine {
             self.user_counts.clear();
             self.user_unsaved.clear();
         }
+        if picks || sentences {
+            self.bump_gen();
+        }
     }
 
     /// Is `text` one of the user's own words (user_words.tsv)?
     pub fn is_user_word(&self, text: &str) -> bool {
         self.user_word_texts.contains(text)
+    }
+
+    /// True if any user-defined words are currently loaded.
+    pub fn has_user_words(&self) -> bool {
+        !self.user_word_texts.is_empty()
     }
 
     /// Associated phrases: words that most often follow `text` (a word just committed),
@@ -1456,18 +1549,32 @@ impl Engine {
         if n == 0 {
             return Vec::new();
         }
-        let prefix = trim_neural_prefix(context_text);
+        // Cap prefix to 44 chars so `base`, `base+c1`, `base+w2`, and `score_continuations` all
+        // stay within `ZlmScorer::stable_prefix_cap()` (48) with zero KV-cache left-shift thrashing.
+        let prefix_full = trim_neural_prefix(context_text);
+        let prefix: String = {
+            let chars: Vec<char> = prefix_full.chars().collect();
+            if chars.len() > 44 {
+                chars[chars.len() - 44..].iter().collect()
+            } else {
+                prefix_full
+            }
+        };
         let Some(r) = self.rerank.get().filter(|_| self.use_rerank && !prefix.is_empty()) else {
             return last_word.map(|w| self.associations(w, n)).unwrap_or_default();
         };
 
         let mut pool: Vec<String> = Vec::with_capacity(48);
         let mut seen_norm: HashSet<String> = HashSet::with_capacity(64);
-        let mut push_word = |w: String| {
+        let mut known_lps: HashMap<String, f64> = HashMap::with_capacity(48);
+        let mut push_word = |w: String, lp: Option<f64>| {
             if w.is_empty() || !w.chars().all(is_han) {
                 return;
             }
             let norm = w.replace('臺', "台");
+            if let Some(v) = lp {
+                known_lps.entry(norm.clone()).or_insert(v);
+            }
             if seen_norm.insert(norm) {
                 pool.push(w);
             }
@@ -1476,11 +1583,11 @@ impl Engine {
         // 1. Bigram successors of the last committed word (includes 2–4 char phrases and learned overlay).
         if let Some(lw) = last_word {
             for w in self.associations(lw, 28) {
-                push_word(w);
+                push_word(w, None);
             }
         }
 
-        // 2. Neural 1–3 char lexicon-grounded continuations conditioned on the full 64-char prefix.
+        // 2. Neural 1–3 char lexicon-grounded continuations conditioned on the prefix.
         let known_word = |s: &str, min_freq: f64| -> bool {
             let Some(id) = self.lex.word_id(s).filter(|&id| id > UNK && self.lex.has_entries(id) && !self.hidden.contains(&id)) else {
                 return false;
@@ -1496,7 +1603,7 @@ impl Engine {
                 }
                 let s1 = c1.to_string();
                 if known_word(&s1, 50.0) {
-                    push_word(s1.clone());
+                    push_word(s1.clone(), Some(lp1));
                 }
                 if idx < 10 {
                     let p1 = format!("{prefix}{c1}");
@@ -1509,7 +1616,7 @@ impl Engine {
                             w2.push(c1);
                             w2.push(c2);
                             if known_word(&w2, 2.0) {
-                                push_word(w2.clone());
+                                push_word(w2.clone(), Some(lp1 + lp2));
                                 if top2.len() < 4 && lp1 + lp2 > -6.0 {
                                     top2.push((w2, lp1 + lp2));
                                 }
@@ -1529,7 +1636,7 @@ impl Engine {
                         }
                         let w3 = format!("{w2}{c3}");
                         if known_word(&w3, 2.0) {
-                            push_word(w3);
+                            push_word(w3, Some(lp12 + lp3));
                         }
                     }
                 }
@@ -1540,10 +1647,29 @@ impl Engine {
             return Vec::new();
         }
 
-        let refs: Vec<&str> = pool.iter().map(String::as_str).collect();
-        let Some(lps) = r.score_continuations(&prefix, &refs) else {
-            return last_word.map(|w| self.associations(w, n)).unwrap_or_default();
-        };
+        // Reuse exact logprobs already computed by `next_chars`; only score remaining bigram pool items.
+        let mut lps: Vec<Option<f64>> = Vec::with_capacity(pool.len());
+        let mut missing_idx: Vec<usize> = Vec::new();
+        let mut missing_refs: Vec<&str> = Vec::new();
+        for (i, w) in pool.iter().enumerate() {
+            let norm = w.replace('臺', "台");
+            if let Some(&v) = known_lps.get(&norm) {
+                lps.push(Some(v));
+            } else {
+                lps.push(None);
+                missing_idx.push(i);
+                missing_refs.push(w.as_str());
+            }
+        }
+        if !missing_refs.is_empty() {
+            let Some(scored_missing) = r.score_continuations(&prefix, &missing_refs) else {
+                return last_word.map(|w| self.associations(w, n)).unwrap_or_default();
+            };
+            for (idx, lp) in missing_idx.into_iter().zip(scored_missing) {
+                lps[idx] = Some(lp);
+            }
+        }
+        let lps: Vec<f64> = lps.into_iter().map(|v| v.unwrap_or(-20.0)).collect();
 
         // Light penalty on bare 1-char grammatical particles and bound prefixes so meaningful
         // multi-character next words rank above single-character fragments.
@@ -1592,13 +1718,17 @@ impl Engine {
             if t.is_empty() || t.starts_with('#') {
                 continue;
             }
-            if !self.user_words_seen.insert(t.to_string()) {
+            if self.user_words_seen.contains(t) {
                 continue;
             }
             let mut it = t.split('\t');
             let word = it.next().unwrap_or("").trim();
             let reading_s = it.next().map(str::trim).unwrap_or("");
-            let weight = it.next().and_then(|w| w.trim().parse().ok()).unwrap_or(20000.0);
+            let weight = it
+                .next()
+                .and_then(|w| w.trim().parse::<f64>().ok())
+                .filter(|w| w.is_finite() && *w > 0.0)
+                .unwrap_or(20000.0);
             let reading = if reading_s.is_empty() {
                 self.lex.auto_reading(word)
             } else {
@@ -1609,6 +1739,7 @@ impl Engine {
                 None => false,
             };
             if ok {
+                self.user_words_seen.insert(t.to_string());
                 added += 1;
             } else {
                 rejected += 1;
@@ -1636,6 +1767,7 @@ impl Engine {
     pub fn set_learning(&mut self, on: bool) {
         self.learning = on;
         self.lm.use_overlay = on;
+        self.bump_gen();
     }
     pub fn learning(&self) -> bool {
         self.learning
@@ -1646,8 +1778,16 @@ impl Engine {
         if !self.learning {
             return;
         }
-        *self.picks.entry(text.to_string()).or_default() += 1;
+        let e = self.picks.entry(text.to_string()).or_default();
+        *e = e.saturating_add(1);
         self.unsaved_picks.push(text.to_string());
+        self.bump_gen();
+        if self.picks.len() > MAX_PICKS + 1024 {
+            let mut all: Vec<(String, u32)> = self.picks.drain().collect();
+            all.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            all.truncate(MAX_PICKS);
+            self.picks = all.into_iter().collect();
+        }
     }
     pub fn pick_count(&self, text: &str) -> u32 {
         if self.learning { self.picks.get(text).copied().unwrap_or(0) } else { 0 }
@@ -1664,6 +1804,7 @@ impl Engine {
         }
         self.last_choice.insert(syl.raw(), text.to_string());
         self.unsaved_last_choice.push((syl.raw(), text.to_string()));
+        self.bump_gen();
     }
     pub fn last_choice(&self, syl: Syllable) -> Option<&str> {
         if !self.learning {
@@ -1685,21 +1826,60 @@ impl Engine {
         }
         let keys: Vec<Vec<u16>> = self.last_words.iter().filter(|(_, t)| t.as_str() == text).map(|(k, _)| k.clone()).collect();
         for k in keys {
-            self.last_words.remove(&k);
+            self.remove_last_word_key(&k);
             self.unsaved_last_words.push((k, String::new()));
         }
         let mk = text.trim().to_ascii_lowercase();
         if !mk.is_empty() && self.mixed_prefs.remove(&mk).is_some() {
             self.unsaved_mixed_prefs.push((mk, None));
         }
-        // Sentence learning: the word sequences with this word, and the model overlay built from them.
-        let has = |k: &(String, String, String)| k.0 == text || k.1 == text || k.2 == text;
+        // Sentence learning: match both `text` and its canonical lexicon form (台/臺).
+        let canon = self.lex.word_id(text).filter(|&id| id > UNK).map(|id| self.lex.word_str(id).to_string());
+        let matches_word = |s: &str| s == text || canon.as_deref() == Some(s);
+        let has = |k: &(String, String, String)| matches_word(&k.0) || matches_word(&k.1) || matches_word(&k.2);
         let before = self.user_counts.len();
         self.user_counts.retain(|k, _| !has(k));
         self.user_unsaved.retain(|k| !has(k));
         if self.user_counts.len() != before {
             self.user_forgotten.push(text.to_string());
+            if let Some(c) = canon.filter(|c| c != text) {
+                self.user_forgotten.push(c);
+            }
             self.rebuild_overlay();
+        }
+        self.bump_gen();
+    }
+
+    fn insert_last_word_key(&mut self, key: Vec<u16>, text: String) {
+        if let Some(old) = self.last_words.insert(key, text.clone()) {
+            if let Some(c) = self.last_word_text_counts.get_mut(&old) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.last_word_text_counts.remove(&old);
+                }
+            }
+        }
+        *self.last_word_text_counts.entry(text).or_default() += 1;
+        if self.last_words.len() > MAX_LAST_WORDS + 1024 {
+            let mut all: Vec<(Vec<u16>, String)> = self.last_words.drain().collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all.truncate(MAX_LAST_WORDS);
+            self.last_word_text_counts.clear();
+            for (k, v) in all {
+                *self.last_word_text_counts.entry(v.clone()).or_default() += 1;
+                self.last_words.insert(k, v);
+            }
+        }
+    }
+
+    fn remove_last_word_key(&mut self, key: &[u16]) {
+        if let Some(old) = self.last_words.remove(key) {
+            if let Some(c) = self.last_word_text_counts.get_mut(&old) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.last_word_text_counts.remove(&old);
+                }
+            }
         }
     }
 
@@ -1719,24 +1899,41 @@ impl Engine {
     /// The user chose `text` (two or more characters, one per syllable) for `syls` and committed
     /// it: from now on it is used wherever that reading is typed, unless the context asks for
     /// another word (as for a user word).
+    ///
+    /// When all syllables have explicit tones (standard mode), the exact toned reading is used so
+    /// unrelated tone patterns (e.g. 時間 vs 事件) do not overwrite each other. When any syllable
+    /// is untoned (toneless mode), the toneless key is used.
     pub fn record_last_word(&mut self, syls: &[Syllable], text: &str) {
         if !self.learning || syls.len() < 2 || text.chars().count() != syls.len() {
             return;
         }
-        let key: Vec<u16> = syls.iter().map(|s| s.toneless().raw()).collect();
+        let all_toned = syls.iter().all(|s| s.tone() != 0);
+        let key: Vec<u16> = if all_toned {
+            syls.iter().map(|s| s.raw()).collect()
+        } else {
+            syls.iter().map(|s| s.toneless().raw()).collect()
+        };
         if self.last_words.get(&key).map(|t| t.as_str()) == Some(text) {
             return;
         }
-        self.last_words.insert(key.clone(), text.to_string());
+        self.insert_last_word_key(key.clone(), text.to_string());
         self.unsaved_last_words.push((key, text.to_string()));
+        self.bump_gen();
     }
-    /// The word the user chose last for this reading (tones ignored), if any.
+    /// The word the user chose last for this reading, preferring an exact toned match and falling
+    /// back to a toneless entry (for toneless mode and legacy `last_choice.tsv` records).
     pub fn last_word(&self, syls: &[Syllable]) -> Option<&str> {
-        if !self.learning {
+        if !self.learning || syls.len() < 2 {
             return None;
         }
-        let key: Vec<u16> = syls.iter().map(|s| s.toneless().raw()).collect();
-        self.last_words.get(&key).map(|s| s.as_str())
+        if syls.iter().all(|s| s.tone() != 0) {
+            let toned: Vec<u16> = syls.iter().map(|s| s.raw()).collect();
+            if let Some(t) = self.last_words.get(&toned) {
+                return Some(t.as_str());
+            }
+        }
+        let toneless: Vec<u16> = syls.iter().map(|s| s.toneless().raw()).collect();
+        self.last_words.get(&toneless).map(|s| s.as_str())
     }
 
     /// Remember a user's mixed Chinese-English preference or personal English word (F1):
@@ -1758,6 +1955,7 @@ impl Engine {
         }
         self.mixed_prefs.insert(k.clone(), english);
         self.unsaved_mixed_prefs.push((k, Some(english)));
+        self.bump_gen();
     }
 
     /// Learned mixed-input preference for `keys` (`Some(true)` = English, `Some(false)` = Chinese).
@@ -1878,12 +2076,15 @@ impl Engine {
                     let Ok(key) = k.split(',').map(|x| x.parse::<u16>()).collect::<Result<Vec<u16>, _>>() else { continue };
                     n += 1;
                     if t.is_empty() {
-                        self.last_words.remove(&key);
+                        self.remove_last_word_key(&key);
                     } else {
-                        self.last_words.insert(key, t.to_string());
+                        self.insert_last_word_key(key, t.to_string());
                     }
                 }
             }
+        }
+        if n > 0 {
+            self.bump_gen();
         }
         Ok(n)
     }
@@ -1925,6 +2126,9 @@ impl Engine {
             all.truncate(MAX_PICKS);
             self.picks = all.into_iter().collect();
         }
+        if lines > 0 {
+            self.bump_gen();
+        }
         Ok(lines)
     }
 
@@ -1950,8 +2154,13 @@ impl Engine {
             match self.lex.word_id(w) {
                 Some(id) if id > UNK => {
                     self.lm.add_observation(u, v, id, self.opts.user_weight);
-                    let key = (self.lex.word_str(u).to_string(), self.lex.word_str(v).to_string(), w.to_string());
-                    *self.user_counts.entry(key.clone()).or_default() += 1;
+                    let key = (
+                        self.lex.word_str(u).to_string(),
+                        self.lex.word_str(v).to_string(),
+                        self.lex.word_str(id).to_string(),
+                    );
+                    let e = self.user_counts.entry(key.clone()).or_default();
+                    *e = e.saturating_add(1);
                     self.user_unsaved.push(key);
                     u = v;
                     v = id;
@@ -1962,6 +2171,14 @@ impl Engine {
                 }
             }
         }
+        if self.user_counts.len() > MAX_USER_TRIGRAMS + 1024 {
+            let mut all: Vec<((String, String, String), u32)> = self.user_counts.drain().collect();
+            all.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            all.truncate(MAX_USER_TRIGRAMS);
+            self.user_counts = all.into_iter().collect();
+            self.rebuild_overlay();
+        }
+        self.bump_gen();
     }
 
     /// TSV lines (`word<TAB>word<TAB>word<TAB>count`) for what was learned since the last call,
@@ -2041,9 +2258,18 @@ impl Engine {
             };
             if ic > UNK {
                 self.lm.add_observation(ia, ib, ic, self.opts.user_weight * n as f64);
-                *self.user_counts.entry(k).or_default() += n;
+                let e = self.user_counts.entry(k).or_default();
+                *e = e.saturating_add(n);
             }
         }
+        if self.user_counts.len() > MAX_USER_TRIGRAMS {
+            let mut merged: Vec<((String, String, String), u32)> = self.user_counts.drain().collect();
+            merged.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+            merged.truncate(MAX_USER_TRIGRAMS);
+            self.user_counts = merged.into_iter().collect();
+            self.rebuild_overlay();
+        }
+        self.bump_gen();
         Ok(lines)
     }
 
@@ -2073,9 +2299,10 @@ impl Engine {
                 parts[tok.slot as usize] = tok.val;
                 prev_slot = tok.slot as i8;
                 let st = tok.suffix_tone;
-                let tone_ok = pt == 0 || st == 0 || pt == st;
+                // Space after a prefix-light-tone syllable (`˙ㄇㄣ `) terminates the light-tone syllable.
+                let tone_ok = pt == 0 || st == 0 || pt == st || (pt == 5 && st == 1);
                 if tone_ok {
-                    let tone = if st != 0 { st } else { pt };
+                    let tone = if pt == 5 && st == 1 { 5 } else if st != 0 { st } else { pt };
                     let syl = Syllable::from_parts(parts[0], parts[1], parts[2], tone);
                     let valid = self.is_valid_syllable(syl)
                         || (self.opts.fuzzy != 0
@@ -2127,12 +2354,16 @@ impl Engine {
     ) -> Vec<(usize, u32, f64, Vec<Syllable>, Vec<usize>)> {
         let mut out = Vec::new();
         let max_depth = self.lex.max_len();
-        // DFS state: (cur_pos, toneless_key, typed_syls, syl_ends, fuzzy_cost)
-        let mut stack: Vec<(usize, Vec<u16>, Vec<Syllable>, Vec<usize>, f64)> =
-            vec![(start, Vec::new(), Vec::new(), Vec::new(), 0.0)];
+        // Explore exact (non-fuzzy) paths first via BFS queue so fuzzy alternatives can never
+        // exhaust `MAX_STREAM_PATHS` before exact dictionary words are found.
+        let mut exact_q: std::collections::VecDeque<(usize, Vec<u16>, Vec<Syllable>, Vec<usize>, f64)> =
+            std::collections::VecDeque::new();
+        let mut fuzzy_q: std::collections::VecDeque<(usize, Vec<u16>, Vec<Syllable>, Vec<usize>, f64)> =
+            std::collections::VecDeque::new();
+        exact_q.push_back((start, Vec::new(), Vec::new(), Vec::new(), 0.0));
         let mut explored = 0usize;
 
-        while let Some((pos, key, syls, ends, cost)) = stack.pop() {
+        while let Some((pos, key, syls, ends, cost)) = exact_q.pop_front().or_else(|| fuzzy_q.pop_front()) {
             if pos >= dag.len() {
                 continue;
             }
@@ -2143,23 +2374,26 @@ impl Engine {
                         return out;
                     }
                     let fcost = if ai > 0 { FUZZY_PENALTY } else { 0.0 };
-                    let mut next_key = key.clone();
+                    let mut next_key = Vec::with_capacity(key.len() + 1);
+                    next_key.extend_from_slice(&key);
                     next_key.push(alt.toneless().raw());
                     if !self.lex.has_prefix(&next_key) {
                         continue;
                     }
                     explored += 1;
-                    let mut next_syls = syls.clone();
+                    let mut next_syls = Vec::with_capacity(syls.len() + 1);
+                    next_syls.extend_from_slice(&syls);
                     next_syls.push(edge.syl);
-                    let mut next_ends = ends.clone();
+                    let mut next_ends = Vec::with_capacity(ends.len() + 1);
+                    next_ends.extend_from_slice(&ends);
                     next_ends.push(edge.end);
                     let next_cost = cost + fcost;
                     let slen = next_syls.len();
 
-                    let eids = self.lex.lookup(&next_key);
+                    let eids = self.lex.lookup_cow(&next_key);
                     if !eids.is_empty() {
                         let mut matched: Vec<(u32, f64)> = Vec::new();
-                        for eid in eids {
+                        for &eid in eids.iter() {
                             let e = self.lex.entry(eid);
                             if self.hidden_entries.contains(&e.source(eid)) || self.hidden.contains(&e.word) {
                                 continue;
@@ -2218,7 +2452,11 @@ impl Engine {
                     }
 
                     if slen < max_depth && edge.end < dag.len() {
-                        stack.push((edge.end, next_key, next_syls, next_ends, next_cost));
+                        if next_cost == 0.0 {
+                            exact_q.push_back((edge.end, next_key, next_syls, next_ends, next_cost));
+                        } else {
+                            fuzzy_q.push_back((edge.end, next_key, next_syls, next_ends, next_cost));
+                        }
                     }
                 }
             }
@@ -2318,35 +2556,35 @@ impl Engine {
 
     fn user_spans_stream(&self, dag: &[Vec<SylEdge>]) -> Vec<(usize, usize, String, bool)> {
         let mut out = Vec::new();
+        let want_learned = self.learning && self.use_last_words && !self.last_words.is_empty();
+        let mut learned = Vec::new();
         for s in 0..dag.len() {
-            for (end, eid, penalty, _, _) in self.matches_at_stream(dag, s, false, true) {
+            for (end, eid, penalty, syls, _) in self.matches_at_stream(dag, s, false, true) {
+                if penalty != 0.0 {
+                    continue;
+                }
                 let e = self.lex.entry(eid);
-                if penalty == 0.0 && self.user_entries.contains(&e.source(eid)) && !self.hidden.contains(&e.word) {
+                if self.hidden.contains(&e.word) {
+                    continue;
+                }
+                if self.user_entries.contains(&e.source(eid)) {
                     out.push((s, end, self.lex.word_str(e.word).to_string(), false));
+                } else if want_learned && syls.len() >= 2 {
+                    let text = self.lex.word_str(e.word);
+                    if self.last_word(&syls) == Some(text) {
+                        let span = (s, end, text.to_string(), true);
+                        if !learned.contains(&span) {
+                            learned.push(span);
+                        }
+                    }
                 }
             }
         }
         out.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
         out.dedup();
         out.truncate(MAX_USER_SPANS);
-        if self.learning && self.use_last_words && !self.last_words.is_empty() {
-            let mut learned = Vec::new();
-            for s in 0..dag.len() {
-                for (end, eid, penalty, syls, _) in self.matches_at_stream(dag, s, false, true) {
-                    if syls.len() < 2 || penalty != 0.0 {
-                        continue;
-                    }
-                    let key: Vec<u16> = syls.iter().map(|x| x.toneless().raw()).collect();
-                    let e = self.lex.entry(eid);
-                    let text = self.lex.word_str(e.word);
-                    if self.last_words.get(&key).is_some_and(|t| t == text) && !self.hidden.contains(&e.word) {
-                        let span = (s, end, text.to_string(), true);
-                        if !out.iter().any(|o| o.0 == span.0 && o.1 == span.1 && o.2 == span.2) && !learned.contains(&span) {
-                            learned.push(span);
-                        }
-                    }
-                }
-            }
+        if !learned.is_empty() {
+            learned.retain(|span| !out.iter().any(|o| o.0 == span.0 && o.1 == span.1 && o.2 == span.2));
             learned.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
             learned.truncate(MAX_USER_SPANS);
             out.extend(learned);
@@ -2627,7 +2865,7 @@ impl Engine {
         };
         let adj_body = |a: StreamToken, b: StreamToken| -> bool {
             let (Some(ka), Some(kb)) = (dachen_of(a), dachen_of(b)) else { return false };
-            crate::keyboard::adjacent_keys(kb).contains(&ka)
+            crate::keyboard::adjacent_keys_slice(kb).contains(&ka)
         };
 
         #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2646,16 +2884,17 @@ impl Engine {
         let mut token_spans: Vec<(usize, usize)> = (0..tokens.len()).map(|i| (i, i + 1)).collect();
         let mut cur_pins = pins.to_vec();
         let mut removed_any = false;
+        let mut cached_top: Option<StreamCandidate> = Some(base_cands[0].clone());
 
         for _ in 0..4 {
             if cur_tokens.len() < 2 {
                 break;
             }
-            let Some(cur_cand) = self
-                .convert_stream_raw(&cur_tokens, 1, &cur_pins, after_number, ctx, None)
-                .into_iter()
-                .next()
-            else {
+            let Some(cur_cand) = cached_top.take().or_else(|| {
+                self.convert_stream_raw(&cur_tokens, 1, &cur_pins, after_number, ctx, None)
+                    .into_iter()
+                    .next()
+            }) else {
                 break;
             };
 
@@ -2714,16 +2953,25 @@ impl Engine {
 
             let base_syls: usize = cur_cand.segments.iter().map(|s| s.syls.len().max(1)).sum();
             let base_unk: usize = cur_cand.segments.iter().filter(|s| s.unk).count();
+            let cur_min_syls = Self::min_stream_syllables(&self.build_syllable_dag(&cur_tokens));
+            let default_gamma = if cur_min_syls <= self.opts.short_len {
+                self.opts.prior_gamma_short
+            } else {
+                self.opts.prior_gamma
+            };
             let gamma = if base_syls <= self.opts.short_len {
                 self.opts.prior_gamma_short
             } else {
                 self.opts.prior_gamma
             };
-            let base_cmp = self
-                .convert_stream_raw(&cur_tokens, 1, &cur_pins, after_number, ctx, Some(gamma))
-                .into_iter()
-                .next()
-                .unwrap_or(cur_cand);
+            let base_cmp = if (gamma - default_gamma).abs() < 1e-12 {
+                cur_cand
+            } else {
+                self.convert_stream_raw(&cur_tokens, 1, &cur_pins, after_number, ctx, Some(gamma))
+                    .into_iter()
+                    .next()
+                    .unwrap_or(cur_cand)
+            };
 
             let mut best_choice: Option<(usize, MergeDir, f64)> = None;
             for &(idx, kind, merge_dir) in &suspects {
@@ -2838,10 +3086,15 @@ impl Engine {
         if cands.len() < 2 {
             return;
         }
+        let check_last = self.learning && self.use_last_words;
         let keep: Vec<(usize, usize, String)> = cands[0]
             .segments
             .iter()
-            .filter(|g| self.rerank_keep.contains(&g.text) || self.user_word_texts.contains(&g.text) || self.last_words.values().any(|w| *w == g.text))
+            .filter(|g| {
+                self.rerank_keep.contains(&g.text)
+                    || self.user_word_texts.contains(&g.text)
+                    || (check_last && self.last_word(&g.syls) == Some(g.text.as_str()))
+            })
             .map(|g| (g.start, g.end, g.text.clone()))
             .collect();
         let ok = |c: &StreamCandidate| {

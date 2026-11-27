@@ -84,6 +84,49 @@ fn load_rerank(engine: &zhuin_core::Engine, dir: &Path, weight: Option<String>, 
     let _ = engine.rerank.set(r);
 }
 
+struct MultiFileReader {
+    paths: Vec<String>,
+    idx: usize,
+    cur: Option<File>,
+    sep: bool,
+}
+
+impl MultiFileReader {
+    fn new(paths: Vec<String>) -> Self {
+        Self { paths, idx: 0, cur: None, sep: false }
+    }
+}
+
+impl Read for MultiFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            if self.sep {
+                self.sep = false;
+                buf[0] = b'\n';
+                return Ok(1);
+            }
+            if let Some(f) = &mut self.cur {
+                let n = f.read(buf)?;
+                if n > 0 {
+                    return Ok(n);
+                }
+                self.cur = None;
+                self.sep = true;
+                continue;
+            }
+            if self.idx >= self.paths.len() {
+                return Ok(0);
+            }
+            let f = File::open(&self.paths[self.idx])?;
+            self.idx += 1;
+            self.cur = Some(f);
+        }
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(cmd) = args.first().map(|s| s.as_str()) else { die("missing command") };
@@ -110,11 +153,8 @@ fn main() -> std::io::Result<()> {
             if let Some(v) = flag(rest, "--ctx-min").and_then(|s| s.parse().ok()) {
                 prune.min_ctx = v;
             }
-            // Stream all corpus files in order without loading them into memory.
-            let mut reader: Box<dyn Read> = Box::new(std::io::empty());
-            for p in &corpora {
-                reader = Box::new(reader.chain(File::open(p)?).chain(&b"\n"[..]));
-            }
+            // Stream all corpus files sequentially without keeping all file handles open.
+            let reader = MultiFileReader::new(corpora);
             let prior = match flag(rest, "--prior") {
                 Some(path) => {
                     let weight = flag(rest, "--prior-weight").and_then(|s| s.parse().ok()).unwrap_or(0.5);
@@ -253,7 +293,8 @@ fn main() -> std::io::Result<()> {
             // --inject-typos R: each syllable typed with one neighbouring key (same kind) with
             // probability R, as a fast typist would (--seed N), to measure typo correction.
             if let Some(rate) = flag(rest, "--inject-typos").and_then(|s| s.parse::<f64>().ok()) {
-                let mut x: u64 = flag(rest, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
+                let seed: u64 = flag(rest, "--seed").and_then(|s| s.parse().ok()).unwrap_or(1);
+                let mut x: u64 = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
                 let mut rnd = move || {
                     x ^= x << 13;
                     x ^= x >> 7;

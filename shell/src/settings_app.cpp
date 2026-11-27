@@ -63,37 +63,56 @@ bool RemoveFromKeyboards() { return CallInputDll("InstallLayoutOrTip", kIlotUnin
 // Make Zhuin the default input method (the "override for default input method" setting).
 bool MakeDefault() { return AddToKeyboards() && CallInputDll("SetDefaultLayoutOrTip", 0); }
 
+ITfInputProcessorProfileMgr* g_profileMgr = nullptr;
+
+ITfInputProcessorProfileMgr* ProfileMgr() {
+  if (!g_profileMgr) {
+    CoCreateInstance(kClsidTfProfiles, nullptr, CLSCTX_INPROC_SERVER, kIidTfProfileMgr,
+                     reinterpret_cast<void**>(&g_profileMgr));
+  }
+  return g_profileMgr;
+}
+
+void ReleaseProfileMgr() {
+  if (g_profileMgr) {
+    g_profileMgr->Release();
+    g_profileMgr = nullptr;
+  }
+}
+
 bool IsZhuinActive() {
-  ITfInputProcessorProfileMgr* mgr = nullptr;
-  if (FAILED(CoCreateInstance(kClsidTfProfiles, nullptr, CLSCTX_INPROC_SERVER, kIidTfProfileMgr,
-                              reinterpret_cast<void**>(&mgr))) ||
-      !mgr)
-    return false;
+  ITfInputProcessorProfileMgr* mgr = ProfileMgr();
+  if (!mgr) return false;
   TF_INPUTPROCESSORPROFILE prof = {};
   bool active = false;
   if (SUCCEEDED(mgr->GetActiveProfile(kGuidCatKeyboard, &prof))) {
     active = prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR && IsEqualCLSID(prof.clsid, kClsidZhuin) &&
              IsEqualGUID(prof.guidProfile, kGuidZhuinProfile);
   }
-  mgr->Release();
   return active;
 }
 
 bool ActivateZhuinProfile() {
   AddToKeyboards();
-  ITfInputProcessorProfileMgr* mgr = nullptr;
-  if (FAILED(CoCreateInstance(kClsidTfProfiles, nullptr, CLSCTX_INPROC_SERVER, kIidTfProfileMgr,
-                              reinterpret_cast<void**>(&mgr))) ||
-      !mgr)
-    return false;
+  ITfInputProcessorProfileMgr* mgr = ProfileMgr();
+  if (!mgr) return false;
   // TF_IPPMF_FORPROCESS (0x10000000) | TF_IPPMF_DONTCARECURRENTINPUTLANGUAGE (0x4)
   constexpr DWORD kForProc = 0x10000000 | 0x00000004;
   constexpr DWORD kForSess = 0x20000000 | 0x00000004;
   HRESULT hr = mgr->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, 0x0404, kClsidZhuin, kGuidZhuinProfile, nullptr, kForProc);
   if (FAILED(hr))
     hr = mgr->ActivateProfile(TF_PROFILETYPE_INPUTPROCESSOR, 0x0404, kClsidZhuin, kGuidZhuinProfile, nullptr, kForSess);
-  mgr->Release();
   return SUCCEEDED(hr);
+}
+
+bool IsProcessElevated() {
+  HANDLE tok = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return true;
+  TOKEN_ELEVATION elev = {};
+  DWORD sz = sizeof(elev);
+  const bool elevated = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated != 0;
+  CloseHandle(tok);
+  return elevated;
 }
 
 void MarkWindowPrivate(HWND hwnd) {
@@ -121,7 +140,8 @@ void Uninstall(HWND hwnd) {
   // Progress only, no further prompts: files that running programs still use are removed at the
   // next restart instead of asking to close those programs (the MSI suppresses the restart prompt).
   std::wstring args = std::wstring(L"/x ") + code + L" /passive /norestart";
-  if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", L"msiexec.exe", args.c_str(), nullptr, SW_SHOWNORMAL)) <= 32) {
+  if (reinterpret_cast<INT_PTR>(
+          ShellExecuteW(hwnd, L"open", SystemExePath(L"msiexec.exe").c_str(), args.c_str(), nullptr, SW_SHOWNORMAL)) <= 32) {
     MessageBoxW(hwnd, L"無法啟動 Windows Installer。", L"解除安裝 Zhuin", MB_ICONERROR | MB_OK);
     return;
   }
@@ -191,6 +211,8 @@ int RetireOldVersions(std::wstring installDir, std::wstring keepDir) {
   if (lower(keepDir.substr(0, keepDir.find_last_of(L'\\'))) != lower(installDir)) return 1;
   const DWORD attrs = GetFileAttributesW(installDir.c_str());
   if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;  // not a plain folder
+  const DWORD keepAttrs = GetFileAttributesW(keepDir.c_str());
+  if (keepAttrs == INVALID_FILE_ATTRIBUTES || (keepAttrs & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
   const std::wstring keepName = lower(keepDir.substr(keepDir.find_last_of(L'\\') + 1));
   WIN32_FIND_DATAW fd;
   HANDLE h = FindFirstFileW((installDir + L"\\*").c_str(), &fd);
@@ -243,11 +265,27 @@ std::wstring CommandLineOf(DWORD pid) {
 
 // Asks a program to close as with its X button (WM_CLOSE to its windows), waits for it, and
 // starts it again with the same command line. False if it did not close (or could not start).
-bool CloseAndRestart(DWORD pid, const std::wstring& path) {
+bool CloseAndRestart(const RM_UNIQUE_PROCESS& procInfo, const std::wstring& path) {
+  if (path.empty() || IsProcessElevated()) return false;  // never relaunch user apps from an elevated token
+  const DWORD pid = procInfo.dwProcessId;
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
+  if (!proc) return false;
+  // Verify PID has not been recycled before sending WM_CLOSE or restarting.
+  FILETIME createTime = {}, exitTime = {}, kernelTime = {}, userTime = {};
+  wchar_t actualBuf[MAX_PATH * 2] = {};
+  DWORD actualLen = MAX_PATH * 2;
+  const bool sameProcess =
+      GetProcessTimes(proc, &createTime, &exitTime, &kernelTime, &userTime) &&
+      createTime.dwLowDateTime == procInfo.ProcessStartTime.dwLowDateTime &&
+      createTime.dwHighDateTime == procInfo.ProcessStartTime.dwHighDateTime &&
+      QueryFullProcessImageNameW(proc, 0, actualBuf, &actualLen) &&
+      _wcsicmp(actualBuf, path.c_str()) == 0;
+  if (!sameProcess) {
+    CloseHandle(proc);
+    return false;
+  }
   std::wstring cmd = CommandLineOf(pid);
   if (cmd.empty()) cmd = L"\"" + path + L"\"";
-  HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, pid);
-  if (!proc) return false;
   EnumWindows([](HWND w, LPARAM l) -> BOOL {
     DWORD owner = 0;
     GetWindowThreadProcessId(w, &owner);
@@ -257,12 +295,15 @@ bool CloseAndRestart(DWORD pid, const std::wstring& path) {
   const bool closed = WaitForSingleObject(proc, 20000) == WAIT_OBJECT_0;
   CloseHandle(proc);
   if (!closed) return false;
-  std::wstring dir = path.substr(0, path.find_last_of(L'\\'));
+  const size_t slash = path.find_last_of(L'\\');
+  std::wstring dir = slash == std::wstring::npos ? std::wstring() : path.substr(0, slash);
   STARTUPINFOW si = {sizeof(si)};
   PROCESS_INFORMATION pi = {};
   std::vector<wchar_t> line(cmd.begin(), cmd.end());
   line.push_back(0);
-  if (!CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.empty() ? nullptr : dir.c_str(), &si, &pi)) return false;
+  // Explicitly pass trusted `path` as lpApplicationName so an untrusted PEB command line cannot launch a different binary.
+  if (!CreateProcessW(path.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, dir.empty() ? nullptr : dir.c_str(), &si, &pi))
+    return false;
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   return true;
@@ -451,8 +492,9 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
     if (wcscmp(kind, L"restart") == 0 && !dup) {
       choices.push_back({shown, path, p.Process, true});
     } else if (wcscmp(kind, L"manual") == 0 && !dup) {
-      // A program we can start again (its file is known): offered, not ticked; else named.
-      if (!path.empty() && (p.ApplicationType == RmMainWindow || p.ApplicationType == RmOtherWindow))
+      // Non-Windows windowed apps with known path can be offered unchecked; Windows/elevated apps are named only.
+      if (!path.empty() && !startsWith(path, winDir) && !IsProcessElevated() &&
+          (p.ApplicationType == RmMainWindow || p.ApplicationType == RmOtherWindow))
         choices.push_back({shown, path, p.Process, false});
       else add(manualNames, shown);
     }
@@ -525,7 +567,7 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
   // line (as this user). One that does not close (unsaved work, the user said Cancel) is left.
   for (size_t i = 0; i < choices.size(); ++i) {
     if (!checked[i] || choices[i].registered) continue;
-    if (!CloseAndRestart(choices[i].process.dwProcessId, choices[i].path)) failed.push_back(choices[i].name);
+    if (!CloseAndRestart(choices[i].process, choices[i].path)) failed.push_back(choices[i].name);
   }
   Sleep(2000);
   if (hadExplorer && !explorerRunning()) {
@@ -657,43 +699,58 @@ UINT WindowDpi(HWND hwnd) {
 void ApplyWindowTheme(HWND hwnd, bool isDark) {
   const BOOL dark = isDark ? TRUE : FALSE;
   using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-  static SetAttr setAttr = reinterpret_cast<SetAttr>(
-      reinterpret_cast<void*>(GetProcAddress(LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32), "DwmSetWindowAttribute")));
+  static HMODULE dwmMod = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  static SetAttr setAttr =
+      dwmMod ? reinterpret_cast<SetAttr>(reinterpret_cast<void*>(GetProcAddress(dwmMod, "DwmSetWindowAttribute"))) : nullptr;
   if (setAttr) setAttr(hwnd, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &dark, sizeof(dark));
   // uxtheme: SetPreferredAppMode (ordinal 135) and FlushMenuThemes (136) make menus dark.
-  HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   using SetMode = int(WINAPI*)(int);
   using Flush = void(WINAPI*)();
-  OSVERSIONINFOW os = {sizeof(os)};
-  using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
-  auto getVersion = reinterpret_cast<RtlGetVersion>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
-  if (ux && getVersion && getVersion(&os) == 0 && os.dwMajorVersion >= 10 && os.dwBuildNumber >= 18362) {
-    auto setMode = reinterpret_cast<SetMode>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(135))));
-    auto flush = reinterpret_cast<Flush>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(136))));
-    if (setMode) setMode(dark ? 2 /*ForceDark*/ : 3 /*ForceLight*/);
-    if (flush) flush();
-  }
+  static const struct UxFns {
+    SetMode setMode = nullptr;
+    Flush flush = nullptr;
+  } uxFns = [] {
+    UxFns f;
+    OSVERSIONINFOW os = {sizeof(os)};
+    using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+    auto getVersion = reinterpret_cast<RtlGetVersion>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
+    if (getVersion && getVersion(&os) == 0 && os.dwMajorVersion >= 10 && os.dwBuildNumber >= 18362) {
+      HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+      if (ux) {
+        f.setMode = reinterpret_cast<SetMode>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(135))));
+        f.flush = reinterpret_cast<Flush>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(136))));
+      }
+    }
+    return f;
+  }();
+  if (uxFns.setMode) uxFns.setMode(dark ? 2 /*ForceDark*/ : 3 /*ForceLight*/);
+  if (uxFns.flush) uxFns.flush();
 }
 
 void ApplyTheme(HWND hwnd) { ApplyWindowTheme(hwnd, g_ui->Dark()); }
 
 DWORD WindowsBuild() {
-  OSVERSIONINFOW os = {sizeof(os), 0, 0, 0, 0, {}};
-  using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
-  auto getVersion = reinterpret_cast<RtlGetVersion>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
-  return getVersion && getVersion(&os) == 0 ? os.dwBuildNumber : 0;
+  static const DWORD build = [] {
+    OSVERSIONINFOW os = {sizeof(os), 0, 0, 0, 0, {}};
+    using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
+    auto getVersion = reinterpret_cast<RtlGetVersion>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
+    return getVersion && getVersion(&os) == 0 ? os.dwBuildNumber : 0ul;
+  }();
+  return build;
 }
 
 // Mica (Windows 11 22H2+): the system backdrop shows through a transparent client area.
 bool ApplyWindowBackdrop(HWND hwnd, bool wantMica, bool* micaFlag, ID2D1HwndRenderTarget** rt) {
-  HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   struct Margins {
     int left, right, top, bottom;
   };
   using Extend = HRESULT(WINAPI*)(HWND, const Margins*);
   using SetAttr = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-  auto extend = reinterpret_cast<Extend>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmExtendFrameIntoClientArea")));
-  auto setAttr = reinterpret_cast<SetAttr>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute")));
+  static HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  static Extend extend = dwm ? reinterpret_cast<Extend>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmExtendFrameIntoClientArea"))) : nullptr;
+  static SetAttr setAttr = dwm ? reinterpret_cast<SetAttr>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) : nullptr;
   bool want = wantMica && WindowsBuild() >= 22621 && extend && setAttr;
   if (want) {
     const Margins all = {-1, -1, -1, -1};
@@ -721,11 +778,13 @@ void ApplyBackdrop(HWND hwnd) {
 }
 
 void UpdateEditFont() {
-  if (g_editFont) DeleteObject(g_editFont);
-  g_editFont = CreateFontW(-Px(g_ui->BodySize()), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+  HFONT next = CreateFontW(-Px(g_ui->BodySize()), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                            CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft JhengHei UI");
+  if (!next) return;
   for (HWND e : {g_editWord, g_editReading, g_editSearch})
-    if (e) SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(g_editFont), TRUE);
+    if (e) SendMessageW(e, WM_SETFONT, reinterpret_cast<WPARAM>(next), TRUE);
+  if (g_editFont) DeleteObject(g_editFont);
+  g_editFont = next;
 }
 
 // The edit boxes of the "add a word" card: child windows inside the frames drawn by SettingsUI.
@@ -752,8 +811,8 @@ void PlaceEdits() {
 }
 
 void Save(HWND hwnd) {
-  ShareWithSandboxedApps(g_ui->Settings().appWords);
   if (!SaveSettings(g_ui->Settings())) MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);
+  ShareWithSandboxedApps(g_ui->Settings().appWords);
   ApplyTheme(hwnd);
   ApplyBackdrop(hwnd);
   for (HWND e : {g_editWord, g_editReading, g_editSearch})
@@ -776,11 +835,11 @@ std::wstring EditText(HWND e) {
 }
 
 void ReloadWordsAndStats() {
-  g_ui->SetWords(LoadUserWords());
+  std::vector<UserWord> words = LoadUserWords();
   ShareWithSandboxedApps(g_ui->Settings().appWords);  // the list may have been rewritten
   size_t picks = 0, sentences = 0;
   LearningStats(&picks, &sentences);
-  g_ui->SetLearningStats(picks, sentences);
+  g_ui->SetWordsAndStats(std::move(words), picks, sentences);
 }
 
 void AddWordFromEdits(HWND hwnd) {
@@ -883,6 +942,7 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
         g_ui->Settings() = ZhuinSettings{};
         g_ui->Settings().resetPicks = old.resetPicks;  // counters, not preferences
         g_ui->Settings().resetSentences = old.resetSentences;
+        g_ui->Settings().reloadLearning = old.reloadLearning;
         g_ui->SetPage(g_ui->Page());
         Save(hwnd);
       }
@@ -1078,11 +1138,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ACTIVATE:
       if (LOWORD(wp) != WA_INACTIVE) {
         static unsigned long long s_lastStamp = FileStamp(SettingsPath());
+        static unsigned long long s_lastWordsStamp = FileStamp(UserWordsPath());
         const unsigned long long stamp = FileStamp(SettingsPath());
+        const unsigned long long wstamp = FileStamp(UserWordsPath());
         bool dirty = false;
         if (stamp != s_lastStamp) {
           s_lastStamp = stamp;
           g_ui->Settings() = LoadSettings();
+          g_ui->RefreshSettingsLayout();
           ApplyTheme(hwnd);
           ApplyBackdrop(hwnd);
           for (HWND e : {g_editWord, g_editReading, g_editSearch})
@@ -1091,7 +1154,17 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (g_ui->RefreshTextScale()) {
           UpdateEditFont();
+          dirty = true;
+        }
+        if (wstamp != s_lastWordsStamp) {
+          s_lastWordsStamp = wstamp;
           ReloadWordsAndStats();
+          dirty = true;
+        } else {
+          // Learning stats may have changed while typing in other apps.
+          size_t picks = 0, sentences = 0;
+          LearningStats(&picks, &sentences);
+          g_ui->SetLearningStats(picks, sentences);
           dirty = true;
         }
         if (dirty) Redraw(hwnd);
@@ -1118,7 +1191,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_ERASEBKGND:
       return 1;
-    case WM_SETTINGCHANGE:  // light / dark or text size changed in Windows
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+    case 0x0320:  // WM_DWMCOLORIZATIONCOLORCHANGED
+      g_ui->InvalidateTheme();
       ApplyTheme(hwnd);
       ApplyBackdrop(hwnd);
       if (g_ui->RefreshTextScale()) UpdateEditFont();
@@ -1153,7 +1229,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (GetCapture() == hwnd) ReleaseCapture();
       const auto a = g_ui->Click(Dip(static_cast<short>(LOWORD(lp))), Dip(static_cast<short>(HIWORD(lp))));
       Perform(hwnd, a);
-      Redraw(hwnd);
+      if (IsWindow(hwnd)) Redraw(hwnd);
       return 0;
     }
     case WM_MOUSEWHEEL:
@@ -1170,7 +1246,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       Perform(hwnd, g_ui->Key(wp, GetKeyState(VK_SHIFT) < 0));
-      Redraw(hwnd);
+      if (IsWindow(hwnd)) Redraw(hwnd);
       return 0;
     case WM_GETDLGCODE:
       return DLGC_WANTALLKEYS;
@@ -1267,8 +1343,8 @@ void TourRedraw(HWND hwnd) {
 }
 
 void TourSave(HWND hwnd) {
-  ShareWithSandboxedApps(g_tour->Settings().appWords);
   if (!SaveSettings(g_tour->Settings())) MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);
+  ShareWithSandboxedApps(g_tour->Settings().appWords);
   TourApplyAppearance(hwnd);
 }
 
@@ -1521,6 +1597,13 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       return 0;
     case WM_ACTIVATE:
       if (LOWORD(wp) != WA_INACTIVE) {
+        static unsigned long long s_tourStamp = FileStamp(SettingsPath());
+        const unsigned long long stamp = FileStamp(SettingsPath());
+        if (stamp != s_tourStamp) {
+          s_tourStamp = stamp;
+          g_tour->ReloadSettings();
+          TourApplyAppearance(hwnd);
+        }
         g_tour->SetImeActive(IsZhuinActive());
         if (g_tour->RefreshTextScale()) TourStylePractice();
         TourRedraw(hwnd);
@@ -1548,6 +1631,9 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND:
       return 1;
     case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+    case 0x0320:  // WM_DWMCOLORIZATIONCOLORCHANGED
+      g_tour->InvalidateTheme();
       TourApplyAppearance(hwnd);
       if (g_tour->RefreshTextScale()) TourStylePractice();
       TourRedraw(hwnd);
@@ -1559,7 +1645,9 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       if (wp == kTourImeTimer) {
-        if (g_tour->SetImeActive(IsZhuinActive())) TourRedraw(hwnd);
+        if (g_tour->Step() == 0 && GetForegroundWindow() == hwnd && !IsIconic(hwnd)) {
+          if (g_tour->SetImeActive(IsZhuinActive())) TourRedraw(hwnd);
+        }
         return 0;
       }
       break;
@@ -1738,43 +1826,61 @@ bool RunTourWindow(HINSTANCE inst, int show, bool* openSettingsAfter) {
   return true;
 }
 
+struct OleGuard {
+  HRESULT hr = E_FAIL;
+  OleGuard() { hr = OleInitialize(nullptr); }
+  ~OleGuard() {
+    ReleaseProfileMgr();
+    if (SUCCEEDED(hr)) OleUninitialize();
+  }
+};
+
 }  // namespace
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
+  int argc = 0;
+  LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  auto hasFlag = [&](const wchar_t* flag) {
+    for (int i = 1; argv && i < argc; ++i)
+      if (_wcsicmp(argv[i], flag) == 0) return true;
+    return false;
+  };
+  auto flagIndex = [&](const wchar_t* flag) {
+    for (int i = 1; argv && i < argc; ++i)
+      if (_wcsicmp(argv[i], flag) == 0) return i;
+    return -1;
+  };
+  struct ArgvGuard {
+    LPWSTR* p;
+    ~ArgvGuard() {
+      if (p) LocalFree(p);
+    }
+  } argvGuard{argv};
+
   // Used by the installer (no window): /enable adds Zhuin to the keyboard list, /disable removes
   // it, /default also makes it the default input method.
-  if (cmd && wcsstr(cmd, L"/retire")) {  // installer: /retire "<Program Files\Zhuin>\." "<new version folder>\."
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    int r = argv && argc >= 4 ? RetireOldVersions(argv[2], argv[3]) : 1;
-    if (argv) LocalFree(argv);
-    return r;
+  if (const int idx = flagIndex(L"/retire"); idx > 0) {
+    return (argv && idx + 2 < argc) ? RetireOldVersions(argv[idx + 1], argv[idx + 2]) : 1;
   }
   // Installer, last page (as the user): /after-install "<Program Files\Zhuin>\." "<new version folder>\." [/welcome]
-  const bool welcome = cmd && wcsstr(cmd, L"/welcome") != nullptr;
-  const bool tour = cmd && wcsstr(cmd, L"/tour") != nullptr;
-  if (cmd && wcsstr(cmd, L"/after-install")) {
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  const bool welcome = hasFlag(L"/welcome");
+  const bool tour = hasFlag(L"/tour");
+  if (const int idx = flagIndex(L"/after-install"); idx > 0) {
     // CI: /after-install <root> <new> /dry-run <file> writes what it would do, asks nothing.
     std::wstring dryRun;
-    for (int i = 4; argv && i + 1 < argc; ++i)
-      if (_wcsicmp(argv[i], L"/dry-run") == 0) dryRun = argv[i + 1];
-    if (argv && argc >= 4) RestartProgramsUsingOldVersion(argv[2], argv[3], dryRun);
-    if (argv) LocalFree(argv);
+    if (const int dr = flagIndex(L"/dry-run"); dr > 0 && dr + 1 < argc) dryRun = argv[dr + 1];
+    if (argv && idx + 2 < argc) RestartProgramsUsingOldVersion(argv[idx + 1], argv[idx + 2], dryRun);
     if (!welcome) return 0;  // else: open the interactive onboarding tour (first install)
   }
-  if (cmd && wcsstr(cmd, L"/enable")) {  // also run by the installer after an install or upgrade
-    return AddToKeyboards() ? 0 : 1;
-  }
-  if (cmd && wcsstr(cmd, L"/disable")) return RemoveFromKeyboards() ? 0 : 1;
-  if (cmd && wcsstr(cmd, L"/default")) return MakeDefault() ? 0 : 1;
-  if (cmd && wcsstr(cmd, L"/uninstall")) {  // the Start menu's "Uninstall Zhuin"
+  if (hasFlag(L"/enable")) return AddToKeyboards() ? 0 : 1;
+  if (hasFlag(L"/disable")) return RemoveFromKeyboards() ? 0 : 1;
+  if (hasFlag(L"/default")) return MakeDefault() ? 0 : 1;
+  if (hasFlag(L"/uninstall")) {  // the Start menu's "Uninstall Zhuin"
     Uninstall(nullptr);
     return 0;
   }
   g_hInst = inst;
-  OleInitialize(nullptr);  // file dialogs, RichEdit native TSF & TSF profile APIs
+  OleGuard ole;  // file dialogs, RichEdit native TSF & TSF profile APIs
 
   // Per-monitor DPI (sharp text on every monitor); older systems: system DPI.
   using SetCtx = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
@@ -1789,7 +1895,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   if (!d2create || FAILED(d2create(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &opts, reinterpret_cast<void**>(&g_d2d)))) {
     MessageBoxW(nullptr, L"無法顯示設定畫面（Direct2D 無法使用）。\n將以記事本開啟設定檔 settings.ini。", L"Zhuin", MB_ICONWARNING);
     SaveSettings(LoadSettings());
-    ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + SettingsPath() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    ShellExecuteW(nullptr, L"open", SystemExePath(L"notepad.exe").c_str(), (L"\"" + SettingsPath() + L"\"").c_str(), nullptr,
+                  SW_SHOWNORMAL);
     return 1;
   }
 
@@ -1800,6 +1907,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
       g_d2d->Release();
       return 0;
     }
+    if (openSettings) {
+      if (HWND existing = FindWindowW(L"ZhuinSettings", nullptr)) {
+        if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+        SetForegroundWindow(existing);
+        g_d2d->Release();
+        return 0;
+      }
+    }
   }
 
   SettingsUI ui;
@@ -1807,7 +1922,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
     g_d2d->Release();
     MessageBoxW(nullptr, L"無法顯示設定畫面（DirectWrite 無法使用）。\n將以記事本開啟設定檔 settings.ini。", L"Zhuin", MB_ICONWARNING);
     SaveSettings(LoadSettings());
-    ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + SettingsPath() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    ShellExecuteW(nullptr, L"open", SystemExePath(L"notepad.exe").c_str(), (L"\"" + SettingsPath() + L"\"").c_str(), nullptr,
+                  SW_SHOWNORMAL);
     return 1;
   }
   ui.SetAboutInfo(InstalledVersion(), ModelInfo(), UserDataDir());
@@ -1831,7 +1947,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
   AdjustWindowRect(&r, style, FALSE);
   HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Zhuin 注音輸入法 設定", style, CW_USEDEFAULT, CW_USEDEFAULT,
                               r.right - r.left, r.bottom - r.top, nullptr, nullptr, inst, nullptr);
-  if (!hwnd) return 1;
+  if (!hwnd) {
+    g_d2d->Release();
+    return 1;
+  }
   ShowWindow(hwnd, show);
   UpdateWindow(hwnd);
 

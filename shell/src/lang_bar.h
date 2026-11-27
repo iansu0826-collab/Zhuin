@@ -14,6 +14,7 @@ struct ModeController {
   virtual void OpenUserWords() = 0;
   virtual bool IsSimplified() const = 0;
   virtual void ToggleSimplified() = 0;
+  virtual bool AllowExternalApps() const { return true; }
 
  protected:
   ~ModeController() = default;
@@ -53,7 +54,9 @@ class LangBarButton : public ITfLangBarItemButton, public ITfSource {
 
  private:
   ~LangBarButton();
+  HWND EnsureMenuOwner();
   LONG refs_ = 1;
   ModeController* owner_;
   ITfLangBarItemSink* sink_ = nullptr;
+  HWND menuOwner_ = nullptr;
 };

@@ -33,6 +33,19 @@ impl Syllable {
     pub fn from_raw(v: u16) -> Self {
         Syllable(v)
     }
+    /// Validate and construct a `Syllable` from untrusted serialized bits.
+    pub fn try_from_raw(v: u16) -> Option<Self> {
+        let s = Syllable(v);
+        if (v >> 14) != 0
+            || s.initial() as usize > INITIALS.len()
+            || s.medial() as usize > MEDIALS.len()
+            || s.final_() as usize > FINALS.len()
+            || s.tone() > 5
+        {
+            return None;
+        }
+        Some(s)
+    }
     pub fn raw(self) -> u16 {
         self.0
     }
@@ -61,14 +74,14 @@ impl fmt::Display for Syllable {
         if self.tone() == 5 {
             write!(f, "{}", TONE5)?;
         }
-        if self.initial() > 0 {
-            write!(f, "{}", INITIALS[self.initial() as usize - 1])?;
+        if let Some(c) = self.initial().checked_sub(1).and_then(|i| INITIALS.get(i as usize)) {
+            write!(f, "{}", c)?;
         }
-        if self.medial() > 0 {
-            write!(f, "{}", MEDIALS[self.medial() as usize - 1])?;
+        if let Some(c) = self.medial().checked_sub(1).and_then(|i| MEDIALS.get(i as usize)) {
+            write!(f, "{}", c)?;
         }
-        if self.final_() > 0 {
-            write!(f, "{}", FINALS[self.final_() as usize - 1])?;
+        if let Some(c) = self.final_().checked_sub(1).and_then(|i| FINALS.get(i as usize)) {
+            write!(f, "{}", c)?;
         }
         match self.tone() {
             2 => write!(f, "{}", TONE2),

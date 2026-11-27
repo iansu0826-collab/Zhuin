@@ -1,5 +1,7 @@
 /* C ABI of zhuin_ffi.dll (crate `zhuin-ffi`). All strings are UTF-8, NUL-terminated.
- * Every function is safe to call with NULL arguments (it then fails gracefully). */
+ * Every function is safe to call with NULL arguments (it then fails gracefully).
+ * Thread safety: callers MUST serialize all calls on a ZhuinEngine and every ZhuinSession bound
+ * to it (session calls internally access `&mut ZhuinEngine`). */
 #ifndef ZHUIN_H
 #define ZHUIN_H
 #include <stdint.h>
@@ -101,6 +103,7 @@ int32_t zhuin_session_choosing(ZhuinSession*);     /* candidate list or symbol m
 uint32_t zhuin_session_candidate_count(ZhuinSession*);  /* rows on this page */
 const char* zhuin_session_candidate_text(ZhuinSession*, uint32_t i);
 const char* zhuin_session_candidate_label(ZhuinSession*, uint32_t i);
+/* Highlighted row within the page (UINT32_MAX when no row is highlighted, e.g. associated phrases). */
 uint32_t zhuin_session_candidate_selected(ZhuinSession*);
 /* Mouse click on row `row` of the current page. Returns 1 if a list was open; then read commit/preedit. */
 int32_t zhuin_session_select_row(ZhuinSession*, uint32_t row);
@@ -143,6 +146,8 @@ void zhuin_session_set_context(ZhuinSession*, const char* text_before);
    "fuzzy_ch_c", "fuzzy_sh_s" of zhuin_session_set_option switch fuzzy sounds, "typo_adjacent"
    adjacent-key typos (a symbol typed with the key next to it: ㄎㄧˇ finds 你). */
 int32_t zhuin_session_reconvert(ZhuinSession*, const char* text);
+/* Clear the session's rolling document history and LM context (e.g., on password fields). Optional. */
+void zhuin_session_clear_history(ZhuinSession*);
 
 #ifdef __cplusplus
 }

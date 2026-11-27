@@ -28,6 +28,7 @@
 //   while Ctrl Chinese punctuation stays full-width unless HalfWidthFullPunct is turned off.
 class TextService : public ITfTextInputProcessorEx,
                     public ITfThreadMgrEventSink,
+                    public ITfThreadFocusSink,
                     public ITfKeyEventSink,
                     public ITfCompositionSink,
                     public DisplayAttributeProvider,
@@ -52,6 +53,10 @@ class TextService : public ITfTextInputProcessorEx,
   STDMETHODIMP OnPushContext(ITfContext*) override { return S_OK; }
   STDMETHODIMP OnPopContext(ITfContext*) override { return S_OK; }
 
+  // ITfThreadFocusSink
+  STDMETHODIMP OnSetThreadFocus() override { return S_OK; }
+  STDMETHODIMP OnKillThreadFocus() override;
+
   // ITfKeyEventSink
   STDMETHODIMP OnSetFocus(BOOL) override { return S_OK; }
   STDMETHODIMP OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) override;
@@ -74,6 +79,7 @@ class TextService : public ITfTextInputProcessorEx,
   void OpenUserWords() override;
   bool IsSimplified() const override { return settings_.simplified; }
   void ToggleSimplified() override;
+  bool AllowExternalApps() const override { return !restrictedContext_; }
 
  private:
   ~TextService();
@@ -87,14 +93,15 @@ class TextService : public ITfTextInputProcessorEx,
   static bool TranslateKey(WPARAM vk, KeyInfo* out);
   static wchar_t ToChar(WPARAM vk, LPARAM lp);
 
-  void ApplyResult(ITfContext* ctx);   // render session state: commit text, preedit, candidates
+  void ApplyResult(ITfContext* ctx, bool async = false);  // render session state: commit text, preedit, candidates
   void UpdateCandidates();
+  void FinishNoticeAndHint(bool composing, const std::wstring& notice, const std::wstring& hint);
   // "選取：…　Enter 加入自訂詞彙" for a Shift+arrows selection in the composition; "" if none.
   static std::wstring SelectionHint(const std::wstring& preedit, std::pair<unsigned, unsigned> sel);
   // Focus lost / deactivate / mode switch: commit what is there. keepInside: a commit that ends
   // inside a bracket pair leaves the caret there (not when the focus moved away).
   void AbortAndReset(bool keepInside = false);
-  void CheckReload();                  // settings / user words changed on disk?
+  void CheckReload(bool force = false);  // settings / user words changed on disk?
   void InsertText(ITfContext* ctx, const std::wstring& text);
   void OnPick(int row);                // mouse click on a candidate / symbol row
   void OnPage(int delta);              // mouse wheel / page arrows on the candidate window
@@ -112,15 +119,20 @@ class TextService : public ITfTextInputProcessorEx,
   bool StartReconversion(ITfContext* ctx);        // Ctrl+Alt+R: the selection (or last word) back into the composition
   void SetChinese(bool on, bool remember);
 
-  HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn);
+  HRESULT Run(ITfContext* ctx, std::function<HRESULT(TfEditCookie)> fn, bool async = false);
   // sel: [first, second) highlighted (Shift+arrows), or first == second for none.
   HRESULT SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret,
                              std::pair<unsigned, unsigned> sel = {0, 0}, std::pair<unsigned, unsigned> word = {0, 0});
   HRESULT EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText);
+  void AnchorAtCaretInSession(TfEditCookie ec, ITfContext* ctx);
+  bool CheckNextCharInSession(TfEditCookie ec, ITfContext* ctx, wchar_t close);
+  bool ComputeRestrictedContext() const;
 
   ITfThreadMgr* threadMgr_ = nullptr;
   TfClientId clientId_ = TF_CLIENTID_NULL;
+  DWORD activateFlags_ = 0;
   DWORD threadMgrSinkCookie_ = TF_INVALID_COOKIE;
+  DWORD threadFocusSinkCookie_ = TF_INVALID_COOKIE;
   TfGuidAtom displayAttrAtom_ = TF_INVALID_GUIDATOM;
   TfGuidAtom displayAttrSelAtom_ = TF_INVALID_GUIDATOM;
   TfGuidAtom displayAttrWordAtom_ = TF_INVALID_GUIDATOM;
@@ -133,6 +145,9 @@ class TextService : public ITfTextInputProcessorEx,
   CandidateWindow window_;
   ZhuinSettings settings_;
   unsigned long long settingsStamp_ = ~0ULL, wordsStamp_ = ~0ULL, quickStamp_ = ~0ULL;
+  ULONGLONG lastReloadCheck_ = 0;
+  ITfContext* lastFieldCtx_ = nullptr;
+  ULONGLONG lastFieldTick_ = 0;
   int resetPicks_ = 0, resetSentences_ = 0;  // learning-reset counters already applied
   int reloadLearning_ = 0;
   CandidateUIElement* uiElement_ = nullptr;
@@ -158,8 +173,9 @@ class TextService : public ITfTextInputProcessorEx,
   // A list opened with nothing composed (symbol menu, Ctrl+[, associated phrases): the candidate
   // window goes under the caret.
   void AnchorAtCaret(ITfContext* ctx);
-  bool asyncEdit_ = false;  // edit sessions requested outside key events must be asynchronous
   RECT anchor_ = {};
   HWND viewWnd_ = nullptr;  // the document's window (owner of the candidate window in immersive mode)
-  bool Immersive();         // Start search, Store apps: TF_TMF_IMMERSIVEMODE
+  bool immersive_ = false;
+  bool restrictedContext_ = false;  // secure mode, non-Default desktop, SYSTEM, AppContainer, or elevated
+  bool Immersive() const { return immersive_; }
 };

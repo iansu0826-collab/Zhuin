@@ -45,6 +45,7 @@ class EngineHost {
   void ResetLearning(bool picks, bool sentences);
   void Flush();
   void Reset();
+  void ClearHistory();
   void SetContext(const std::wstring& before);  // text before the cursor
   bool Reconvert(const std::wstring& text);     // committed text back into the composition
 
@@ -71,6 +72,7 @@ class EngineHost {
  private:
   static bool SwapEngineIfIdle();  // with the call lock held
   void Sync();  // before a call that may learn: this field's learning setting on the shared engine
+  void ApplySettingsLocked(const ZhuinSettings& s);  // with the call lock held
   bool fullWidth_ = false;
   bool private_ = false;
   bool learn_ = true;

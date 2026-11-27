@@ -43,6 +43,7 @@ class TourUI {
   bool Init();  // DirectWrite; false if unavailable
   ZhuinSettings& Settings() { return s_; }
   void ReloadSettings();
+  void InvalidateTheme() { sysThemeValid_ = false; }
   void SetVersion(std::wstring version);
   void SetSize(float wDip, float hDip);
   void SetMica(bool on) { mica_ = on; }
@@ -138,6 +139,7 @@ class TourUI {
   bool CreateFormats();
   void ReleaseFormats();
   void BuildSteps();
+  void EnsureSystemTheme() const;
   void Layout();
   Palette Colors() const;
   float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const;
@@ -167,6 +169,11 @@ class TourUI {
   float ts_ = 1.0f;
   bool animate_ = true;
   bool mica_ = false;
+  mutable bool sysThemeValid_ = false;
+  mutable bool sysDark_ = false;
+  mutable bool sysHighContrast_ = false;
+  mutable COLORREF sysAccent_ = RGB(0, 103, 192);
+  float previewW_ = 0, previewH_ = 0;
   bool imeActive_ = false;
   bool defaultDone_ = false;
   bool practiceFocused_ = false;

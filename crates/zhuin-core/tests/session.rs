@@ -1675,10 +1675,13 @@ fn f1_remembers_mixed_preferences_and_personal_english_words() {
     assert_eq!(cands[1].trim(), "up", "promoted to slot 1: {cands:?}");
     s.reset();
 
-    // 2. Committing an OOV English word learns it as a personal English word.
+    // 2. Committing an unselected OOV English word must NOT auto-persist it (privacy),
+    // while explicitly recorded personal English words still protect trailing tone keys and splits.
     typ(&mut s, &mut e, "mycorp ");
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "mycorp ");
+    assert!(!e.is_known_english("mycorp"));
+    e.record_mixed_pref("mycorp", true);
     assert!(e.is_known_english("mycorp"));
     // Learned personal word now protects trailing tone keys and enables 2-key / 1-key Chinese splits.
     typ(&mut s, &mut e, "mycorp4");

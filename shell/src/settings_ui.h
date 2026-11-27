@@ -55,6 +55,9 @@ class SettingsUI {
   void SetAboutInfo(std::wstring version, std::wstring model, std::wstring userDir);
   void SetWords(std::vector<UserWord> words);
   void SetLearningStats(size_t picks, size_t sentences);
+  void SetWordsAndStats(std::vector<UserWord> words, size_t picks, size_t sentences);
+  void RefreshSettingsLayout();
+  void InvalidateTheme() { sysThemeValid_ = false; }
   void SetMica(bool on) { mica_ = on; }  // the window has a Mica backdrop: draw a transparent background
   bool Dark() const;                     // the theme in use (title bar, Mica tint)
   bool UsesPreset() const;               // a fixed palette (paper, deep sea, vivid): drawn opaque, no Mica
@@ -135,6 +138,8 @@ class SettingsUI {
   bool CreateFormats();
   void ReleaseFormats();
   void BuildPages();
+  void RebuildHelpPage();
+  void EnsureSystemTheme() const;
   void Layout();
   Palette Colors() const;
   float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const;
@@ -178,6 +183,11 @@ class SettingsUI {
   int toggleItem_ = -1;     // switch that is moving
   bool animate_ = true;
   bool mica_ = false;
+  mutable bool sysThemeValid_ = false;
+  mutable bool sysDark_ = false;
+  mutable bool sysHighContrast_ = false;
+  mutable COLORREF sysAccent_ = RGB(0, 103, 192);
+  float previewW_ = 0, previewH_ = 0;
   std::wstring actionData_;
   std::wstring version_, model_, userDir_;
   std::vector<UserWord> words_;

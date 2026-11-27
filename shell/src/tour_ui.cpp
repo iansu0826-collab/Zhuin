@@ -73,11 +73,17 @@ float Progress(double start, double ms) {
 float EaseOut(float t) { return 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t); }
 
 CandidateList SampleList(const ZhuinSettings& s) {
+  auto label = [&](size_t idx) -> std::wstring {
+    if (idx < s.selectKeys.size()) return std::wstring(1, s.selectKeys[idx]);
+    return std::to_wstring(idx + 1);
+  };
   CandidateList l;
   if (s.emojiUnnumbered)
-    l.rows = {{L"1", L"這個"}, {L"2", L"這各"}, {L"3", L"個"}, {L"4", L"各"}, {L" ", L"😀"}, {L" ", L"👍"}, {L"5", L"iPhone"}};
+    l.rows = {{label(0), L"這個"}, {label(1), L"這各"}, {label(2), L"個"}, {label(3), L"各"},
+              {L" ", L"😀"},       {L" ", L"👍"},       {label(4), L"iPhone"}};
   else
-    l.rows = {{L"1", L"這個"}, {L"2", L"這各"}, {L"3", L"個"}, {L"4", L"各"}, {L"5", L"😀"}, {L"6", L"👍"}, {L"7", L"iPhone"}};
+    l.rows = {{label(0), L"這個"}, {label(1), L"這各"}, {label(2), L"個"}, {label(3), L"各"},
+              {label(4), L"😀"},   {label(5), L"👍"},   {label(6), L"iPhone"}};
   l.infos = {1 | 0x100, 1, 2 | 0x200, 2, 3, 3, 4};
   l.selected = 0;
   l.page = 0;
@@ -214,7 +220,16 @@ bool TourUI::CreateFormats() {
 
 void TourUI::ReloadSettings() {
   s_ = LoadSettings();
+  sysThemeValid_ = false;
   Layout();
+}
+
+void TourUI::EnsureSystemTheme() const {
+  if (sysThemeValid_) return;
+  sysHighContrast_ = HighContrast();
+  sysDark_ = UserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
+  sysAccent_ = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  sysThemeValid_ = true;
 }
 
 void TourUI::SetVersion(std::wstring version) {
@@ -354,17 +369,19 @@ COLORREF TourUI::EffectiveAccent() const {
 int TourUI::EffectiveShade() const { return s_.uiAccent == 0 ? s_.accentShade : s_.uiAccentShade; }
 
 bool TourUI::UsesPreset() const {
+  EnsureSystemTheme();
   CandidateWindow::PresetColors pr;
-  return !(s_.theme == 0 && HighContrast()) && CandidateWindow::Preset(EffectivePalette(), &pr);
+  return !(s_.theme == 0 && sysHighContrast_) && CandidateWindow::Preset(EffectivePalette(), &pr);
 }
 
 bool TourUI::Dark() const {
-  if (HighContrast() && s_.theme == 0) return false;
+  EnsureSystemTheme();
+  if (sysHighContrast_ && s_.theme == 0) return false;
   CandidateWindow::PresetColors pr;
   if (CandidateWindow::Preset(EffectivePalette(), &pr)) return pr.dark;
   if (s_.theme == 1) return false;
   if (s_.theme == 2) return true;
-  return UserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
+  return sysDark_;
 }
 
 bool TourUI::AnimationsOn() const {
@@ -385,12 +402,13 @@ float TourUI::RailHighlightTop() const {
 }
 
 TourUI::Palette TourUI::Colors() const {
+  EnsureSystemTheme();
   const COLORREF white = RGB(255, 255, 255), black = RGB(0, 0, 0);
   auto onAccent = [&](COLORREF a) {
     const float l = 0.299f * GetRValue(a) + 0.587f * GetGValue(a) + 0.114f * GetBValue(a);
     return l > 150 ? black : white;
   };
-  if (s_.theme == 0 && HighContrast()) {
+  if (s_.theme == 0 && sysHighContrast_) {
     const COLORREF win = GetSysColor(COLOR_WINDOW), text = GetSysColor(COLOR_WINDOWTEXT), hl = GetSysColor(COLOR_HIGHLIGHT);
     return {win, win, win, text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT),
             win, text, hl, hl, win, hl, win, win, text, text,
@@ -423,7 +441,7 @@ TourUI::Palette TourUI::Colors() const {
             Mix(pr.bg, pr.text, pr.dark ? 0.36f : 0.30f),
             1, 1, 1, 1, 1, 1, pr.dark ? 0.06f : 0.045f, pr.dark ? 0.11f : 0.08f, pr.dark, false};
   }
-  const COLORREF system = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  const COLORREF system = sysAccent_;
   const COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : system, EffectiveShade());
   if (Dark()) {
     const COLORREF a = Mix(accent, white, 0.32f);
@@ -461,7 +479,8 @@ TourUI::Palette TourUI::Colors() const {
 }
 
 void TourUI::EditColors(COLORREF* bg, COLORREF* text) const {
-  if (s_.theme == 0 && HighContrast()) {
+  EnsureSystemTheme();
+  if (s_.theme == 0 && sysHighContrast_) {
     *bg = GetSysColor(COLOR_WINDOW);
     *text = GetSysColor(COLOR_WINDOWTEXT);
   } else if (UsesPreset()) {
@@ -478,7 +497,8 @@ void TourUI::EditColors(COLORREF* bg, COLORREF* text) const {
 }
 
 COLORREF TourUI::SwatchColor(const Item& it, int code) const {
-  const COLORREF system = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  EnsureSystemTheme();
+  const COLORREF system = sysAccent_;
   if (code == kSwatchWindows) return system;
   if (code == kSwatchCustom) return it.customGet ? it.customGet(s_) : system;
   return kAccentChoices[std::clamp(code, 0, 6)];
@@ -922,11 +942,16 @@ void TourUI::Layout() {
   // 3. Live CandidateWindow preview stage (step 5)
   previewCard_ = {};
   if (st.hasPreview) {
+    CandidateWindow::Style cst = CandidateStyle(s_);
+    cst.zoom = false;
     sample_->SetFontSize(s_.fontSize);
-    sample_->SetStyle(CandidateStyle(s_));
-    float pw = 0, ph = 0;
-    sample_->DrawSample(nullptr, SampleList(s_), 0, 0, &pw, &ph);
-    const float stageH = std::max(150.0f, ph + 44.0f);
+    sample_->SetStyle(cst);
+    previewW_ = 0;
+    previewH_ = 0;
+    sample_->DrawSample(nullptr, SampleList(s_), 0, 0, &previewW_, &previewH_);
+    const float avail = std::max(120.0f, colW - 36.0f);
+    const float scale = previewW_ > avail && previewW_ > 0 ? avail / previewW_ : 1.0f;
+    const float stageH = std::max(150.0f, previewH_ * scale + 56.0f);
     previewCard_ = {left, y, right, y + stageH};
     y += stageH + 16.0f;
   }
@@ -1328,26 +1353,28 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
     fillRound(previewCard_, kRadius, p.card, p.cardA);
     strokeRound(previewCard_, kRadius, p.cardBorder, p.cardBorderA);
 
-    // Subtle decorative dot grid backdrop so acrylic & contrast shine
+    // Subtle decorative dot grid backdrop (axis-aligned rects are much cheaper than hundreds of ellipses)
     const COLORREF dotColor = p.dark ? RGB(255, 255, 255) : RGB(0, 0, 0);
     brush->SetColor(Color(dotColor, p.dark ? 0.06f : 0.055f));
-    for (float gx = previewCard_.left + 16.0f; gx < previewCard_.right - 12.0f; gx += 18.0f) {
-      for (float gy = previewCard_.top + 16.0f; gy < previewCard_.bottom - 12.0f; gy += 18.0f) {
-        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(gx, gy), 1.0f, 1.0f), brush);
+    for (float gx = previewCard_.left + 18.0f; gx < previewCard_.right - 14.0f; gx += 24.0f) {
+      for (float gy = previewCard_.top + 18.0f; gy < previewCard_.bottom - 14.0f; gy += 24.0f) {
+        rt->FillRectangle(D2D1::RectF(gx, gy, gx + 1.5f, gy + 1.5f), brush);
       }
     }
     const Rect lblPill = {previewCard_.left + 14.0f, previewCard_.top + 12.0f, previewCard_.left + 92.0f, previewCard_.top + 34.0f};
     fillRound(lblPill, 11.0f, p.accent, p.dark ? 0.24f : 0.13f);
     centered(L"即時預覽", smallBoldFmt_, lblPill, p.accent);
 
-    sample_->SetFontSize(s_.fontSize);
-    sample_->SetStyle(CandidateStyle(s_));
-    const CandidateList sampleList = SampleList(s_);
-    float pw = 0, ph = 0;
-    sample_->DrawSample(nullptr, sampleList, 0, 0, &pw, &ph);
-    const float sx = std::round(previewCard_.left + (previewCard_.right - previewCard_.left - pw) / 2.0f);
-    const float sy = std::round(previewCard_.top + (previewCard_.bottom - previewCard_.top - ph) / 2.0f);
-    sample_->DrawSample(rt, sampleList, sx, sy, &pw, &ph);
+    const float pw = previewW_, ph = previewH_;
+    const float avail = std::max(120.0f, (previewCard_.right - previewCard_.left) - 36.0f);
+    const float scale = pw > avail && pw > 0 ? avail / pw : 1.0f;
+    const float sx = std::round(previewCard_.left + ((previewCard_.right - previewCard_.left) - pw * scale) / 2.0f);
+    const float sy = std::round(previewCard_.top + 38.0f + ((previewCard_.bottom - previewCard_.top - 48.0f) - ph * scale) / 2.0f);
+    D2D1_MATRIX_3X2_F cur;
+    rt->GetTransform(&cur);
+    rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(sx, sy) * cur);
+    sample_->DrawSample(rt, SampleList(s_), 0, 0, nullptr, nullptr);
+    rt->SetTransform(cur);
   }
 
   // 4. Items (settings & guide cards)
@@ -1584,8 +1611,7 @@ bool TourUI::MouseDown(float x, float y) {
 
 bool TourUI::MouseMove(float x, float y) {
   if (dragItem_ >= 0) {
-    SliderAt(dragItem_, x);
-    return true;
+    return SliderAt(dragItem_, x);
   }
   int rail = -1, item = -1, swatch = -1, ctrl = 0;
   const float viewBottom = h_ - footerH_;

@@ -132,3 +132,5 @@ void OpenUserWordsFile();
 void OpenQuickTextFile();
 // Opens %APPDATA%\Zhuin in Explorer.
 void OpenUserDataFolder();
+// Full path to an executable in %SystemRoot%\System32 (e.g. notepad.exe, msiexec.exe).
+std::wstring SystemExePath(const wchar_t* name);

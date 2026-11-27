@@ -177,14 +177,28 @@ COLORREF CandidateWindow::SystemAccent() {
 }
 
 CandidateWindow::~CandidateWindow() {
-  Release(rt_);
-  Release(zoomRt_);
+  ReleaseTarget();
+  ReleaseZoomTarget();
   ReleaseFormats();
   Release(dwrite_);
   Release(d2d_);
-  if (zoom_) DestroyWindow(zoom_);
-  if (hwnd_) DestroyWindow(hwnd_);
+  if (zoom_ && IsWindow(zoom_)) DestroyWindow(zoom_);
+  if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
   if (gdiFont_) DeleteObject(gdiFont_);
+}
+
+void CandidateWindow::ReleaseTarget() {
+  Release(brush_);
+  Release(rt_);
+  rtW_ = rtH_ = 0;
+  rtDpi_ = 0;
+}
+
+void CandidateWindow::ReleaseZoomTarget() {
+  Release(zoomBrush_);
+  Release(zoomRt_);
+  zoomRtW_ = zoomRtH_ = 0;
+  zoomRtDpi_ = 0;
 }
 
 void CandidateWindow::SetFontSize(int pt) {
@@ -200,6 +214,7 @@ void CandidateWindow::SetFontSize(int pt) {
 void CandidateWindow::SetStyle(const Style& s) {
   const bool fonts = s.font != style_.font || s.readingFont != style_.readingFont;
   style_ = s;
+  paletteValid_ = false;
   if (fonts) {
     ReleaseFormats();
     if (gdiFont_) {
@@ -219,7 +234,17 @@ void CandidateWindow::ReleaseFormats() {
 }
 
 bool CandidateWindow::EnsureWindow() {
-  if (hwnd_) return true;
+  if (hwnd_ && IsWindow(hwnd_)) return true;
+  if (hwnd_) {
+    ReleaseTarget();
+    hwnd_ = nullptr;
+    backdropStateValid_ = false;
+  }
+  if (zoom_ && !IsWindow(zoom_)) {
+    ReleaseZoomTarget();
+    zoom_ = nullptr;
+    zoomBackdropStateValid_ = false;
+  }
   if (!g_classRegistered) {
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -246,11 +271,13 @@ bool CandidateWindow::EnsureWindow() {
   // Windows 11: rounded corners with a DWM-drawn border. Earlier versions draw our own border.
   dwmCorners_ = SUCCEEDED(DwmSetAttr(hwnd_, kDwmCornerPreference, &kDwmRound, sizeof(kDwmRound)));
   // The enlarged glyph: never takes the mouse (WS_EX_TRANSPARENT) or the focus.
-  zoom_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, kZoomClass, L"",
-                          WS_POPUP, 0, 0, 10, 10, owner_, nullptr, g_hInst, this);
-  if (zoom_) {
-    SetWindowLongPtrW(zoom_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-    DwmSetAttr(zoom_, kDwmCornerPreference, &kDwmRound, sizeof(kDwmRound));
+  if (!zoom_) {
+    zoom_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, kZoomClass, L"",
+                            WS_POPUP, 0, 0, 10, 10, owner_, nullptr, g_hInst, this);
+    if (zoom_) {
+      SetWindowLongPtrW(zoom_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+      DwmSetAttr(zoom_, kDwmCornerPreference, &kDwmRound, sizeof(kDwmRound));
+    }
   }
   return true;
 }
@@ -260,8 +287,8 @@ bool CandidateWindow::EnsureFactories() {
   if (factoriesFailed_) return false;
   using D2DCreate = HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
   using DWCreate = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
-  auto d2create = Proc<D2DCreate>(SystemLib(L"d2d1.dll"), "D2D1CreateFactory");
-  auto dwcreate = Proc<DWCreate>(SystemLib(L"dwrite.dll"), "DWriteCreateFactory");
+  static D2DCreate d2create = Proc<D2DCreate>(SystemLib(L"d2d1.dll"), "D2D1CreateFactory");
+  static DWCreate dwcreate = Proc<DWCreate>(SystemLib(L"dwrite.dll"), "DWriteCreateFactory");
   D2D1_FACTORY_OPTIONS opts = {D2D1_DEBUG_LEVEL_NONE};
   if (!d2create || !dwcreate ||
       FAILED(d2create(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &opts, reinterpret_cast<void**>(&d2d_))) ||
@@ -384,6 +411,7 @@ void CandidateWindow::LayoutDip() {
   dots_.clear();
   const std::wstring head = HeaderText();
   const bool readingTag = title_.empty() && !head.empty();
+  headerTagW_ = readingTag ? MeasureDip(head, readingFmt_) + 18 : 0;
   const float aw = std::round(smallH * 1.25f);  // a page arrow button
   // Only ordinary candidates (no menu title) can be expanded into a grid: they get a chevron.
   const bool expandable = title_.empty();
@@ -548,11 +576,14 @@ void CandidateWindow::LayoutDip() {
   heightDip_ = std::ceil(ft + footerH + kPad);
 }
 
-CandidateWindow::Palette CandidateWindow::CurrentPalette() const {
+const CandidateWindow::Palette& CandidateWindow::CurrentPalette() const {
+  if (paletteValid_) return palette_;
   if (HighContrastOn()) {
     COLORREF hl = GetSysColor(COLOR_HIGHLIGHT), text = GetSysColor(COLOR_WINDOWTEXT);
-    return {GetSysColor(COLOR_WINDOW), text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT), hl, hl, 0.35f, 1.0f, true,
-            text, text, false};
+    palette_ = {GetSysColor(COLOR_WINDOW), text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT), hl, hl, 0.35f, 1.0f, true,
+                text, text, false};
+    paletteValid_ = true;
+    return palette_;
   }
   PresetDef pr = kPresets[0];
   if (style_.palette > 0 && style_.palette < static_cast<int>(std::size(kPresets))) {
@@ -570,10 +601,11 @@ CandidateWindow::Palette CandidateWindow::CurrentPalette() const {
     accent = Mix(accent, style_.accentShade > 0 ? RGB(255, 255, 255) : RGB(0, 0, 0), k);
   }
   if (pr.dark) accent = Mix(accent, RGB(255, 255, 255), style_.palette > 0 ? 0.1f : 0.35f);  // lighter reads better on dark
-  Palette p = {pr.bg, pr.text, pr.label, pr.border, accent, pr.text, pr.text, accent,
-               pr.dark ? 0.08f : 0.05f, pr.dark ? 0.26f : 0.15f, false,
-               Mix(pr.text, pr.bg, 0.55f), Mix(pr.border, pr.bg, 0.35f), pr.dark};
-  return p;
+  palette_ = {pr.bg, pr.text, pr.label, pr.border, accent, pr.text, pr.text, accent,
+              pr.dark ? 0.08f : 0.05f, pr.dark ? 0.26f : 0.15f, false,
+              Mix(pr.text, pr.bg, 0.55f), Mix(pr.border, pr.bg, 0.35f), pr.dark};
+  paletteValid_ = true;
+  return palette_;
 }
 
 CandidateWindow::RectF CandidateWindow::HighlightRect() const {
@@ -590,7 +622,14 @@ CandidateWindow::RectF CandidateWindow::HighlightRect() const {
 
 void CandidateWindow::Draw(ID2D1RenderTarget* rt, const Palette& p, bool embedded) {
   ID2D1SolidColorBrush* brush = nullptr;
-  if (FAILED(rt->CreateSolidColorBrush(ColorF(p.text), &brush))) return;
+  bool ownBrush = false;
+  if (rt == rt_) {
+    if (!brush_ && FAILED(rt->CreateSolidColorBrush(ColorF(p.text), &brush_))) return;
+    brush = brush_;
+  } else {
+    if (FAILED(rt->CreateSolidColorBrush(ColorF(p.text), &brush))) return;
+    ownBrush = true;
+  }
   const float W = widthDip_, H = heightDip_;
   const bool horizontal = style_.horizontal && gridCols_ == 0;
   if (embedded) {  // inside another window: a rounded panel like the Windows 11 popup
@@ -611,7 +650,7 @@ void CandidateWindow::Draw(ID2D1RenderTarget* rt, const Palette& p, bool embedde
   const std::wstring head = HeaderText();
   if (!head.empty()) {
     if (title_.empty() && !p.highContrast) {  // the reading, as a tag
-      const float tw = MeasureDip(head, readingFmt_) + 18;
+      const float tw = headerTagW_;
       const float ph = std::min(header_.bottom - header_.top - 6, fontPt_ * 96.0f / 72.0f * 1.35f);
       const float cy = (header_.top + header_.bottom) / 2 + (horizontal ? 0 : 1);
       const float left = horizontal ? header_.left + 4 : header_.left + 6;
@@ -757,21 +796,28 @@ void CandidateWindow::Draw(ID2D1RenderTarget* rt, const Palette& p, bool embedde
       }
     }
   }
-  brush->Release();
+  if (ownBrush) brush->Release();
 }
 
 void CandidateWindow::DrawZoom(ID2D1RenderTarget* rt, const Palette& p, float w, float h, bool embedded) {
   if (!embedded && zoomBackdrop_) rt->Clear(ColorF(p.bg, std::clamp(style_.opacity, 30, 100) / 100.0f));
   else rt->Clear(ColorF(p.bg));
   ID2D1SolidColorBrush* brush = nullptr;
-  if (FAILED(rt->CreateSolidColorBrush(ColorF(p.text), &brush))) return;
+  bool ownBrush = false;
+  if (rt == zoomRt_) {
+    if (!zoomBrush_ && FAILED(rt->CreateSolidColorBrush(ColorF(p.text), &zoomBrush_))) return;
+    brush = zoomBrush_;
+  } else {
+    if (FAILED(rt->CreateSolidColorBrush(ColorF(p.text), &brush))) return;
+    ownBrush = true;
+  }
   if (!dwmCorners_ || p.highContrast) {
     brush->SetColor(ColorF(p.border));
     rt->DrawRectangle(ToD2D(0.5f, 0.5f, w - 0.5f, h - 0.5f), brush, 1.0f);
   }
   brush->SetColor(ColorF(p.text));
   rt->DrawText(zoomText_.c_str(), static_cast<UINT32>(zoomText_.size()), zoomFmt_, ToD2D(0, 0, w, h), brush, kColorFont);
-  brush->Release();
+  if (ownBrush) brush->Release();
 }
 
 unsigned CandidateWindow::DpiAt(POINT pt) const {
@@ -817,7 +863,17 @@ void CandidateWindow::SetOwner(HWND owner) {
 void CandidateWindow::ApplyBackdrop(HWND w) {
   if (!w || !dwmCorners_) return;
   const bool want = WantBackdrop();
-  const Palette p = CurrentPalette();
+  const Palette& p = CurrentPalette();
+  const bool isMain = (w == hwnd_);
+  bool& valid = isMain ? backdropStateValid_ : zoomBackdropStateValid_;
+  bool& lastWant = isMain ? lastBackdropWant_ : lastZoomBackdropWant_;
+  bool& lastDark = isMain ? lastBackdropDark_ : lastZoomBackdropDark_;
+  COLORREF& lastBg = isMain ? lastBackdropBg_ : lastZoomBackdropBg_;
+  if (valid && lastWant == want && lastDark == p.dark && lastBg == p.bg) return;
+  valid = true;
+  lastWant = want;
+  lastDark = p.dark;
+  lastBg = p.bg;
   const BOOL dark = p.dark ? TRUE : FALSE;
   DwmSetAttr(w, kDwmDarkMode, &dark, sizeof(dark));
   DwmSetAttr(w, kDwmBackdrop, &kBackdropNone, sizeof(kBackdropNone));
@@ -830,12 +886,12 @@ void CandidateWindow::ApplyBackdrop(HWND w) {
     SetAccent(w, kAccentDisabled, 0);
     DwmExtend(w, {0, 0, 0, 1});  // keeps the DWM shadow
   }
-  if (w == hwnd_) {
+  if (isMain) {
     backdrop_ = on;
-    if (rt_ && rtAlpha_ != on) Release(rt_);  // the target's alpha mode depends on it
+    if (rt_ && rtAlpha_ != on) ReleaseTarget();  // the target's alpha mode depends on it
   } else {
     zoomBackdrop_ = on;
-    if (zoomRt_ && zoomRtAlpha_ != on) Release(zoomRt_);
+    if (zoomRt_ && zoomRtAlpha_ != on) ReleaseZoomTarget();
   }
 }
 
@@ -845,19 +901,23 @@ void CandidateWindow::StartAnimation() {
 
 void CandidateWindow::Tick() {
   bool active = false;
+  bool needPaint = false;
   if (openStart_ > 0) {
     const float t = Progress(static_cast<double>(openStart_), kOpenMs);
     const float e = EaseOut(t);
     SetWindowPos(hwnd_, nullptr, Lerp(winFrom_.x, winPos_.x, e), Lerp(winFrom_.y, winPos_.y, e), 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    needPaint = true;
     if (t >= 1) openStart_ = 0;
     else active = true;
   }
   if (hlStart_ > 0) {
+    needPaint = true;
     if (Progress(static_cast<double>(hlStart_), kHighlightMs) >= 1) hlStart_ = 0;
     else active = true;
   }
   if (pageStart_ > 0) {
+    needPaint = true;
     if (Progress(static_cast<double>(pageStart_), kPageMs) >= 1) pageStart_ = 0;
     else active = true;
   }
@@ -869,8 +929,8 @@ void CandidateWindow::Tick() {
     if (t >= 1) zoomStart_ = 0;
     else active = true;
   }
-  InvalidateRect(hwnd_, nullptr, FALSE);
-  if (!active) KillTimer(hwnd_, kAnimTimer);
+  if (needPaint && hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+  if (!active && hwnd_) KillTimer(hwnd_, kAnimTimer);
 }
 
 void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
@@ -880,6 +940,7 @@ void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
     return;
   }
   const bool wasVisible = IsWindowVisible(hwnd_) != FALSE;
+  if (!wasVisible) paletteValid_ = false;  // refresh system theme/accent on fresh popup
   // What was shown, to animate the change.
   const RectF oldHl = wasVisible && UsingD2D() ? HighlightRect() : RectF{};
   const int oldSel = selected_, oldPage = page_, oldGrid = gridCols_;
@@ -907,6 +968,7 @@ void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
       y = anchor.top - h - MulDiv(2, static_cast<int>(dpi_), 96);  // flip above the caret
       above = true;
     }
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
   }
   ApplyBackdrop(hwnd_);
   if (dwmCorners_) {
@@ -943,8 +1005,16 @@ void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
   Trace(L"window %p shown at %d,%d %dx%d visible=%d owner=%p", static_cast<void*>(hwnd_), x, y, w, h, IsWindowVisible(hwnd_) ? 1 : 0,
         static_cast<void*>(GetWindow(hwnd_, GW_OWNER)));
   if (rt_) {
-    rt_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
-    rt_->Resize(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)));
+    if (rtDpi_ != dpi_) {
+      rt_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+      rtDpi_ = dpi_;
+    }
+    const UINT32 uw = static_cast<UINT32>(w), uh = static_cast<UINT32>(h);
+    if (rtW_ != uw || rtH_ != uh) {
+      rt_->Resize(D2D1::SizeU(uw, uh));
+      rtW_ = uw;
+      rtH_ = uh;
+    }
   }
   if (openStart_ > 0 || hlStart_ > 0 || pageStart_ > 0) StartAnimation();
   InvalidateRect(hwnd_, nullptr, FALSE);
@@ -970,6 +1040,8 @@ void CandidateWindow::Hide() {
   openStart_ = hlStart_ = pageStart_ = zoomStart_ = 0;
   stickyWidth_ = 0;
   hover_ = -1;
+  hoverPart_ = kNone;
+  mouseTracked_ = false;
   if (zoom_) ShowWindow(zoom_, SW_HIDE);
   if (hwnd_) ShowWindow(hwnd_, SW_HIDE);
 }
@@ -1027,8 +1099,16 @@ void CandidateWindow::UpdateZoom() {
   }
   SetWindowPos(zoom_, HWND_TOPMOST, at.x, at.y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
   if (zoomRt_) {
-    zoomRt_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
-    zoomRt_->Resize(D2D1::SizeU(static_cast<UINT32>(w), static_cast<UINT32>(h)));
+    if (zoomRtDpi_ != dpi_) {
+      zoomRt_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+      zoomRtDpi_ = dpi_;
+    }
+    const UINT32 uw = static_cast<UINT32>(w), uh = static_cast<UINT32>(h);
+    if (zoomRtW_ != uw || zoomRtH_ != uh) {
+      zoomRt_->Resize(D2D1::SizeU(uw, uh));
+      zoomRtW_ = uw;
+      zoomRtH_ = uh;
+    }
   }
   InvalidateRect(zoom_, nullptr, FALSE);
 }
@@ -1048,6 +1128,9 @@ void CandidateWindow::PaintWindow() {
           static_cast<float>(dpi_), static_cast<float>(dpi_));
       if (FAILED(d2d_->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(hwnd_, size), &rt_))) rt_ = nullptr;
       rtAlpha_ = backdrop_;
+      rtW_ = size.width;
+      rtH_ = size.height;
+      rtDpi_ = dpi_;
       // ClearType needs an opaque background.
       if (rt_) rt_->SetTextAntialiasMode(backdrop_ ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
     }
@@ -1060,7 +1143,7 @@ void CandidateWindow::PaintWindow() {
       rt_->BeginDraw();
       Draw(rt_, CurrentPalette());
       if (rt_->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-        Release(rt_);
+        ReleaseTarget();
         InvalidateRect(hwnd_, nullptr, FALSE);  // draw again with a new target
       }
       contentAlpha_ = 1;
@@ -1087,13 +1170,16 @@ void CandidateWindow::PaintZoom() {
       if (FAILED(d2d_->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(zoom_, size), &zoomRt_)))
         zoomRt_ = nullptr;
       zoomRtAlpha_ = zoomBackdrop_;
+      zoomRtW_ = size.width;
+      zoomRtH_ = size.height;
+      zoomRtDpi_ = dpi_;
       if (zoomRt_)
         zoomRt_->SetTextAntialiasMode(zoomBackdrop_ ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
     }
     if (zoomRt_) {
       zoomRt_->BeginDraw();
       DrawZoom(zoomRt_, CurrentPalette(), zoomW_, zoomH_);
-      if (zoomRt_->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) Release(zoomRt_);
+      if (zoomRt_->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) ReleaseZoomTarget();
     }
   }
   EndPaint(zoom_, &ps);
@@ -1167,6 +1253,7 @@ void CandidateWindow::ShowGdi(const RECT& anchor) {
     if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
     if (x < mi.rcWork.left) x = mi.rcWork.left;
     if (y + h > mi.rcWork.bottom) y = anchor.top - h - 2;
+    if (y < mi.rcWork.top) y = mi.rcWork.top;
   }
   SetWindowPos(hwnd_, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
   Trace(L"window %p shown at %d,%d %dx%d visible=%d owner=%p", static_cast<void*>(hwnd_), x, y, w, h, IsWindowVisible(hwnd_) ? 1 : 0,
@@ -1175,13 +1262,20 @@ void CandidateWindow::ShowGdi(const RECT& anchor) {
 }
 
 void CandidateWindow::PaintGdi(HDC target) {
+  if (!gdiFont_) {
+    const int dpi = dpi_ ? static_cast<int>(dpi_) : 96;
+    gdiFont_ = CreateFontW(-MulDiv(fontPt_, dpi, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                           OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                           style_.font.empty() ? L"Microsoft JhengHei UI" : style_.font.c_str());
+    gdiRowH_ = MulDiv(fontPt_, dpi, 72) * 2 + 2;
+  }
   RECT client;
   GetClientRect(hwnd_, &client);
   // Draw into a memory bitmap first, then copy: no flicker.
   HDC dc = CreateCompatibleDC(target);
   HBITMAP bmp = CreateCompatibleBitmap(target, client.right, client.bottom);
   HGDIOBJ oldBmp = SelectObject(dc, bmp);
-  const Palette p = CurrentPalette();
+  const Palette& p = CurrentPalette();
   HBRUSH bg = CreateSolidBrush(p.bg);
   FillRect(dc, &client, bg);
   DeleteObject(bg);
@@ -1225,6 +1319,14 @@ LRESULT CALLBACK CandidateWindow::ZoomProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         return 0;
       }
       break;
+    case WM_NCDESTROY:
+      if (self) {
+        self->ReleaseZoomTarget();
+        self->zoom_ = nullptr;
+        self->zoomBackdropStateValid_ = false;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+      }
+      break;
     case WM_MOUSEACTIVATE:
       return MA_NOACTIVATE;
     case WM_NCHITTEST:
@@ -1238,6 +1340,25 @@ LRESULT CALLBACK CandidateWindow::ZoomProc(HWND hwnd, UINT msg, WPARAM wp, LPARA
 LRESULT CALLBACK CandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   auto* self = reinterpret_cast<CandidateWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
   switch (msg) {
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+    case 0x0320:  // WM_DWMCOLORIZATIONCOLORCHANGED
+      if (self) {
+        self->InvalidatePalette();
+        self->backdropStateValid_ = false;
+        self->zoomBackdropStateValid_ = false;
+        if (IsWindowVisible(hwnd)) InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      break;
+    case WM_NCDESTROY:
+      if (self) {
+        self->ReleaseTarget();
+        self->hwnd_ = nullptr;
+        self->mouseTracked_ = false;
+        self->backdropStateValid_ = false;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+      }
+      break;
     case WM_TIMER:
       if (wp == kNoticeTimer && self) {
         self->Hide();  // the notice has been shown long enough
@@ -1267,16 +1388,21 @@ LRESULT CALLBACK CandidateWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
           InvalidateRect(hwnd, nullptr, FALSE);
           if (cellChanged) self->UpdateZoom();
         }
-        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
-        TrackMouseEvent(&tme);
+        if (!self->mouseTracked_) {
+          TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+          if (TrackMouseEvent(&tme)) self->mouseTracked_ = true;
+        }
       }
       return 0;
     case WM_MOUSELEAVE:
-      if (self && (self->hover_ != -1 || self->hoverPart_ != kNone)) {
-        self->hover_ = -1;
-        self->hoverPart_ = kNone;
-        InvalidateRect(hwnd, nullptr, FALSE);
-        self->UpdateZoom();
+      if (self) {
+        self->mouseTracked_ = false;
+        if (self->hover_ != -1 || self->hoverPart_ != kNone) {
+          self->hover_ = -1;
+          self->hoverPart_ = kNone;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          self->UpdateZoom();
+        }
       }
       return 0;
     case WM_LBUTTONUP:

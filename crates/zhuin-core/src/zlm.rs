@@ -177,14 +177,25 @@ pub struct ZlmScorer {
     scratch: Mutex<Scratch>,
 }
 
-fn align_up(off: usize) -> usize {
+const ZLM_MAX_VOCAB: usize = 65535;
+const ZLM_MAX_LAYERS: usize = 64;
+const ZLM_MAX_D_MODEL: usize = 4096;
+const ZLM_MAX_D_FF: usize = 16384;
+const ZLM_MAX_SEQ_LEN: usize = 2048;
+
+fn align_up(off: usize) -> Result<usize, String> {
     let rem = off % ZLM_ALIGN;
-    if rem == 0 { off } else { off + (ZLM_ALIGN - rem) }
+    if rem == 0 {
+        Ok(off)
+    } else {
+        off.checked_add(ZLM_ALIGN - rem).ok_or_else(|| "ZLM1 alignment overflow".to_string())
+    }
 }
 
 fn read_u32(data: &[u8], off: usize) -> Result<u32, String> {
+    let end = off.checked_add(4).ok_or_else(|| "ZLM1 header offset overflow".to_string())?;
     let b: [u8; 4] = data
-        .get(off..off + 4)
+        .get(off..end)
         .ok_or_else(|| "ZLM1 file truncated in header".to_string())?
         .try_into()
         .unwrap();
@@ -196,8 +207,9 @@ fn read_f32(data: &[u8], off: usize) -> Result<f32, String> {
 }
 
 fn take_f32_vec(data: &[u8], off: &mut usize, n: usize) -> Result<Vec<f32>, String> {
-    let start = align_up(*off);
-    let end = start.checked_add(n * 4).ok_or("ZLM1 offset overflow")?;
+    let start = align_up(*off)?;
+    let byte_len = n.checked_mul(4).ok_or("ZLM1 f32 tensor size overflow")?;
+    let end = start.checked_add(byte_len).ok_or("ZLM1 offset overflow")?;
     let bytes = data.get(start..end).ok_or("ZLM1 file truncated reading f32 tensor")?;
     let mut out = Vec::with_capacity(n);
     for chunk in bytes.chunks_exact(4) {
@@ -208,7 +220,7 @@ fn take_f32_vec(data: &[u8], off: &mut usize, n: usize) -> Result<Vec<f32>, Stri
 }
 
 fn take_qmat(data: &[u8], off: &mut usize, rows: usize, cols: usize) -> Result<QMat, String> {
-    let w_start = align_up(*off);
+    let w_start = align_up(*off)?;
     let w_len = rows.checked_mul(cols).ok_or("ZLM1 matmul size overflow")?;
     let w_end = w_start.checked_add(w_len).ok_or("ZLM1 offset overflow")?;
     if w_end > data.len() {
@@ -276,11 +288,29 @@ impl ZlmScorer {
         let bos_id = (packed & 0xFFFF) as u16;
         let unk_id = ((packed >> 16) & 0xFFFF) as u16;
 
-        if n_head == 0 || d_model == 0 || d_model % n_head != 0 || (d_model / n_head) % 2 != 0 {
-            return Err(format!("invalid ZLM1 dimensions: d_model={d_model}, n_head={n_head}"));
+        if n_head == 0
+            || d_model == 0
+            || d_model > ZLM_MAX_D_MODEL
+            || d_ff == 0
+            || d_ff > ZLM_MAX_D_FF
+            || n_layer > ZLM_MAX_LAYERS
+            || d_model % n_head != 0
+            || (d_model / n_head) % 2 != 0
+        {
+            return Err(format!(
+                "invalid ZLM1 dimensions: n_layer={n_layer}, d_model={d_model}, d_ff={d_ff}, n_head={n_head}"
+            ));
         }
-        if vocab_size == 0 || max_seq_len < 2 {
+        if vocab_size == 0 || vocab_size > ZLM_MAX_VOCAB || max_seq_len < 2 || max_seq_len > ZLM_MAX_SEQ_LEN {
             return Err(format!("invalid ZLM1 sizes: vocab={vocab_size}, max_seq={max_seq_len}"));
+        }
+        if (pad_id as usize) >= vocab_size || (bos_id as usize) >= vocab_size || (unk_id as usize) >= vocab_size {
+            return Err(format!(
+                "invalid ZLM1 special token ids: pad={pad_id}, bos={bos_id}, unk={unk_id}, vocab={vocab_size}"
+            ));
+        }
+        if !rope_theta.is_finite() || rope_theta <= 0.0 || !rms_eps.is_finite() || rms_eps <= 0.0 {
+            return Err(format!("invalid ZLM1 hyperparams: rope_theta={rope_theta}, rms_eps={rms_eps}"));
         }
 
         let cfg = ZlmConfig {
@@ -317,8 +347,9 @@ impl ZlmScorer {
 
         let hd = cfg.head_dim();
         let half = hd / 2;
-        let mut rope_cos = Vec::with_capacity(max_seq_len * half);
-        let mut rope_sin = Vec::with_capacity(max_seq_len * half);
+        let rope_len = max_seq_len.checked_mul(half).ok_or("ZLM1 RoPE table overflow")?;
+        let mut rope_cos = Vec::with_capacity(rope_len);
+        let mut rope_sin = Vec::with_capacity(rope_len);
         let inv_freq: Vec<f32> = (0..half)
             .map(|i| 1.0 / rope_theta.powf((2 * i) as f32 / hd as f32))
             .collect();
@@ -333,9 +364,21 @@ impl ZlmScorer {
 
         let (vocab, id_to_char) = load_vocab_tsv(vocab_path, vocab_size)?;
         let scratch = Mutex::new(Scratch::new(&cfg));
+        // AVX2 i8×i8 requires symmetric [-127, 127] weights (`_mm256_sign_epi8(-128, -1) == -128`).
+        let has_neg128 = |m: &QMat| m.weights(&mmap[..]).contains(&i8::MIN);
+        let symmetric_weights = !has_neg128(&tok_emb)
+            && layers.iter().all(|l| {
+                !has_neg128(&l.wq)
+                    && !has_neg128(&l.wk)
+                    && !has_neg128(&l.wv)
+                    && !has_neg128(&l.wo)
+                    && !has_neg128(&l.w_gate)
+                    && !has_neg128(&l.w_up)
+                    && !has_neg128(&l.w_down)
+            });
         // AVX2 i8×i8 matches or beats exact f32×i8 on all forum & regression sets while cutting
         // incremental typing latency to ~4 ms p50; set ZHUIN_ZLM_FAST_INT8=0 for exact f32×i8.
-        let fast_int8 = !std::env::var_os("ZHUIN_ZLM_FAST_INT8").is_some_and(|v| v == "0");
+        let fast_int8 = symmetric_weights && !std::env::var_os("ZHUIN_ZLM_FAST_INT8").is_some_and(|v| v == "0");
         Ok(ZlmScorer {
             mmap,
             cfg,
@@ -430,8 +473,13 @@ impl ZlmScorer {
 
     /// Score a single encoded token sequence (convenience wrapper).
     pub fn score_ids(&self, ids: &[u16]) -> f64 {
-        let mut s = self.scratch.lock().unwrap();
-        self.score_batch_locked(&[ids], &mut s)[0]
+        let len = ids.len().min(self.cfg.max_seq_len);
+        let sanitized: Vec<u16> = ids[..len]
+            .iter()
+            .map(|&t| if (t as usize) < self.cfg.vocab_size { t } else { self.cfg.unk_id })
+            .collect();
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        self.score_batch_locked(&[sanitized.as_slice()], &mut s)[0]
     }
 
     /// Score a batch of texts using prefix-tree DFS + incremental cross-call KV cache.
@@ -442,8 +490,15 @@ impl ZlmScorer {
         let body_cap = self.cfg.max_seq_len.saturating_sub(1);
         let bodies: Vec<Vec<u16>> = texts.iter().map(|t| self.encode_body(t, body_cap)).collect();
         let slices: Vec<&[u16]> = bodies.iter().map(Vec::as_slice).collect();
-        let mut s = self.scratch.lock().unwrap();
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         self.score_batch_with_prefix_locked(&[], &slices, &mut s)
+    }
+
+    /// Stable prefix window shared by `score_texts_with_prefix` and `next_chars` so cross-call
+    /// KV-cache prefixes stay aligned and scores do not depend on other candidates in the batch.
+    #[inline]
+    fn stable_prefix_cap(&self) -> usize {
+        self.cfg.max_seq_len.saturating_sub(16).max(1)
     }
 
     /// Score a batch of candidates conditioned on preceding document text (`prefix`), returning
@@ -457,21 +512,16 @@ impl ZlmScorer {
         if prefix_all.is_empty() {
             return self.score_texts(texts);
         }
-        let body_cap = self.cfg.max_seq_len.saturating_sub(1);
-        let bodies: Vec<Vec<u16>> = texts.iter().map(|t| self.encode_body(t, body_cap)).collect();
-        let max_cand = bodies.iter().map(|b| b.len()).max().unwrap_or(0);
-        // Keep up to `max_seq_len - 16` (= 48) prefix tokens stable while clauses are <= 15 chars
-        // so the entire prefix hits the KV cache on every keystroke; smoothly trim for longer clauses.
-        let stable_cap = self.cfg.max_seq_len.saturating_sub(16).max(1);
-        let avail = self.cfg.max_seq_len.saturating_sub(1 + max_cand);
-        let prefix_cap = avail.min(stable_cap);
+        let prefix_cap = self.stable_prefix_cap();
         let prefix_slice = if prefix_all.len() > prefix_cap {
             &prefix_all[prefix_all.len() - prefix_cap..]
         } else {
             &prefix_all[..]
         };
+        let body_cap = self.cfg.max_seq_len.saturating_sub(1 + prefix_slice.len());
+        let bodies: Vec<Vec<u16>> = texts.iter().map(|t| self.encode_body(t, body_cap)).collect();
         let slices: Vec<&[u16]> = bodies.iter().map(Vec::as_slice).collect();
-        let mut s = self.scratch.lock().unwrap();
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         self.score_batch_with_prefix_locked(prefix_slice, &slices, &mut s)
     }
 
@@ -485,13 +535,13 @@ impl ZlmScorer {
         if prefix_all.is_empty() {
             return Vec::new();
         }
-        let cap = self.cfg.max_seq_len.saturating_sub(1);
+        let cap = self.stable_prefix_cap();
         let prefix_slice = if prefix_all.len() > cap {
             &prefix_all[prefix_all.len() - cap..]
         } else {
             &prefix_all[..]
         };
-        let mut guard = self.scratch.lock().unwrap();
+        let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
         let s: &mut Scratch = &mut *guard;
         let total = 1 + prefix_slice.len();
         s.ensure_cap(total, &self.cfg);

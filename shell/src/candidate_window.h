@@ -8,6 +8,7 @@
 struct ID2D1Factory;
 struct ID2D1HwndRenderTarget;
 struct ID2D1RenderTarget;
+struct ID2D1SolidColorBrush;
 struct IDWriteFactory;
 struct IDWriteTextFormat;
 
@@ -124,10 +125,13 @@ class CandidateWindow {
   bool EnsureFactories();
   bool EnsureFormats();
   void ReleaseFormats();
+  void ReleaseTarget();
+  void ReleaseZoomTarget();
+  void InvalidatePalette() { paletteValid_ = false; }
   void SetContent(const CandidateList& list);
   float MeasureDip(const std::wstring& s, IDWriteTextFormat* fmt) const;
   void LayoutDip();  // computes the geometry below from the content and style
-  Palette CurrentPalette() const;
+  const Palette& CurrentPalette() const;
   void Draw(ID2D1RenderTarget* rt, const Palette& p, bool embedded = false);
   void DrawZoom(ID2D1RenderTarget* rt, const Palette& p, float w, float h, bool embedded = false);
   void PaintWindow();
@@ -181,10 +185,19 @@ class CandidateWindow {
   std::vector<Line> separators_;
   std::vector<RectF> dots_;  // page dots
   RectF header_, prev_, pageBox_, next_, body_;
-  float labelW_ = 16, tagW_ = 0, widthDip_ = 100, heightDip_ = 100;
+  float labelW_ = 16, tagW_ = 0, headerTagW_ = 0, widthDip_ = 100, heightDip_ = 100;
   float stickyWidth_ = 0;  // the window does not shrink while it stays open (paging)
   int stickyMode_ = -1;    // layout the sticky width belongs to
   unsigned dpi_ = 96;
+  bool mouseTracked_ = false;
+  mutable bool paletteValid_ = false;
+  mutable Palette palette_ = {};
+  bool backdropStateValid_ = false, lastBackdropWant_ = false, lastBackdropDark_ = false;
+  COLORREF lastBackdropBg_ = 0;
+  bool zoomBackdropStateValid_ = false, lastZoomBackdropWant_ = false, lastZoomBackdropDark_ = false;
+  COLORREF lastZoomBackdropBg_ = 0;
+  UINT32 rtW_ = 0, rtH_ = 0, zoomRtW_ = 0, zoomRtH_ = 0;
+  unsigned rtDpi_ = 0, zoomRtDpi_ = 0;
 
   // animation (start times in milliseconds; 0 = not running)
   double openStart_ = 0, hlStart_ = 0, pageStart_ = 0, zoomStart_ = 0;
@@ -206,7 +219,9 @@ class CandidateWindow {
   IDWriteTextFormat* readingFmt_ = nullptr;
   IDWriteTextFormat* zoomFmt_ = nullptr;
   ID2D1HwndRenderTarget* rt_ = nullptr;
+  ID2D1SolidColorBrush* brush_ = nullptr;
   ID2D1HwndRenderTarget* zoomRt_ = nullptr;
+  ID2D1SolidColorBrush* zoomBrush_ = nullptr;
   bool rtAlpha_ = false, zoomRtAlpha_ = false;  // the targets were made for a transparent client area
   std::wstring zoomText_;
   float zoomW_ = 0, zoomH_ = 0;

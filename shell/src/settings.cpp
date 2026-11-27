@@ -1,6 +1,8 @@
 #include "settings.h"
 #include "trace.h"
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <shlobj.h>
 #include <aclapi.h>
 #include <sddl.h>
@@ -14,9 +16,17 @@ bool InAppContainer() {
   return sandboxed;
 }
 
+std::wstring SystemExePath(const wchar_t* name) {
+  wchar_t sys[MAX_PATH] = {};
+  UINT n = GetSystemDirectoryW(sys, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH) return name ? std::wstring(name) : std::wstring();
+  std::wstring p(sys, n);
+  if (!p.empty() && p.back() != L'\\') p += L'\\';
+  if (name) p += name;
+  return p;
+}
+
 std::wstring UserDataDir() {
-  wchar_t appdata[MAX_PATH];
-  std::wstring dir;
   if (InAppContainer()) {
     // Sandboxed programs (Start search, Store apps): the user's real folder, which the known-folder
     // functions may redirect into the app's own storage. Read-only here (see ShareWithSandboxedApps).
@@ -29,11 +39,16 @@ std::wstring UserDataDir() {
     }();
     return real;
   }
-  if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appdata))) {
-    dir = std::wstring(appdata) + L"\\Zhuin";
-    CreateDirectoryW(dir.c_str(), nullptr);
-  }
-  return dir;
+  static const std::wstring cached = [] {
+    wchar_t appdata[MAX_PATH];
+    std::wstring dir;
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, appdata))) {
+      dir = std::wstring(appdata) + L"\\Zhuin";
+      CreateDirectoryW(dir.c_str(), nullptr);
+    }
+    return dir;
+  }();
+  return cached;
 }
 
 void ShareWithSandboxedApps(bool on) {
@@ -196,13 +211,49 @@ CandidateWindow::Style CandidateStyle(const ZhuinSettings& s) {
   return st;
 }
 
+static bool WriteBytesAtomic(const std::wstring& path, const void* data, size_t size) {
+  static std::atomic<unsigned> seq{0};
+  const DWORD pid = GetCurrentProcessId();
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    const std::wstring tmp = path + L".tmp" + std::to_wstring(pid) + L"_" + std::to_wstring(seq.fetch_add(1));
+    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+      if (GetLastError() == ERROR_FILE_EXISTS) continue;
+      return false;
+    }
+    DWORD written = 0;
+    const BOOL ok = size == 0 || (WriteFile(h, data, static_cast<DWORD>(size), &written, nullptr) && written == size);
+    CloseHandle(h);
+    if (!ok) {
+      DeleteFileW(tmp.c_str());
+      return false;
+    }
+    if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    DeleteFileW(tmp.c_str());
+    return false;
+  }
+  return false;
+}
+
 bool SaveSettings(const ZhuinSettings& s) {
-  std::wstring path = SettingsPath();
-  bool ok = true;
-  auto putInt = [&](const wchar_t* k, int v) {
-    ok &= WritePrivateProfileStringW(L"Zhuin", k, std::to_wstring(v).c_str(), path.c_str()) != 0;
+  const std::wstring path = SettingsPath();
+  if (path.empty()) return false;
+  const int traceVal = GetInt(L"Trace", 0, path);
+  std::wstring ini = L"[Zhuin]\r\n";
+  ini.reserve(2048);
+  auto putStr = [&](const wchar_t* k, const std::wstring& v) {
+    ini += k;
+    ini += L'=';
+    ini += v;
+    ini += L"\r\n";
   };
-  ok &= WritePrivateProfileStringW(L"Zhuin", L"SelectKeys", s.selectKeys.c_str(), path.c_str()) != 0;
+  auto putInt = [&](const wchar_t* k, int v) {
+    ini += k;
+    ini += L'=';
+    ini += std::to_wstring(v);
+    ini += L"\r\n";
+  };
+  putStr(L"SelectKeys", s.selectKeys);
   putInt(L"PerPage", s.perPage);
   putInt(L"CommitOnPunct", s.commitOnPunct);
   putInt(L"ChinesePunct", s.chinesePunct);
@@ -212,6 +263,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"StartFullWidthEnglish", s.startFullWidthEnglish);
   putInt(L"Learn", s.learn);
   putInt(L"AppWords", s.appWords);
+  if (traceVal != 0) putInt(L"Trace", traceVal);
   putInt(L"Emoji", s.emoji);
   putInt(L"MixedEnglish", s.mixedEnglish);
   putInt(L"FontSize", s.fontSize);
@@ -256,7 +308,25 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"EmojiUnnumbered", s.emojiUnnumbered);
   putInt(L"ResetPicks", s.resetPicks);
   putInt(L"ResetSentences", s.resetSentences);
-  return ok;
+
+  bool asciiOnly = true;
+  for (wchar_t c : ini) {
+    if (c > 0x7f) {
+      asciiOnly = false;
+      break;
+    }
+  }
+  if (asciiOnly) {
+    std::string ascii;
+    ascii.reserve(ini.size());
+    for (wchar_t c : ini) ascii.push_back(static_cast<char>(c));
+    return WriteBytesAtomic(path, ascii.data(), ascii.size());
+  }
+  std::wstring withBom;
+  withBom.reserve(ini.size() + 1);
+  withBom.push_back(0xFEFF);
+  withBom.append(ini);
+  return WriteBytesAtomic(path, withBom.data(), withBom.size() * sizeof(wchar_t));
 }
 
 unsigned long long FileStamp(const std::wstring& path) {
@@ -295,7 +365,7 @@ void OpenUserWordsFile() {
   EnsureUserWordsFile();
   std::wstring path = UserWordsPath();
   std::wstring args = L"\"" + path + L"\"";
-  ShellExecuteW(nullptr, L"open", L"notepad.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+  ShellExecuteW(nullptr, L"open", SystemExePath(L"notepad.exe").c_str(), args.c_str(), nullptr, SW_SHOWNORMAL);
 }
 
 void OpenQuickTextFile() {
@@ -319,7 +389,7 @@ void OpenQuickTextFile() {
       CloseHandle(h);
     }
   }
-  ShellExecuteW(nullptr, L"open", L"notepad.exe", (L"\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+  ShellExecuteW(nullptr, L"open", SystemExePath(L"notepad.exe").c_str(), (L"\"" + path + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
 }
 
 void OpenUserDataFolder() {
@@ -330,33 +400,61 @@ void OpenUserDataFolder() {
 // ---- user words and learning data (UTF-8 files next to settings.ini)
 
 static std::wstring ReadUtf8(const std::wstring& path) {
+  constexpr size_t kMaxBytes = 32u << 20;  // 32 MB cap
   HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) return L"";
   std::string bytes;
   char buf[65536];
   DWORD n = 0;
-  while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) bytes.append(buf, n);
+  while (ReadFile(h, buf, sizeof(buf), &n, nullptr) && n > 0) {
+    if (bytes.size() + n > kMaxBytes) {
+      bytes.append(buf, kMaxBytes - bytes.size());
+      break;
+    }
+    bytes.append(buf, n);
+  }
   CloseHandle(h);
   if (bytes.size() >= 3 && bytes.compare(0, 3, "\xEF\xBB\xBF") == 0) bytes.erase(0, 3);
-  if (bytes.empty()) return L"";
+  if (bytes.empty() || bytes.size() > static_cast<size_t>(INT_MAX)) return L"";
   int len = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+  if (len <= 0) return L"";
   std::wstring out(static_cast<size_t>(len), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), &out[0], len);
   return out;
 }
 
 static bool WriteUtf8(const std::wstring& path, const std::wstring& text, bool append) {
-  int len = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  int len = text.empty() ? 0 : WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  if (len < 0) return false;
   std::string bytes(static_cast<size_t>(len), '\0');
   if (len > 0) WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &bytes[0], len, nullptr, nullptr);
-  HANDLE h = CreateFileW(path.c_str(), append ? FILE_APPEND_DATA : GENERIC_WRITE, FILE_SHARE_READ, nullptr,
-                         append ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (!append) return WriteBytesAtomic(path, bytes.data(), bytes.size());
+  HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) return false;
   DWORD written = 0;
   BOOL ok = WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
   CloseHandle(h);
   return ok && written == bytes.size();
+}
+
+static bool FileNeedsLeadingNewline(const std::wstring& path) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  LARGE_INTEGER sz = {};
+  bool need = false;
+  if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
+    LARGE_INTEGER back = {};
+    back.QuadPart = -1;
+    char ch = '\n';
+    DWORD got = 0;
+    if (SetFilePointerEx(h, back, nullptr, FILE_END) && ReadFile(h, &ch, 1, &got, nullptr) && got == 1) {
+      need = (ch != '\n');
+    }
+  }
+  CloseHandle(h);
+  return need;
 }
 
 static std::vector<std::wstring> Lines(const std::wstring& text) {
@@ -400,8 +498,7 @@ std::vector<UserWord> LoadUserWords() {
 bool AddUserWord(const std::wstring& word, const std::wstring& reading) {
   EnsureUserWordsFile();
   const std::wstring path = UserWordsPath();
-  const std::wstring old = ReadUtf8(path);
-  std::wstring line = (old.empty() || old.back() == L'\n') ? L"" : L"\n";
+  std::wstring line = FileNeedsLeadingNewline(path) ? L"\n" : L"";
   line += word;
   if (!reading.empty()) line += L"\t" + reading;
   line += L"\n";
@@ -456,13 +553,37 @@ bool NormalizeReading(const std::wstring& word, const std::wstring& typed, std::
     if (!cur.empty()) syl.push_back(cur);
   } else {
     std::wstring cur;
-    for (wchar_t c : in + L" ") {
+    for (wchar_t c : in) {
       if (c == L' ' || c == L'\x3000') {
         if (!cur.empty()) syl.push_back(cur);
         cur.clear();
-      } else {
+      } else if (c == L'ˊ' || c == L'ˇ' || c == L'ˋ') {
+        if (cur.empty()) {
+          *error = L"聲調符號前缺少注音符號。請輸入正確的注音（例如：ㄋㄧˇ ㄏㄠˇ）。";
+          return false;
+        }
         cur += c;
+        syl.push_back(cur);
+        cur.clear();
+      } else if (c == L'˙') {
+        if (!cur.empty()) {
+          syl.push_back(cur);
+          cur.clear();
+        }
+        cur += c;
+      } else if (wcschr(kSyms, c)) {
+        cur += c;
+      } else {
+        *error = std::wstring(L"讀音包含無效字元「") + c + L"」。請輸入注音符號（例如：ㄋㄧˇ ㄏㄠˇ）或大千按鍵（su3cl3）。";
+        return false;
       }
+    }
+    if (!cur.empty()) {
+      if (cur == L"˙") {
+        *error = L"輕聲符號「˙」後缺少注音符號。";
+        return false;
+      }
+      syl.push_back(cur);
     }
   }
   size_t chars = 0;
@@ -565,6 +686,7 @@ bool HasUserData(const std::wstring& folder) {
 }
 
 int ExportUserData(const std::wstring& folder, std::wstring* error) {
+  error->clear();
   SYSTEMTIME st;
   GetLocalTime(&st);
   wchar_t name[64];
@@ -583,11 +705,13 @@ int ExportUserData(const std::wstring& folder, std::wstring* error) {
     if (CopyFileW(from.c_str(), (dest + L"\\" + f).c_str(), FALSE)) ++n;
     else *error = std::wstring(L"\x7121\x6CD5\x8907\x88FD ") + f;  // 無法複製
   }
-  *error = error->empty() ? dest : *error;
+  if (!error->empty()) return -1;
+  *error = dest;
   return n;
 }
 
 int ImportUserData(const std::wstring& folder, std::wstring* error) {
+  error->clear();
   const std::wstring dir = UserDataDir();
   // Keep what is there now.
   const std::wstring keep = dir + L"\\before-import";
@@ -600,8 +724,12 @@ int ImportUserData(const std::wstring& folder, std::wstring* error) {
   int n = 0;
   for (const wchar_t* f : kDataFiles) {
     const std::wstring from = folder + L"\\" + f;
-    if (!Exists(from)) continue;
-    if (CopyFileW(from.c_str(), (dir + L"\\" + f).c_str(), FALSE)) ++n;
+    const std::wstring dst = dir + L"\\" + f;
+    if (!Exists(from)) {
+      if (Exists(dst)) DeleteFileW(dst.c_str());  // remove stale local files absent from backup
+      continue;
+    }
+    if (CopyFileW(from.c_str(), dst.c_str(), FALSE)) ++n;
     else *error = std::wstring(L"\x7121\x6CD5\x8907\x88FD ") + f;
   }
   // Counters belong to this computer; bump the reload counter so every program re-reads the files.
@@ -677,8 +805,7 @@ bool ImportWordList(const std::wstring& file, int* added, int* skipped, std::wst
   }
   if (*added == 0) return true;
   EnsureUserWordsFile();
-  const std::wstring old = ReadUtf8(UserWordsPath());
-  if (!old.empty() && old.back() != L'\n') out = L"\n" + out;
+  if (FileNeedsLeadingNewline(UserWordsPath())) out = L"\n" + out;
   if (!WriteUtf8(UserWordsPath(), out, true)) {
     *error = L"\x7121\x6CD5\x5BEB\x5165 user_words.tsv\x3002";
     *added = 0;
