@@ -54,8 +54,19 @@ if (-not ((& wix extension list -g) -match 'WixToolset.UI.wixext')) {
   if ($LASTEXITCODE -ne 0) { throw "wix extension add failed ($LASTEXITCODE)" }
 }
 
+$licenseDir = Join-Path $Dist 'licenses'
+if (-not (Test-Path (Join-Path $licenseDir 'LICENSE.txt'))) {
+  $repoRoot = Split-Path -Parent (Split-Path -Parent $here)
+  $licenseDir = Join-Path $env:TEMP 'zhuin-licenses'
+  New-Item -ItemType Directory -Force $licenseDir | Out-Null
+  Copy-Item (Join-Path $repoRoot 'LICENSE') (Join-Path $licenseDir 'LICENSE.txt')
+  Copy-Item (Join-Path $repoRoot 'crates\zhuin-core\data\emoji_LICENSE.txt') (Join-Path $licenseDir 'emoji_LICENSE.txt')
+  Copy-Item (Join-Path $repoRoot 'crates\zhuin-core\data\english_LICENSE.txt') (Join-Path $licenseDir 'english_LICENSE.txt')
+  Copy-Item (Join-Path $repoRoot 'crates\zhuin-core\data\t2s\LICENSE.txt') (Join-Path $licenseDir 'opencc_LICENSE.txt')
+}
+
 $args = @('build', (Join-Path $here 'Zhuin.wxs'), '-loc', (Join-Path $here 'Zhuin.zh-TW.wxl'), '-ext', 'WixToolset.UI.wixext', '-arch', 'x64', '-d', "Version=$Version",
-          '-d', "DistDir=$((Resolve-Path $Dist).Path)", '-d', "SrcDir=$here", '-culture', 'zh-TW', '-o', $Out)
+          '-d', "DistDir=$((Resolve-Path $Dist).Path)", '-d', "SrcDir=$here", '-d', "LicenseDir=$((Resolve-Path $licenseDir).Path)", '-culture', 'zh-TW', '-o', $Out)
 if ($Model) { $args += @('-d', "ModelDir=$((Resolve-Path $Model).Path)") }
 if ($rerankZlm) { $args += @('-d', "RerankZlmDir=$((Resolve-Path $rerankZlm).Path)"); Write-Host "with ZLM1 int8 neural reranking from $rerankZlm" }
 elseif ($rerankOnnx) { $args += @('-d', "RerankDir=$((Resolve-Path $rerankOnnx).Path)"); Write-Host "with legacy ONNX neural reranking from $rerankOnnx" }

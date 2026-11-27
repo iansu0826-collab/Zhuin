@@ -1,5 +1,6 @@
 # Built-in words missing from the trained lexicon: Internet, forum and game terms (word<TAB>reading).
 # Loaded by load_model as dictionary words that score at least like their characters in sequence (see Engine::add_builtin_words).
+# Original curated list for Zhuin, licensed under GPL-3.0-only (see LICENSE).
 巴哈姆特	ㄅㄚ ㄏㄚ ㄇㄨˇ ㄊㄜˋ
 爬文	ㄆㄚˊ ㄨㄣˊ
 批踢踢	ㄆㄧ ㄊㄧ ㄊㄧ

@@ -1,3 +1,16 @@
+## Zhuin 0.19.2 注音輸入法
+
+下載下方的 **Zhuin-0.19.2.msi**（約 185 MB），雙擊後依畫面說明安裝（會自動取代舊版，設定與學習紀錄都保留）。**不需要關閉其他程式**。
+安裝後「注音 (Zhuin)」會自動加入中文（臺灣）的鍵盤清單，用 Windows 鍵＋空白鍵切換。
+
+### 這一版（0.19.2）：授權標示與安裝檔合規補強
+- **MSI 安裝檔隨附完整授權檔**：安裝目錄 `Program Files\Zhuin\0.19.2\licenses\` 新增 `LICENSE.txt`（GPL-3.0）、`emoji_LICENSE.txt`（Unicode-3.0）、`english_LICENSE.txt`（CC BY-SA 4.0）與 `opencc_LICENSE.txt`（Apache-2.0）；安裝歡迎頁同步加入 GPL-3.0 與無擔保說明。
+- **設定程式「關於」頁面補齊授權與致謝**：顯示 GPL-3.0 授權、無擔保聲明，以及教育部《重編國語辭典修訂本》、維基百科／維基新聞、CC-100、CKIP GPT2、OpenCC、Unicode CLDR、FrequencyWords 等資料來源授權。
+- **Cargo 套件與文件同步**：各 `Cargo.toml` 補齊 `license = "GPL-3.0-only"`，並同步更新 [docs/DATA.md](DATA.md)（補齊 `ZLM1`、OpenCC、Unicode CLDR、FrequencyWords、jieba 與評測集授權）及資料檔授權標頭。
+- 引擎與語言模型維持不變（三連模型 v13＋階段二 MRT `ZLM1` 10.12 MB int8）。
+
+---
+
 ## Zhuin 0.19.1 注音輸入法
 
 下載下方的 **Zhuin-0.19.1.msi**（約 185 MB），雙擊後依畫面說明安裝（會自動取代舊版，設定與學習紀錄都保留）。**不需要關閉其他程式**。

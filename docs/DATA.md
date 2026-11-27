@@ -5,12 +5,16 @@
 | 資料 | 用途 | 授權注意 |
 |---|---|---|
 | 教育部《重編國語辭典修訂本》 | 詞彙與讀音（詞庫骨架） | 官方以 CC BY-ND 3.0 台灣釋出。g0v/moedict-data 的 README 引述教育部解釋：改作限制的標的是文字資料本身，不限制格式轉換及後續應用；本專案只取詞與讀音，仍建議自行確認後再散布詞庫檔 |
-| 維基百科繁中 dump | 語料（詞頻、bigram） | CC BY-SA 4.0，衍生模型需標示並以相同方式分享 |
-| 新聞語料 | 語料（偏新聞用語） | 依各來源條款；多數不可再散布全文，只發布統計後的 n-gram 較穩妥 |
-| libchewing 詞庫（可選） | 補充詞頻 | LGPL／GPL 系列；你已接受 GPL |
-| CKIP Lab `ckiplab/gpt2-base-chinese`（[ckip-transformers](https://github.com/ckiplab/ckip-transformers)） | 神經網路選字（0.13 起，`model/rerank/rerank.onnx`） | GPL-3.0：散布含此模型的安裝檔，Zhuin 整體以 GPL-3.0 釋出（`LICENSE`）。轉換方式見下方「神經網路選字模型」 |
-| ONNX Runtime 1.32（`onnxruntime.dll`，取自 PyPI 官方 wheel） | 執行 GPT2 | MIT |
-| Microsoft Visual C++ 執行階段 14.44（msvcp140、vcruntime140 等 4 個檔） | ONNX Runtime 需要 | Visual Studio 授權的可轉散發檔案（Redist 資料夾） |
+| 維基百科／維基新聞繁中 dump | 語料（詞頻、bigram、蒸餾） | CC BY-SA 4.0，衍生模型需標示並以相同方式分享 |
+| CC-100 繁體網頁語料 | 語料（口語與網頁詞頻） | Common Crawl 使用條款；模型只含詞表、讀音與 n-gram 統計，不含原文 |
+| jieba（`fxsjy/jieba`） | 離線斷詞與常用詞補充 | MIT（僅建置詞庫時使用，未打包進執行檔） |
+| Unicode CLDR 繁中註解 | Emoji 候選關鍵字（`emoji_zh_tw.tsv`） | Unicode License v3（見 `crates/zhuin-core/data/emoji_LICENSE.txt`） |
+| FrequencyWords（OpenSubtitles 2018） | 內嵌英文詞頻表與字符模型（`english_words.txt`、`english_trigrams.bin`） | CC BY-SA 4.0（見 `crates/zhuin-core/data/english_LICENSE.txt`） |
+| OpenCC 簡繁轉換表 | 簡體中文輸出對照（`crates/zhuin-core/data/t2s/`） | Apache-2.0（見 `crates/zhuin-core/data/t2s/LICENSE.txt`） |
+| 社群風格評測集 | 離線評測（`data/forum/`） | Apache-2.0 / MIT（見 `data/forum/README.md`） |
+| libchewing 詞庫（可選） | 補充詞頻 | LGPL／GPL 系列；本專案已採用 GPL-3.0 |
+| CKIP Lab `ckiplab/gpt2-base-chinese`（[ckip-transformers](https://github.com/ckiplab/ckip-transformers)） | 蒸餾神經網路選字模型 `ZLM1`（0.15 起，`rerank.zlm`）的老師模型；0.13–0.14.1 曾直接打包 ONNX | GPL-3.0：Zhuin 整體以 GPL-3.0 釋出（`LICENSE`）。0.15 起由純 Rust 原生推論，不再需要 ONNX Runtime 或 VC++ 執行階段 |
+| （舊版 0.13–0.14.1）ONNX Runtime 1.32＋VC++ 執行階段 14.44 | 僅舊版 ONNX 模式需要 | MIT（ONNX Runtime）／VS 可轉散發檔案（VC++ Redist） |
 
 結果見 [BASELINE.md](BASELINE.md)。
 

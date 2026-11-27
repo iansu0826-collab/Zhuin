@@ -45,10 +45,14 @@ jobs:
           Copy-Item build/x86/Release/zhuin_tip.dll dist/x86/
           Copy-Item target/i686-pc-windows-msvc/release/zhuin_ffi.dll dist/x86/
           Copy-Item shell/scripts/*.ps1 dist/
-          # Everything needed to build an MSI with a real model: dist/installer/build-msi.ps1 (+ Zhuin.wxs) and dist/res/zhuin.ico
-          New-Item -ItemType Directory -Force dist/installer, dist/res | Out-Null
+          # Everything needed to build an MSI with a real model: dist/installer/build-msi.ps1 (+ Zhuin.wxs), dist/res/zhuin.ico, and dist/licenses/
+          New-Item -ItemType Directory -Force dist/installer, dist/res, dist/licenses | Out-Null
           Copy-Item shell/installer/Zhuin.wxs, shell/installer/Zhuin.zh-TW.wxl, shell/installer/welcome.rtf, shell/installer/error.rtf, shell/installer/build-msi.ps1 dist/installer/
           Copy-Item shell/res/zhuin.ico dist/res/
+          Copy-Item LICENSE dist/licenses/LICENSE.txt
+          Copy-Item crates/zhuin-core/data/emoji_LICENSE.txt dist/licenses/emoji_LICENSE.txt
+          Copy-Item crates/zhuin-core/data/english_LICENSE.txt dist/licenses/english_LICENSE.txt
+          Copy-Item crates/zhuin-core/data/t2s/LICENSE.txt dist/licenses/opencc_LICENSE.txt
           Get-ChildItem -Recurse dist | Select-Object FullName, Length
       - name: Build CLI and a sample model (for the MSI smoke test)
         shell: pwsh

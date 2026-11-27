@@ -113,6 +113,7 @@
           <Directory Id="MODELDIR" Name="model">
             <Directory Id="RERANKDIR" Name="rerank" />
           </Directory>
+          <Directory Id="LICENSEDIR" Name="licenses" />
         </Directory>
       </Directory>
     </StandardDirectory>
@@ -180,9 +181,18 @@
     </ComponentGroup>
     <?endif?>
 
+    <!-- License and third-party notices -->
+    <ComponentGroup Id="Licenses" Directory="LICENSEDIR">
+      <Component Id="LicenseGpl"><File Id="LicenseGplTxt" Source="$(LicenseDir)\LICENSE.txt" /></Component>
+      <Component Id="LicenseEmoji"><File Id="LicenseEmojiTxt" Source="$(LicenseDir)\emoji_LICENSE.txt" /></Component>
+      <Component Id="LicenseEnglish"><File Id="LicenseEnglishTxt" Source="$(LicenseDir)\english_LICENSE.txt" /></Component>
+      <Component Id="LicenseOpencc"><File Id="LicenseOpenccTxt" Source="$(LicenseDir)\opencc_LICENSE.txt" /></Component>
+    </ComponentGroup>
+
     <Feature Id="Main" Title="Zhuin 注音輸入法" Level="1" AllowAdvertise="no">
       <ComponentGroupRef Id="Bin64" />
       <ComponentGroupRef Id="Bin86" />
+      <ComponentGroupRef Id="Licenses" />
       <?ifdef ModelDir?>
       <ComponentGroupRef Id="Model" />
       <?endif?>

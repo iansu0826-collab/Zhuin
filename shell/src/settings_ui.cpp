@@ -733,6 +733,14 @@ void SettingsUI::BuildPages() {
   pages_.push_back({L"\xE946", L"關於",
                     {info(L"Zhuin 注音輸入法", version_.empty() ? L"版本資訊無法取得" : version_),
                      info(L"語言模型", model_.empty() ? L"找不到 model.bin" : model_),
+                     info(L"軟體授權", L"GNU General Public License v3.0（GPL-3.0），不提供任何擔保（詳細條款見安裝目錄 licenses\\LICENSE.txt）"),
+                     info(L"第三方資料與致謝",
+                          L"詞庫：教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW）\n"
+                          L"語料：維基百科／維基新聞（CC BY-SA 4.0）、CC-100\n"
+                          L"神經網路模型：由中研院 CKIP GPT2（GPL-3.0）蒸餾而來\n"
+                          L"簡繁轉換：OpenCC（Apache-2.0）\n"
+                          L"Emoji：Unicode CLDR（Unicode-3.0）\n"
+                          L"英文詞頻表：FrequencyWords / OpenSubtitles 2018（CC BY-SA 4.0）"),
                      button(L"解除安裝 Zhuin", L"自訂詞彙與學習紀錄會保留在使用者資料夾", L"解除安裝…", Action::Uninstall, true)}});
   // A line under each page title.
   const std::pair<const wchar_t*, const wchar_t*> subtitles[] = {
@@ -743,7 +751,7 @@ void SettingsUI::BuildPages() {
       {L"詞彙與學習", L"自訂詞彙、學習紀錄、快捷文字與備份"},
       {L"快速上手", L"五個步驟開始使用 Zhuin"},
       {L"說明", L"邊打邊找，容許不完整或打錯的說法"},
-      {L"關於", L"版本、語言模型與解除安裝"},
+      {L"關於", L"版本、授權與資料來源、語言模型與解除安裝"},
   };
   for (PageDef& pg : pages_)
     for (const auto& st : subtitles)
