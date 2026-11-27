@@ -24,6 +24,7 @@
 #include "settings.h"
 #include "settings_ui.h"
 #include "tour_ui.h"
+#include "keyboard_ipc.h"
 
 HINSTANCE g_hInst = nullptr;  // used by the candidate window code (preview)
 
@@ -810,6 +811,18 @@ void PlaceEdits() {
   }
 }
 
+void LaunchKeyboardExe(const wchar_t* arg) {
+  wchar_t self[MAX_PATH * 2] = {};
+  if (GetModuleFileNameW(nullptr, self, MAX_PATH * 2) == 0) return;
+  std::wstring p(self);
+  const size_t slash = p.find_last_of(L"\\/");
+  if (slash == std::wstring::npos) return;
+  const std::wstring exe = p.substr(0, slash + 1) + L"zhuin_keyboard.exe";
+  if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    ShellExecuteW(nullptr, L"open", exe.c_str(), arg, nullptr, SW_SHOWNORMAL);
+  }
+}
+
 void Save(HWND hwnd) {
   if (!SaveSettings(g_ui->Settings())) MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);
   ShareWithSandboxedApps(g_ui->Settings().appWords);
@@ -817,6 +830,11 @@ void Save(HWND hwnd) {
   ApplyBackdrop(hwnd);
   for (HWND e : {g_editWord, g_editReading, g_editSearch})
     if (e) InvalidateRect(e, nullptr, TRUE);  // colours may have changed
+  if (HWND kbHost = FindWindowW(kTouchKeyboardHostClass, nullptr)) {
+    PostMessageW(kbHost, MsgTouchKeyboardCmd(), kKbCmdReloadSettings, 0);
+  } else if (g_ui->Settings().touchKeyboardFab) {
+    LaunchKeyboardExe(L"/fab");
+  }
 }
 
 constexpr UINT_PTR kAnimTimer = 7;
@@ -1050,6 +1068,20 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
       }
       break;
     }
+    case A::ToggleTouchKeyboard:
+      if (HWND kbHost = FindWindowW(kTouchKeyboardHostClass, nullptr)) {
+        PostMessageW(kbHost, MsgTouchKeyboardCmd(), kKbCmdToggle, 0);
+      } else {
+        LaunchKeyboardExe(L"/toggle");
+      }
+      break;
+    case A::ResetKeyboardPos:
+      g_ui->Settings().keyboardX = -1;
+      g_ui->Settings().keyboardY = -1;
+      g_ui->Settings().fabEdge = 1;
+      g_ui->Settings().fabY = -1;
+      Save(hwnd);
+      break;
   }
   Redraw(hwnd);
 }

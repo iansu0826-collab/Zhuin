@@ -77,6 +77,7 @@ class TextService : public ITfTextInputProcessorEx,
   void ToggleFullWidth() override;
   void OpenSettings() override;
   void OpenUserWords() override;
+  void ToggleTouchKeyboard() override;
   bool IsSimplified() const override { return settings_.simplified; }
   void ToggleSimplified() override;
   bool AllowExternalApps() const override { return !restrictedContext_; }
@@ -127,6 +128,8 @@ class TextService : public ITfTextInputProcessorEx,
   void AnchorAtCaretInSession(TfEditCookie ec, ITfContext* ctx);
   bool CheckNextCharInSession(TfEditCookie ec, ITfContext* ctx, wchar_t close);
   bool ComputeRestrictedContext() const;
+  void SyncTouchKeyboard(bool hasFocus);
+  void LaunchTouchKeyboard(const wchar_t* arg);
 
   ITfThreadMgr* threadMgr_ = nullptr;
   TfClientId clientId_ = TF_CLIENTID_NULL;

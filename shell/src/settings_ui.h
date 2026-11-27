@@ -40,6 +40,8 @@ class SettingsUI {
     GoWords,       // quick start: show the words page
     StartTour,     // quick start: open the interactive onboarding tour window
     PickColor,     // open the colour dialog: PickColorCurrent, then SetPickedColor
+    ToggleTouchKeyboard,
+    ResetKeyboardPos,
   };
   struct Rect {
     float left = 0, top = 0, right = 0, bottom = 0;

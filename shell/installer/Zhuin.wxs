@@ -132,6 +132,9 @@
       <Component Id="SettingsExe">
         <File Id="SettingsExeFile" Source="$(DistDir)\x64\zhuin_settings.exe" />
       </Component>
+      <Component Id="KeyboardExe">
+        <File Id="KeyboardExeFile" Source="$(DistDir)\x64\zhuin_keyboard.exe" />
+      </Component>
     </ComponentGroup>
 
     <!-- Stable-GUID component for Start Menu shortcuts so MajorUpgrade (afterInstallFinalize) preserves them. -->
@@ -139,6 +142,8 @@
       <Component Id="StartMenuShortcuts" Guid="C8F1A4B2-7E3D-4A91-8C5E-1D2F3A4B5C6D">
         <RegistryValue Root="HKLM" Key="Software\Zhuin" Name="Shortcuts" Type="integer" Value="1" KeyPath="yes" />
         <Shortcut Id="SettingsShortcut" Directory="StartMenuDir" Name="Zhuin 設定" Target="[X64DIR]zhuin_settings.exe"
+                  WorkingDirectory="X64DIR" Icon="ZhuinIcon" />
+        <Shortcut Id="KeyboardShortcut" Directory="StartMenuDir" Name="Zhuin 觸控鍵盤" Target="[X64DIR]zhuin_keyboard.exe"
                   WorkingDirectory="X64DIR" Icon="ZhuinIcon" />
         <Shortcut Id="UninstallShortcut" Directory="StartMenuDir" Name="解除安裝 Zhuin" Target="[X64DIR]zhuin_settings.exe"
                   Arguments="/uninstall" Description="解除安裝 Zhuin（保留學習資料）" Icon="ZhuinIcon" />

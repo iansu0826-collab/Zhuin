@@ -12,7 +12,7 @@
 namespace {
 
 enum MenuId : UINT {
-  kMenuChinese = 1, kMenuEnglish, kMenuPunct, kMenuWidth, kMenuSettings, kMenuUserWords, kMenuSimplified
+  kMenuChinese = 1, kMenuEnglish, kMenuPunct, kMenuWidth, kMenuSettings, kMenuUserWords, kMenuSimplified, kMenuTouchKeyboard
 };
 
 // GUID_LBI_INPUTMODE: a TIP's button with this item GUID is shown by Windows 8+ in the taskbar
@@ -32,6 +32,7 @@ const MenuEntry kMenu[] = {
     {kMenuWidth, L"全形 (Shift+空白)"},
     {kMenuSimplified, L"輸出簡體字"},
     {0, nullptr},
+    {kMenuTouchKeyboard, L"觸控鍵盤"},
     {kMenuUserWords, L"編輯自訂詞彙…"},
     {kMenuSettings, L"設定…"},  // opens zhuin_settings.exe
 };
@@ -46,7 +47,7 @@ std::vector<Entry> Entries(ModeController* o) {
   std::vector<Entry> out;
   const bool allowExternal = o->AllowExternalApps();
   for (const MenuEntry& m : kMenu) {
-    if (!allowExternal && (m.id == kMenuUserWords || m.id == kMenuSettings)) continue;
+    if (!allowExternal && (m.id == kMenuUserWords || m.id == kMenuSettings || m.id == kMenuTouchKeyboard)) continue;
     if (!m.text) {
       out.push_back({0, L"", false});
       continue;
@@ -301,6 +302,7 @@ STDMETHODIMP LangBarButton::OnMenuSelect(UINT id) {
     case kMenuWidth: owner_->ToggleFullWidth(); break;
     case kMenuSettings: owner_->OpenSettings(); break;
     case kMenuUserWords: owner_->OpenUserWords(); break;
+    case kMenuTouchKeyboard: owner_->ToggleTouchKeyboard(); break;
     case kMenuSimplified: owner_->ToggleSimplified(); break;
   }
   return S_OK;

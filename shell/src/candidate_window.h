@@ -4,6 +4,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include "theme.h"
 
 struct ID2D1Factory;
 struct ID2D1HwndRenderTarget;
@@ -88,10 +89,7 @@ class CandidateWindow {
   // The accent colour the window uses now (for the composition underline).
   static COLORREF SystemAccent();
   // A palette other than the Windows look (1 paper, 2 deep sea, 3 vivid): its colours. False for 0.
-  struct PresetColors {
-    COLORREF bg, text, label, border, accent;
-    bool dark;
-  };
+  using PresetColors = ThemePresetColors;
   static bool Preset(int palette, PresetColors* out);
 
 #ifdef ZHUIN_PREVIEW
@@ -102,15 +100,7 @@ class CandidateWindow {
 #endif
 
  private:
-  struct Palette {
-    COLORREF bg, text, label, border, bar, selText;
-    COLORREF hover, sel;  // drawn with the alpha below over bg
-    float hoverAlpha, selAlpha;
-    bool highContrast;
-    COLORREF muted;  // select key labels, page numbers
-    COLORREF line;   // separators
-    bool dark;
-  };
+  using Palette = ThemePalette;
   struct RectF {
     float left = 0, top = 0, right = 0, bottom = 0;
     bool Contains(float x, float y) const { return x >= left && x < right && y >= top && y < bottom; }

@@ -16,6 +16,7 @@ add_library(zhuin_tip SHARED
   src/display_attr.cpp
   src/lang_bar.cpp
   src/settings.cpp
+  src/theme.cpp
   src/candidate_window.cpp
   src/engine_host.cpp
   src/ui_element.cpp
@@ -34,7 +35,7 @@ else()
 endif()
 
 # Preview tool (CI only, not installed): renders the candidate window into PNG files.
-add_executable(zhuin_candidate_preview tools/candidate_preview.cpp src/candidate_window.cpp src/settings_ui.cpp src/tour_ui.cpp src/help.cpp src/settings.cpp)
+add_executable(zhuin_candidate_preview tools/candidate_preview.cpp src/theme.cpp src/candidate_window.cpp src/settings_ui.cpp src/tour_ui.cpp src/help.cpp src/settings.cpp)
 target_include_directories(zhuin_candidate_preview PRIVATE src)
 target_compile_definitions(zhuin_candidate_preview PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX ZHUIN_PREVIEW)
 target_link_libraries(zhuin_candidate_preview PRIVATE user32 gdi32 ole32 advapi32 shell32 windowscodecs d2d1 userenv)
@@ -45,11 +46,21 @@ else()
 endif()
 
 # Settings program (x64 build is installed once; both TIP DLLs launch it).
-add_executable(zhuin_settings WIN32 src/settings_app.cpp src/settings_ui.cpp src/tour_ui.cpp src/help.cpp src/candidate_window.cpp src/settings.cpp src/zhuin.rc)
+add_executable(zhuin_settings WIN32 src/settings_app.cpp src/settings_ui.cpp src/tour_ui.cpp src/help.cpp src/theme.cpp src/candidate_window.cpp src/settings.cpp src/zhuin.rc)
 target_include_directories(zhuin_settings PRIVATE include src)
 target_compile_definitions(zhuin_settings PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(zhuin_settings PRIVATE comctl32 comdlg32 user32 gdi32 shell32 ole32 advapi32 msi rstrtmgr userenv)
 if(MSVC)
   target_compile_options(zhuin_settings PRIVATE /utf-8 /W4 /EHsc)
   target_link_options(zhuin_settings PRIVATE /ENTRY:wWinMainCRTStartup)
+endif()
+
+# Custom touchscreen floating keyboard (x64 build is installed once; follows IME theme).
+add_executable(zhuin_keyboard WIN32 src/keyboard_app.cpp src/keyboard_window.cpp src/keyboard_layout.cpp src/theme.cpp src/settings.cpp src/zhuin.rc)
+target_include_directories(zhuin_keyboard PRIVATE include src)
+target_compile_definitions(zhuin_keyboard PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(zhuin_keyboard PRIVATE user32 gdi32 shell32 ole32 advapi32 userenv)
+if(MSVC)
+  target_compile_options(zhuin_keyboard PRIVATE /utf-8 /W4 /EHsc)
+  target_link_options(zhuin_keyboard PRIVATE /ENTRY:wWinMainCRTStartup)
 endif()

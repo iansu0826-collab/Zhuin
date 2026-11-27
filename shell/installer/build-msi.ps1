@@ -21,7 +21,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $Dist) { $Dist = Split-Path -Parent $here }   # when run from <artifact>\installer\
 if (-not (Test-Path (Join-Path $Dist 'x64'))) { throw 'Pass -Dist <folder containing x64\ and x86\>' }
 
-foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe', 'x86\zhuin_tip.dll', 'x86\zhuin_ffi.dll') {
+foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe', 'x64\zhuin_keyboard.exe', 'x86\zhuin_tip.dll', 'x86\zhuin_ffi.dll') {
   if (-not (Test-Path (Join-Path $Dist $f))) { throw "Missing $f in $Dist" }
 }
 if ($Model -and -not (Test-Path (Join-Path $Model 'model.bin'))) { throw "model.bin not found in $Model" }

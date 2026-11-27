@@ -1,4 +1,5 @@
 #include "text_service.h"
+#include "keyboard_ipc.h"
 #include "trace.h"
 #include <inputscope.h>
 #include <shellapi.h>
@@ -129,6 +130,8 @@ const IID kIidInputScope = {0xFDE1EAEE, 0x6924, 0x4CDF, {0x91, 0xE7, 0xDA, 0x38,
 // Alt combinations reliably.
 const GUID kGuidReconvertKey = {0xec7f8083, 0xca83, 0x40db, {0xaf, 0x49, 0x06, 0x8a, 0x44, 0x91, 0xfe, 0x50}};
 const TF_PRESERVEDKEY kReconvertKey = {'R', TF_MOD_CONTROL | TF_MOD_ALT};
+const GUID kGuidTouchKeyboardKey = {0x4a8c3d92, 0x71e4, 0x4b12, {0x9c, 0x35, 0x18, 0x4f, 0x9b, 0x20, 0x7e, 0x11}};
+const TF_PRESERVEDKEY kTouchKeyboardKey = {'K', TF_MOD_CONTROL | TF_MOD_ALT};
 const GUID kCompartmentKeyboardDisabled = {0x71A5B253, 0x1951, 0x466B, {0x9F, 0xBC, 0x9C, 0x88, 0x08, 0xFA, 0x84, 0xF2}};
 const GUID kCompartmentEmptyContext = {0xD7487DBF, 0x804E, 0x41C5, {0x89, 0x4D, 0xAD, 0x96, 0xFD, 0x4E, 0xEA, 0x13}};
 
@@ -272,6 +275,8 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD f
     keyMgr->AdviseKeyEventSink(clientId_, static_cast<ITfKeyEventSink*>(this), TRUE);
     static const wchar_t kDesc[] = L"\x91CD\x65B0\x8F49\x63DB";  // 重新轉換
     keyMgr->PreserveKey(clientId_, kGuidReconvertKey, &kReconvertKey, kDesc, static_cast<ULONG>(wcslen(kDesc)));
+    static const wchar_t kKbDesc[] = L"\x89F8\x63A7\x9375\x76E4";  // 觸控鍵盤
+    keyMgr->PreserveKey(clientId_, kGuidTouchKeyboardKey, &kTouchKeyboardKey, kKbDesc, static_cast<ULONG>(wcslen(kKbDesc)));
     keyMgr->Release();
   }
   ITfSource* source = nullptr;
@@ -328,6 +333,7 @@ STDMETHODIMP TextService::Deactivate() {
     ITfKeystrokeMgr* keyMgr = nullptr;
     if (SUCCEEDED(threadMgr_->QueryInterface(IID_ITfKeystrokeMgr, reinterpret_cast<void**>(&keyMgr)))) {
       keyMgr->UnpreserveKey(kGuidReconvertKey, &kReconvertKey);
+      keyMgr->UnpreserveKey(kGuidTouchKeyboardKey, &kTouchKeyboardKey);
       keyMgr->UnadviseKeyEventSink(clientId_);
       keyMgr->Release();
     }
@@ -349,6 +355,7 @@ STDMETHODIMP TextService::OnKillThreadFocus() {
   } else {
     HideCandidates();
   }
+  SyncTouchKeyboard(false);
   return S_OK;
 }
 
@@ -369,8 +376,10 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
         RefreshField(top);
         top->Release();
       }
-    } else if (langBar_) {
-      langBar_->Update();
+      SyncTouchKeyboard(true);
+    } else {
+      if (langBar_) langBar_->Update();
+      SyncTouchKeyboard(false);
     }
     EngineHost::CheckUpgrade();  // a newer version was installed: its engine, without a restart
   }
@@ -474,6 +483,10 @@ TextService::Act TextService::Decide(WPARAM vk, LPARAM lp, KeyInfo* key, wchar_t
     return Act::None;
   }
 
+  if (vk == VK_PACKET) {
+    if (engine_.Composing() || engine_.Choosing()) return Act::FlushPass;
+    return Act::None;
+  }
   KeyInfo k;
   if (!TranslateKey(vk, &k)) {
     // Another printable key (numeric keypad, keys of other layouts): in full-width Chinese mode
@@ -614,6 +627,13 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
 STDMETHODIMP TextService::OnPreservedKey(ITfContext* ctx, REFGUID guid, BOOL* eaten) {
   if (!eaten) return E_INVALIDARG;
   *eaten = FALSE;
+  if (IsEqualGUID(guid, kGuidTouchKeyboardKey)) {
+    if (settings_.touchKeyboardHotkey && !restrictedContext_) {
+      ToggleTouchKeyboard();
+      *eaten = TRUE;
+    }
+    return S_OK;
+  }
   if (!IsEqualGUID(guid, kGuidReconvertKey) || !IsChinese() || engine_.Composing() || !ctx) return S_OK;
   if (engine_.Choosing()) {  // associated phrases
     engine_.Reset();
@@ -669,6 +689,7 @@ void TextService::SetChinese(bool on, bool remember) {
     if (remember && settings_.appModes && !restrictedContext_) SaveAppMode(exe_, on);
   }
   if (langBar_) langBar_->Update();
+  SyncTouchKeyboard(true);
 }
 
 void TextService::ToggleSimplified() {
@@ -680,6 +701,7 @@ void TextService::ToggleSimplified() {
   }
   engine_.ApplySettings(settings_);
   if (langBar_) langBar_->Update();
+  SyncTouchKeyboard(true);
 }
 
 TextService::Field TextService::CheckField(ITfContext* ctx) {
@@ -955,6 +977,7 @@ void TextService::TogglePunct() {
   settings_.chinesePunct = !settings_.chinesePunct;
   engine_.ApplySettings(settings_);
   if (langBar_) langBar_->Update();
+  SyncTouchKeyboard(true);
 }
 
 void TextService::ToggleFullWidth() {
@@ -966,6 +989,7 @@ void TextService::ToggleFullWidth() {
     fullWidthEn_ = !fullWidthEn_;
   }
   if (langBar_) langBar_->Update();
+  SyncTouchKeyboard(true);
 }
 
 void TextService::OpenSettings() {
@@ -987,6 +1011,44 @@ void TextService::OpenSettings() {
 void TextService::OpenUserWords() {
   if (restrictedContext_) return;
   OpenUserWordsFile();
+}
+
+void TextService::LaunchTouchKeyboard(const wchar_t* arg) {
+  if (restrictedContext_) return;
+  std::wstring dir = ModuleDir();
+  if (dir.empty()) return;
+  std::wstring exe = dir + L"\\zhuin_keyboard.exe";
+  if (!FileExists(exe)) exe = dir + L"\\..\\x64\\zhuin_keyboard.exe";
+  if (!FileExists(exe)) return;
+  ShellExecuteW(nullptr, L"open", exe.c_str(), arg, nullptr, SW_SHOWNORMAL);
+}
+
+void TextService::ToggleTouchKeyboard() {
+  if (restrictedContext_) return;
+  if (HWND host = FindWindowW(kTouchKeyboardHostClass, nullptr)) {
+    PostMessageW(host, MsgTouchKeyboardCmd(), kKbCmdToggle, 0);
+    SyncTouchKeyboard(true);
+    return;
+  }
+  LaunchTouchKeyboard(L"/toggle");
+}
+
+void TextService::SyncTouchKeyboard(bool hasFocus) {
+  HWND host = FindWindowW(kTouchKeyboardHostClass, nullptr);
+  if (!host && hasFocus && !restrictedContext_ && field_ != Field::Secure) {
+    if (settings_.touchKeyboardAuto) LaunchTouchKeyboard(L"/show");
+    else if (settings_.touchKeyboardFab) LaunchTouchKeyboard(L"/fab");
+    return;
+  }
+  if (!host) return;
+  WPARAM flags = 0;
+  if (IsChinese()) flags |= kKbStateChinese;
+  if (IsFullWidth()) flags |= kKbStateFullWidth;
+  if (IsSimplified()) flags |= kKbStateSimplified;
+  if (IsChinesePunct()) flags |= kKbStateChinesePunct;
+  if (hasFocus) flags |= kKbStateHasFocus;
+  if (field_ == Field::Secure) flags |= kKbStateSecure;
+  PostMessageW(host, MsgTouchKeyboardSync(), flags, static_cast<LPARAM>(GetCurrentProcessId()));
 }
 
 void TextService::CheckReload(bool force) {

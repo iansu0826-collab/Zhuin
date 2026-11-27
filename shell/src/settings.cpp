@@ -169,6 +169,16 @@ ZhuinSettings LoadSettings() {
   s.candFont = std::clamp(GetInt(L"CandFont", 0, path), 0, 2);
   s.readFont = std::clamp(GetInt(L"ReadFont", 0, path), 0, 2);
   s.emojiUnnumbered = GetInt(L"EmojiUnnumbered", 1, path) != 0;
+  s.touchKeyboardAuto = GetInt(L"TouchKeyboardAuto", 0, path) != 0;
+  s.touchKeyboardFab = GetInt(L"TouchKeyboardFab", 0, path) != 0;
+  s.touchKeyboardExpanded = GetInt(L"TouchKeyboardExpanded", 0, path) != 0;
+  s.touchKeyboardScale = std::clamp(GetInt(L"TouchKeyboardScale", 100, path), 70, 150);
+  s.touchKeyboardPreview = GetInt(L"TouchKeyboardPreview", 1, path) != 0;
+  s.touchKeyboardHotkey = GetInt(L"TouchKeyboardHotkey", 1, path) != 0;
+  s.keyboardX = GetInt(L"KeyboardX", -1, path);
+  s.keyboardY = GetInt(L"KeyboardY", -1, path);
+  s.fabEdge = GetInt(L"FabEdge", 1, path) == 0 ? 0 : 1;
+  s.fabY = GetInt(L"FabY", -1, path);
   s.resetPicks = GetInt(L"ResetPicks", 0, path);
   s.resetSentences = GetInt(L"ResetSentences", 0, path);
   if (s.perPage < 3) s.perPage = 3;
@@ -306,6 +316,16 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"CandFont", s.candFont);
   putInt(L"ReadFont", s.readFont);
   putInt(L"EmojiUnnumbered", s.emojiUnnumbered);
+  putInt(L"TouchKeyboardAuto", s.touchKeyboardAuto);
+  putInt(L"TouchKeyboardFab", s.touchKeyboardFab);
+  putInt(L"TouchKeyboardExpanded", s.touchKeyboardExpanded);
+  putInt(L"TouchKeyboardScale", s.touchKeyboardScale);
+  putInt(L"TouchKeyboardPreview", s.touchKeyboardPreview);
+  putInt(L"TouchKeyboardHotkey", s.touchKeyboardHotkey);
+  putInt(L"KeyboardX", s.keyboardX);
+  putInt(L"KeyboardY", s.keyboardY);
+  putInt(L"FabEdge", s.fabEdge);
+  putInt(L"FabY", s.fabY);
   putInt(L"ResetPicks", s.resetPicks);
   putInt(L"ResetSentences", s.resetSentences);
 

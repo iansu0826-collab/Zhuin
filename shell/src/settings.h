@@ -62,6 +62,16 @@ struct ZhuinSettings {
   int uiAccent = 0;                        // settings window accent: 0 as the candidate window, 1 Windows, 2-7 kAccentChoices[1-6], 8 uiAccentCustom
   COLORREF uiAccentCustom = RGB(0, 103, 192);
   int uiAccentShade = 0;                   // as accentShade (unused while uiAccent = 0)
+  // Touch keyboard
+  bool touchKeyboardAuto = false;      // auto-show when a text box gets focus
+  bool touchKeyboardFab = false;       // floating edge button to open the keyboard
+  bool touchKeyboardExpanded = false;  // expanded full layout (arrows / Esc / Tab)
+  int touchKeyboardScale = 100;        // display scale percent (70-150)
+  bool touchKeyboardPreview = true;    // enlarged key-preview bubble on touch
+  bool touchKeyboardHotkey = true;     // Ctrl+Alt+K toggles the touch keyboard
+  int keyboardX = -1, keyboardY = -1;  // last floating position (-1 = bottom-centre)
+  int fabEdge = 1;                     // 0 left edge, 1 right edge
+  int fabY = -1;                       // -1 = lower-middle
   // Bumped by the settings program when it clears learning data; the IME then forgets it too.
   int resetPicks = 0, resetSentences = 0;
   // Bumped after importing user data: the IME re-reads its learning files.

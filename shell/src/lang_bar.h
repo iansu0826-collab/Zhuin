@@ -12,6 +12,7 @@ struct ModeController {
   virtual void ToggleFullWidth() = 0;
   virtual void OpenSettings() = 0;
   virtual void OpenUserWords() = 0;
+  virtual void ToggleTouchKeyboard() = 0;
   virtual bool IsSimplified() const = 0;
   virtual void ToggleSimplified() = 0;
   virtual bool AllowExternalApps() const { return true; }

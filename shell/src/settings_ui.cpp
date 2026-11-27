@@ -634,6 +634,28 @@ void SettingsUI::BuildPages() {
         toggle(L"Emoji 不佔選字鍵", L"數字鍵只對應文字候選；Emoji 排在下面一列，用方向鍵或滑鼠選", &ZhuinSettings::emojiUnnumbered),
         info(L"操作提示", L"Tab 展開成表格　滾輪或 ‹ › 翻頁\n右鍵點候選字：選用、加入自訂詞彙、清除學習紀錄、複製")}});
 
+  pages_.push_back({L"\xE765", L"觸控鍵盤",
+                    {button(L"浮動觸控鍵盤", L"立即開啟或隱藏自訂觸控鍵盤（不搶奪目標視窗焦點）", L"開啟 / 隱藏",
+                            Action::ToggleTouchKeyboard),
+                     toggle(L"點擊輸入框時自動彈出", L"切換到可輸入文字的欄位時自動顯示觸控鍵盤，離開時自動收起",
+                            &ZhuinSettings::touchKeyboardAuto),
+                     toggle(L"螢幕邊緣保留懸浮按鈕", L"鍵盤收起時在螢幕左右邊緣顯示半透明小按鈕，隨時點開（可拖曳上下移動與換邊）",
+                            &ZhuinSettings::touchKeyboardFab),
+                     toggle(L"預設展開完整鍵盤", L"於上方加開 Esc、Tab、Home、End、PgUp/Dn 與方向鍵列；亦可從鍵盤工具列即時切換",
+                            &ZhuinSettings::touchKeyboardExpanded),
+                     toggle(L"按鍵氣泡放大預覽", L"觸控或按下按鍵時，在按鍵上方顯示放大氣泡提示",
+                            &ZhuinSettings::touchKeyboardPreview),
+                     toggle(L"Ctrl＋Alt＋K 快捷鍵", L"在任何支援的程式中按 Ctrl＋Alt＋K 切換顯示或隱藏觸控鍵盤",
+                            &ZhuinSettings::touchKeyboardHotkey),
+                     header(L"尺寸與位置"),
+                     slider(L"鍵盤顯示大小", L"調整整體縮放比例，或直接拖曳鍵盤邊角即時縮放", 70, 150, 5, L"%",
+                            [](const ZhuinSettings& s) { return s.touchKeyboardScale; },
+                            [](ZhuinSettings& s, int v) { s.touchKeyboardScale = v; }),
+                     button(L"重設鍵盤位置", L"將浮動鍵盤與懸浮按鈕恢復預設位置（螢幕下方置中／右側邊緣）", L"重設位置",
+                            Action::ResetKeyboardPos),
+                     info(L"外觀與主題",
+                          L"觸控鍵盤會自動套用「候選字視窗」頁面中的外觀（深淺色）、配色、輔色、半透明材質與字型設定。")}});
+
   pages_.push_back({L"\xEA80", L"智慧輸入",
                     {toggle(L"神經網路選字", L"用精簡神經網路語言模型結合最多 64 字前文檢查整句，選字更準；模型跨程式共用記憶體，32／64 位元程式與開始搜尋皆可使用",
                             &ZhuinSettings::rerank),
@@ -774,6 +796,7 @@ void SettingsUI::BuildPages() {
   const std::pair<const wchar_t*, const wchar_t*> subtitles[] = {
       {L"一般", L"選字鍵、輸入模式、鍵盤清單與這個設定視窗的外觀"},
       {L"候選字視窗", L"排列、顏色、材質與字型；上方預覽即時反映每一項改動"},
+      {L"觸控鍵盤", L"浮動螢幕鍵盤的觸發方式、尺寸縮放與觸控回饋；外觀自動套用輸入法主題"},
       {L"智慧輸入", L"選字的方式：神經網路、中英混打、模糊音與打錯字"},
       {L"標點與全形", L"中文標點、全形半形與括號"},
       {L"詞彙與學習", L"自訂詞彙、學習紀錄、快捷文字與備份"},

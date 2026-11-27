@@ -1,5 +1,6 @@
 #include "candidate_window.h"
 #include "globals.h"
+#include "keyboard_ipc.h"
 #include "trace.h"
 
 #include <d2d1.h>
@@ -56,72 +57,8 @@ Fn Proc(HMODULE m, const char* name) {
   return m ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(m, name))) : nullptr;
 }
 
-// DwmSetWindowAttribute / DwmExtendFrameIntoClientArea, loaded on demand (fail on systems without them).
-HRESULT DwmSetAttr(HWND hwnd, DWORD attr, const void* value, DWORD size) {
-  using Fn = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
-  static Fn fn = Proc<Fn>(SystemLib(L"dwmapi.dll"), "DwmSetWindowAttribute");
-  return fn ? fn(hwnd, attr, value, size) : E_NOTIMPL;
-}
-struct Margins {
-  int left, right, top, bottom;
-};
-HRESULT DwmExtend(HWND hwnd, const Margins& m) {
-  using Fn = HRESULT(WINAPI*)(HWND, const Margins*);
-  static Fn fn = Proc<Fn>(SystemLib(L"dwmapi.dll"), "DwmExtendFrameIntoClientArea");
-  return fn ? fn(hwnd, &m) : E_NOTIMPL;
-}
-// Acrylic blur behind a window (user32 SetWindowCompositionAttribute, WCA_ACCENT_POLICY). Unlike the
-// DWM system backdrop, it is drawn while the window is inactive: the candidate window never is.
-struct AccentPolicy {
-  int state, flags;
-  DWORD color;  // tint, AABBGGRR
-  int animation;
-};
-struct CompositionData {
-  int attribute;
-  void* data;
-  SIZE_T size;
-};
-bool SetAccent(HWND hwnd, int state, DWORD color) {
-  using Fn = BOOL(WINAPI*)(HWND, CompositionData*);
-  static Fn fn = Proc<Fn>(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute");
-  if (!fn) return false;
-  AccentPolicy a = {state, 0, color, 0};
-  CompositionData d = {19 /*WCA_ACCENT_POLICY*/, &a, sizeof(a)};
-  return fn(hwnd, &d) != FALSE;
-}
-constexpr int kAccentDisabled = 0, kAccentAcrylic = 4;  // ACCENT_DISABLED, ACCENT_ENABLE_ACRYLICBLURBEHIND
-constexpr DWORD kDwmDarkMode = 20;          // DWMWA_USE_IMMERSIVE_DARK_MODE
-constexpr DWORD kDwmCornerPreference = 33;  // DWMWA_WINDOW_CORNER_PREFERENCE (Windows 11)
-constexpr DWORD kDwmBorderColor = 34;       // DWMWA_BORDER_COLOR (Windows 11)
-constexpr DWORD kDwmBackdrop = 38;          // DWMWA_SYSTEMBACKDROP_TYPE (Windows 11 22H2)
-constexpr int kDwmRound = 2;                // DWMWCP_ROUND
-constexpr int kBackdropNone = 1;  // DWMSBT_NONE: no system backdrop (the accent blur is used instead)
-
-DWORD WindowsBuild() {
-  static DWORD build = [] {
-    OSVERSIONINFOW os = {sizeof(os), 0, 0, 0, 0, {}};
-    using Fn = LONG(WINAPI*)(OSVERSIONINFOW*);
-    auto fn = Proc<Fn>(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
-    return fn && fn(&os) == 0 ? os.dwBuildNumber : 0ul;
-  }();
-  return build;
-}
-
 D2D1_COLOR_F ColorF(COLORREF c, float a = 1.0f) {
   return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, a);
-}
-
-// a * (1 - t) + b * t
-COLORREF Mix(COLORREF a, COLORREF b, float t) {
-  auto m = [t](int x, int y) { return static_cast<BYTE>(x + (y - x) * t + 0.5f); };
-  return RGB(m(GetRValue(a), GetRValue(b)), m(GetGValue(a), GetGValue(b)), m(GetBValue(a), GetBValue(b)));
-}
-
-DWORD UserDword(const wchar_t* key, const wchar_t* name, DWORD fallback) {
-  DWORD v = 0, size = sizeof(v);
-  if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS) return v;
-  return fallback;
 }
 
 bool Blank(const std::wstring& s) { return s.empty() || s == L" "; }
@@ -146,35 +83,11 @@ float Progress(double start, double ms) {
 float EaseOut(float t) { return 1 - (1 - t) * (1 - t) * (1 - t); }
 int Lerp(int a, int b, float t) { return a + static_cast<int>(std::lround((b - a) * t)); }
 
-// The palettes besides the Windows look: background, text, secondary text, border, accent.
-struct PresetDef {
-  COLORREF bg, text, label, border, accent;
-  bool dark;
-};
-const PresetDef kPresets[] = {
-    {RGB(250, 250, 250), RGB(26, 26, 26), RGB(118, 118, 118), RGB(222, 222, 222), RGB(0, 103, 192), false},  // (Windows)
-    {RGB(247, 241, 230), RGB(47, 38, 25), RGB(140, 124, 99), RGB(214, 200, 174), RGB(160, 86, 28), false},   // paper
-    {RGB(16, 37, 54), RGB(226, 238, 248), RGB(134, 163, 188), RGB(38, 71, 100), RGB(60, 207, 198), true},     // deep sea
-    {RGB(255, 255, 255), RGB(20, 20, 20), RGB(111, 111, 111), RGB(224, 224, 224), RGB(214, 51, 108), false},  // vivid
-};
-
-bool HighContrastOn() {
-  HIGHCONTRASTW hc = {sizeof(hc), 0, nullptr};
-  return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
-}
 }  // namespace
 
-bool CandidateWindow::Preset(int palette, PresetColors* out) {
-  if (palette <= 0 || palette >= static_cast<int>(std::size(kPresets))) return false;
-  const auto& p = kPresets[palette];
-  *out = {p.bg, p.text, p.label, p.border, p.accent, p.dark};
-  return true;
-}
+bool CandidateWindow::Preset(int palette, PresetColors* out) { return GetThemePreset(palette, out); }
 
-COLORREF CandidateWindow::SystemAccent() {
-  // AccentColor is ABGR, i.e. a COLORREF in the low 24 bits. Default: Windows blue #0067C0.
-  return UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
-}
+COLORREF CandidateWindow::SystemAccent() { return GetSystemAccentColor(); }
 
 CandidateWindow::~CandidateWindow() {
   ReleaseTarget();
@@ -250,7 +163,7 @@ bool CandidateWindow::EnsureWindow() {
     wc.cbSize = sizeof(wc);
     // Windows 11 draws a shadow that follows the rounded corners (see ApplyBackdrop); earlier
     // versions get the classic square drop shadow.
-    wc.style = WindowsBuild() >= 22000 ? 0 : CS_DROPSHADOW;
+    wc.style = WindowsBuildNumber() >= 22000 ? 0 : CS_DROPSHADOW;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
@@ -269,14 +182,14 @@ bool CandidateWindow::EnsureWindow() {
   if (!hwnd_) return false;
   SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
   // Windows 11: rounded corners with a DWM-drawn border. Earlier versions draw our own border.
-  dwmCorners_ = SUCCEEDED(DwmSetAttr(hwnd_, kDwmCornerPreference, &kDwmRound, sizeof(kDwmRound)));
+  dwmCorners_ = EnableRoundedCorners(hwnd_);
   // The enlarged glyph: never takes the mouse (WS_EX_TRANSPARENT) or the focus.
   if (!zoom_) {
     zoom_ = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, kZoomClass, L"",
                             WS_POPUP, 0, 0, 10, 10, owner_, nullptr, g_hInst, this);
     if (zoom_) {
       SetWindowLongPtrW(zoom_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
-      DwmSetAttr(zoom_, kDwmCornerPreference, &kDwmRound, sizeof(kDwmRound));
+      EnableRoundedCorners(zoom_);
     }
   }
   return true;
@@ -369,7 +282,7 @@ bool CandidateWindow::Animate() const {
 }
 
 bool CandidateWindow::WantBackdrop() const {
-  return style_.acrylic && dwmCorners_ && !HighContrastOn();
+  return style_.acrylic && dwmCorners_ && !IsHighContrastOn();
 }
 
 float CandidateWindow::MeasureDip(const std::wstring& s, IDWriteTextFormat* fmt) const {
@@ -578,32 +491,8 @@ void CandidateWindow::LayoutDip() {
 
 const CandidateWindow::Palette& CandidateWindow::CurrentPalette() const {
   if (paletteValid_) return palette_;
-  if (HighContrastOn()) {
-    COLORREF hl = GetSysColor(COLOR_HIGHLIGHT), text = GetSysColor(COLOR_WINDOWTEXT);
-    palette_ = {GetSysColor(COLOR_WINDOW), text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT), hl, hl, 0.35f, 1.0f, true,
-                text, text, false};
-    paletteValid_ = true;
-    return palette_;
-  }
-  PresetDef pr = kPresets[0];
-  if (style_.palette > 0 && style_.palette < static_cast<int>(std::size(kPresets))) {
-    pr = kPresets[style_.palette];
-  } else {
-    const bool dark = style_.theme == Theme::Dark ||
-                      (style_.theme == Theme::Auto &&
-                       UserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0);
-    if (dark) pr = {RGB(43, 43, 43), RGB(242, 242, 242), RGB(160, 160, 160), RGB(68, 68, 68), 0, true};
-    pr.accent = SystemAccent();
-  }
-  COLORREF accent = style_.accent != CLR_INVALID ? style_.accent : pr.accent;
-  if (style_.accentShade != 0) {  // lighter or darker, as chosen in the settings
-    const float k = std::min(std::abs(style_.accentShade), 100) / 100.0f;
-    accent = Mix(accent, style_.accentShade > 0 ? RGB(255, 255, 255) : RGB(0, 0, 0), k);
-  }
-  if (pr.dark) accent = Mix(accent, RGB(255, 255, 255), style_.palette > 0 ? 0.1f : 0.35f);  // lighter reads better on dark
-  palette_ = {pr.bg, pr.text, pr.label, pr.border, accent, pr.text, pr.text, accent,
-              pr.dark ? 0.08f : 0.05f, pr.dark ? 0.26f : 0.15f, false,
-              Mix(pr.text, pr.bg, 0.55f), Mix(pr.border, pr.bg, 0.35f), pr.dark};
+  const int mode = style_.theme == Theme::Light ? 1 : style_.theme == Theme::Dark ? 2 : 0;
+  palette_ = ResolveThemePalette(mode, style_.palette, style_.accent, style_.accentShade);
   paletteValid_ = true;
   return palette_;
 }
@@ -820,33 +709,7 @@ void CandidateWindow::DrawZoom(ID2D1RenderTarget* rt, const Palette& p, float w,
   if (ownBrush) brush->Release();
 }
 
-unsigned CandidateWindow::DpiAt(POINT pt) const {
-  // The window's DPI awareness is the host thread's: unaware windows are scaled by Windows,
-  // system-aware ones use the system DPI, per-monitor ones the DPI of the caret's monitor.
-  using GetCtx = DPI_AWARENESS_CONTEXT(WINAPI*)(HWND);
-  using GetAwareness = DPI_AWARENESS(WINAPI*)(DPI_AWARENESS_CONTEXT);
-  using GetSystemDpi = UINT(WINAPI*)();
-  using GetMonitorDpi = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-  static HMODULE user = GetModuleHandleW(L"user32.dll");
-  static GetCtx getCtx = Proc<GetCtx>(user, "GetWindowDpiAwarenessContext");
-  static GetAwareness getAwareness = Proc<GetAwareness>(user, "GetAwarenessFromDpiAwarenessContext");
-  static GetSystemDpi getSystemDpi = Proc<GetSystemDpi>(user, "GetDpiForSystem");
-  if (getCtx && getAwareness && hwnd_) {
-    DPI_AWARENESS a = getAwareness(getCtx(hwnd_));
-    if (a == DPI_AWARENESS_UNAWARE) return 96;
-    if (a == DPI_AWARENESS_PER_MONITOR_AWARE) {
-      static GetMonitorDpi getMonitorDpi = Proc<GetMonitorDpi>(SystemLib(L"shcore.dll"), "GetDpiForMonitor");
-      UINT x = 96, y = 96;
-      if (getMonitorDpi && SUCCEEDED(getMonitorDpi(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), 0 /*MDT_EFFECTIVE_DPI*/, &x, &y)))
-        return y;
-    }
-    if (getSystemDpi) return getSystemDpi();
-  }
-  HDC dc = GetDC(nullptr);
-  unsigned dpi = static_cast<unsigned>(GetDeviceCaps(dc, LOGPIXELSY));
-  ReleaseDC(nullptr, dc);
-  return dpi ? dpi : 96;
-}
+unsigned CandidateWindow::DpiAt(POINT pt) const { return MonitorDpiAt(hwnd_, pt); }
 
 void CandidateWindow::SetOwner(HWND owner) {
   if (owner) owner = GetAncestor(owner, GA_ROOT);  // an owner must be a top-level window
@@ -874,18 +737,8 @@ void CandidateWindow::ApplyBackdrop(HWND w) {
   lastWant = want;
   lastDark = p.dark;
   lastBg = p.bg;
-  const BOOL dark = p.dark ? TRUE : FALSE;
-  DwmSetAttr(w, kDwmDarkMode, &dark, sizeof(dark));
-  DwmSetAttr(w, kDwmBackdrop, &kBackdropNone, sizeof(kBackdropNone));
   bool on = false;
-  if (want) {
-    // The tint is drawn by the window itself (Draw): the accent's own is almost transparent.
-    on = SUCCEEDED(DwmExtend(w, {-1, -1, -1, -1})) && SetAccent(w, kAccentAcrylic, (0x01u << 24) | (p.bg & 0xFFFFFF));
-  }
-  if (!on) {
-    SetAccent(w, kAccentDisabled, 0);
-    DwmExtend(w, {0, 0, 0, 1});  // keeps the DWM shadow
-  }
+  ApplyAcrylicBackdrop(w, want, dwmCorners_, p, &on);
   if (isMain) {
     backdrop_ = on;
     if (rt_ && rtAlpha_ != on) ReleaseTarget();  // the target's alpha mode depends on it
@@ -959,22 +812,39 @@ void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
   int x = anchor.left;
   int y = anchor.bottom + MulDiv(2, static_cast<int>(dpi_), 96);
   bool above = false;
-  // Keep the window on the monitor that holds the caret.
+  // Keep the window on the monitor that holds the caret, and avoid overlapping the floating touch keyboard.
   MONITORINFO mi = {sizeof(mi), {}, {}, 0};
   if (GetMonitorInfoW(MonitorFromPoint(POINT{anchor.left, anchor.bottom}, MONITOR_DEFAULTTONEAREST), &mi)) {
+    const int gap = MulDiv(2, static_cast<int>(dpi_), 96);
     if (x + w > mi.rcWork.right) x = mi.rcWork.right - w;
     if (x < mi.rcWork.left) x = mi.rcWork.left;
     if (y + h > mi.rcWork.bottom) {
-      y = anchor.top - h - MulDiv(2, static_cast<int>(dpi_), 96);  // flip above the caret
+      y = anchor.top - h - gap;  // flip above the caret
       above = true;
+    }
+    if (HWND kb = FindWindowW(kTouchKeyboardClass, nullptr); kb && IsWindowVisible(kb)) {
+      RECT kr = {}, cr = {x, y, x + w, y + h}, inter = {};
+      if (GetWindowRect(kb, &kr) && IntersectRect(&inter, &cr, &kr)) {
+        const int aboveY = anchor.top - h - gap;
+        const RECT aboveRc = {x, aboveY, x + w, aboveY + h};
+        if (aboveY >= mi.rcWork.top && !IntersectRect(&inter, &aboveRc, &kr)) {
+          y = aboveY;
+          above = true;
+        } else if (kr.top - h - gap >= mi.rcWork.top) {
+          y = kr.top - h - gap;
+          above = true;
+        } else if (kr.bottom + gap + h <= mi.rcWork.bottom) {
+          y = kr.bottom + gap;
+        }
+      }
     }
     if (y < mi.rcWork.top) y = mi.rcWork.top;
   }
   ApplyBackdrop(hwnd_);
   if (dwmCorners_) {
     COLORREF border = CurrentPalette().border;
-    DwmSetAttr(hwnd_, kDwmBorderColor, &border, sizeof(border));
-    if (zoom_) DwmSetAttr(zoom_, kDwmBorderColor, &border, sizeof(border));
+    ApplyDwmBorder(hwnd_, dwmCorners_, border);
+    ApplyDwmBorder(zoom_, dwmCorners_, border);
   }
 
   // Animations: the window slides in when it opens; a new page slides in; the highlight moves.
@@ -1296,7 +1166,7 @@ void CandidateWindow::PaintGdi(HDC target) {
     const bool sel = static_cast<int>(i) == selected_;
     if (sel || static_cast<int>(i) == hover_) {
       RECT r = {1, top, client.right - 1, top + gdiRowH_};
-      HBRUSH b = CreateSolidBrush(Mix(p.bg, sel ? p.sel : p.hover, sel ? p.selAlpha : p.hoverAlpha));
+      HBRUSH b = CreateSolidBrush(MixColor(p.bg, sel ? p.sel : p.hover, sel ? p.selAlpha : p.hoverAlpha));
       FillRect(dc, &r, b);
       DeleteObject(b);
     }
