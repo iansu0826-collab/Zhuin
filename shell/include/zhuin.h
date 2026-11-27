@@ -148,6 +148,9 @@ void zhuin_session_set_context(ZhuinSession*, const char* text_before);
 int32_t zhuin_session_reconvert(ZhuinSession*, const char* text);
 /* Clear the session's rolling document history and LM context (e.g., on password fields). Optional. */
 void zhuin_session_clear_history(ZhuinSession*);
+/* On-demand X-Ray diagnostic JSON snapshot (UTF-8): n-gram vs ZLM1 top-5, flip flag, context,
+ * latency_us, tags. Valid until the next call on the session. Optional. */
+const char* zhuin_session_xray_json(ZhuinSession*);
 
 #ifdef __cplusplus
 }

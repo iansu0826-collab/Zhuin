@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="zh-Hant-TW">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Zhuin 注音輸入法 — AI 決策透視與即時試打沙盒 (100% 本機離線)</title>
+<style>
+:root {
+  --bg: #0b1020;
+  --panel: #131a2e;
+  --panel-2: #1a2340;
+  --border: #2a375c;
+  --text: #eef2ff;
+  --muted: #94a3c8;
+  --accent: #38bdf8;
+  --accent-2: #818cf8;
+  --good: #34d399;
+  --warn: #fbbf24;
+  --flip: #f472b6;
+  --radius: 14px;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font-family: "Microsoft JhengHei UI", "PingFang TC", "Noto Sans TC", system-ui, sans-serif;
+  background: radial-gradient(circle at 15% 10%, #172554 0%, var(--bg) 55%);
+  color: var(--text);
+  min-height: 100vh;
+}
+header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(11, 16, 32, 0.85);
+  backdrop-filter: blur(10px);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.brand { display: flex; align-items: center; gap: 12px; }
+.logo {
+  width: 38px; height: 38px; border-radius: 10px;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  display: grid; place-items: center; font-weight: 800; font-size: 20px; color: #0b1020;
+}
+.brand h1 { margin: 0; font-size: 18px; letter-spacing: .5px; }
+.brand small { color: var(--muted); font-size: 12px; }
+.badges { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.badge {
+  font-size: 12px; padding: 4px 10px; border-radius: 999px;
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+}
+.badge.live { color: var(--good); border-color: rgba(52,211,153,.4); background: rgba(52,211,153,.1); }
+.badge.loading { color: var(--warn); border-color: rgba(251,191,36,.4); }
+
+main {
+  max-width: 1360px;
+  margin: 0 auto;
+  padding: 20px 24px 36px;
+  display: grid;
+  grid-template-columns: 1.05fr 0.95fr;
+  gap: 20px;
+}
+@media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+
+.card {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 18px;
+  box-shadow: 0 12px 32px rgba(0,0,0,.35);
+}
+.card h2 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.controls {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;
+}
+.toggle {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 11px; border-radius: 10px; font-size: 13px; cursor: pointer;
+  background: var(--panel-2); border: 1px solid var(--border); user-select: none;
+}
+.toggle input { accent-color: var(--accent); cursor: pointer; }
+
+.demos {
+  display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px;
+}
+.btn {
+  background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 10px; padding: 7px 12px; font-size: 13px; cursor: pointer;
+  transition: all .15s ease;
+}
+.btn:hover { border-color: var(--accent); background: #223055; }
+.btn.primary {
+  background: linear-gradient(135deg, #0284c7, #4f46e5);
+  border-color: transparent; font-weight: 600;
+}
+.btn.rescue {
+  background: rgba(244,114,182,.14); border-color: rgba(244,114,182,.5); color: #fbcfe8;
+}
+
+.ctx-box {
+  margin-bottom: 12px;
+}
+.ctx-box label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.ctx-input {
+  width: 100%; background: #0c1224; color: var(--text); border: 1px solid var(--border);
+  border-radius: 10px; padding: 8px 12px; font-size: 14px; font-family: inherit;
+}
+.editor-wrap {
+  position: relative;
+  background: #0c1224;
+  border: 2px solid var(--border);
+  border-radius: 12px;
+  padding: 14px;
+  min-height: 120px;
+  cursor: text;
+  transition: border-color .15s;
+}
+.editor-wrap:focus-within { border-color: var(--accent); }
+.committed { white-space: pre-wrap; font-size: 20px; line-height: 1.6; }
+.preedit {
+  display: inline;
+  font-size: 20px;
+  line-height: 1.6;
+  color: #7dd3fc;
+  border-bottom: 2px solid var(--accent);
+  padding: 0 2px;
+}
+.caret {
+  display: inline-block; width: 2px; height: 22px; background: var(--accent);
+  vertical-align: text-bottom; animation: blink 1s steps(1) infinite;
+}
+@keyframes blink { 50% { opacity: 0; } }
+.hidden-input {
+  position: absolute; opacity: 0; pointer-events: none; width: 1px; height: 1px;
+}
+.hint-row {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+  gap: 8px; margin-top: 10px; font-size: 12px; color: var(--muted);
+}
+.cands {
+  margin-top: 12px;
+  background: #10172b;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  min-height: 54px;
+}
+.cands-head {
+  display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 6px;
+}
+.cand-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.cand-item {
+  padding: 5px 10px; border-radius: 8px; background: var(--panel-2);
+  border: 1px solid transparent; cursor: pointer; font-size: 15px;
+}
+.cand-item.sel { border-color: var(--accent); background: rgba(56,189,248,.18); }
+.cand-item .num { color: var(--accent); font-size: 12px; margin-right: 4px; font-weight: 700; }
+
+/* X-Ray panel */
+.kpi-grid {
+  display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 14px;
+}
+.kpi {
+  background: #0c1224; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px;
+}
+.kpi .label { font-size: 11px; color: var(--muted); }
+.kpi .val { font-size: 18px; font-weight: 700; margin-top: 2px; }
+.kpi .val.good { color: var(--good); }
+.kpi .val.flip { color: var(--flip); }
+
+.tags { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.tag {
+  font-size: 12px; padding: 3px 9px; border-radius: 999px;
+  background: rgba(56,189,248,.14); color: #bae6fd; border: 1px solid rgba(56,189,248,.35);
+}
+.tag.flip { background: rgba(244,114,182,.18); color: #fbcfe8; border-color: rgba(244,114,182,.55); font-weight: 700; }
+
+.compare {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 12px;
+}
+@media (max-width: 600px) { .compare { grid-template-columns: 1fr; } }
+.rank-col {
+  background: #0c1224; border: 1px solid var(--border); border-radius: 12px; padding: 12px;
+}
+.rank-col h3 { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+.rank-row {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 6px 8px; border-radius: 8px; margin-bottom: 5px; font-size: 14px;
+  background: rgba(255,255,255,.02);
+}
+.rank-row.top1 { background: rgba(56,189,248,.14); border: 1px solid rgba(56,189,248,.4); font-weight: 700; }
+.rank-row.flipped { background: rgba(244,114,182,.18); border: 1px solid rgba(244,114,182,.6); font-weight: 700; }
+.score { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted); }
+.ctx-preview {
+  margin-top: 12px; font-size: 12px; color: var(--muted);
+  background: #0c1224; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px;
+}
+.keylog {
+  margin-top: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted);
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="logo">注</div>
+    <div>
+      <h1>Zhuin 注音輸入法 — AI 決策透視沙盒</h1>
+      <small>純 Rust WebAssembly + 10.1 MB int8 ZLM1 神經網路重排 + 64 字長前文</small>
+    </div>
+  </div>
+  <div class="badges">
+    <span id="statusBadge" class="badge loading">正在載入離線引擎與神經模型…</span>
+    <span class="badge live">100% 本機運算 · 0 KB 連網</span>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <h2>
+      <span>互動試打區（大千鍵盤）</span>
+      <button class="btn" id="btnClear">清空</button>
+    </h2>
+
+    <div class="controls">
+      <label class="toggle"><input type="checkbox" id="optRerank" checked> ZLM1 神經網路選字</label>
+      <label class="toggle"><input type="checkbox" id="optToneless"> 免打聲調輸入</label>
+      <label class="toggle"><input type="checkbox" id="optMixed" checked> 中英混打</label>
+      <label class="toggle"><input type="checkbox" id="optTypo" checked> 相鄰鍵容錯</label>
+      <label class="toggle"><input type="checkbox" id="optTai" checked> 用「台」不用「臺」</label>
+    </div>
+
+    <div class="demos">
+      <button class="btn primary" data-demo="flip">示範 1：64 字前文＋ZLM1 翻盤</button>
+      <button class="btn primary" data-demo="toneless">示範 2：免打聲調盲打</button>
+      <button class="btn" data-demo="mixed">示範 3：中英混打＋漏聲調</button>
+      <button class="btn" data-demo="typo">示範 4：多按重複鍵容錯</button>
+      <button class="btn rescue" data-demo="rescue">示範 5：忘切英文一鍵救回 (Ctrl+Alt+R)</button>
+    </div>
+
+    <div class="ctx-box">
+      <label for="ctxInput">游標前段落前文（最多 64 字，直接送入 ZLM1 神經網路做長距語境選字）：</label>
+      <input id="ctxInput" class="ctx-input" placeholder="可自由輸入前文，或點上方示範按鈕…" />
+    </div>
+
+    <div class="editor-wrap" id="editorWrap" tabindex="0">
+      <span class="committed" id="committedText"></span><span class="preedit" id="preeditText"></span><span class="caret"></span>
+      <input class="hidden-input" id="keySink" autocomplete="off" autocorrect="off" spellcheck="false" />
+    </div>
+
+    <div class="hint-row">
+      <span>操作：直接用大千鍵盤打字 · <code>↓</code> 選字 · <code>Enter</code> 送出 · <code>Esc</code> 取消 · <code>Ctrl+Alt+R</code> 救回忘切英文</span>
+      <button class="btn rescue" id="btnRescueNow">套用 Ctrl+Alt+R 救回</button>
+    </div>
+
+    <div class="cands">
+      <div class="cands-head">
+        <span id="candTitle">候選字清單（打字後按 ↓ 展開）</span>
+        <span id="candReading"></span>
+      </div>
+      <div class="cand-list" id="candList"></div>
+    </div>
+    <div class="keylog" id="keyLog">按鍵歷程：(等待輸入)</div>
+  </section>
+
+  <section class="card">
+    <h2>
+      <span>AI 決策即時透視（X-Ray View）</span>
+      <span id="modeLabel" class="badge">待命中</span>
+    </h2>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="label">本次解碼＋神經推論延遲</div>
+        <div class="val good" id="kpiLatency">-- ms</div>
+      </div>
+      <div class="kpi">
+        <div class="label">ZLM1 Rank-1 翻盤狀態</div>
+        <div class="val" id="kpiFlip">等待組字</div>
+      </div>
+      <div class="kpi">
+        <div class="label">神經模型大小 / 隱私</div>
+        <div class="val good">10.1 MB int8</div>
+      </div>
+    </div>
+
+    <div class="tags" id="xrayTags">
+      <span class="tag">100% 離線</span>
+    </div>
+
+    <div class="compare">
+      <div class="rank-col">
+        <h3>純 N-gram 統計模型 Top-5</h3>
+        <div id="ngramRows"><div class="rank-row">尚未組字</div></div>
+      </div>
+      <div class="rank-col">
+        <h3>加上 ZLM1 神經網路重排 Top-5</h3>
+        <div id="neuralRows"><div class="rank-row">尚未組字</div></div>
+      </div>
+    </div>
+
+    <div class="ctx-preview" id="xrayCtx">目前語境前文：(無)</div>
+  </section>
+</main>
+
+<script>
+// Optional embedded Base64-gzipped assets injected by tools/build_offline_demo.py
+window.__ZHUIN_OFFLINE_ASSETS__ = /*__ZHUIN_EMBED_PLACEHOLDER__*/ null;
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+let wasm = null;
+let memU8 = () => new Uint8Array(wasm.memory.buffer);
+let keyHistory = "";
+let committed = "";
+
+async function gunzipBytes(bytes) {
+  const ds = new DecompressionStream("gzip");
+  const stream = new Blob([bytes]).stream().pipeThrough(ds);
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function fetchOrEmbedded(name, url) {
+  const emb = window.__ZHUIN_OFFLINE_ASSETS__;
+  if (emb && emb[name]) {
+    const raw = b64ToBytes(emb[name]);
+    return name.endsWith(".gz") ? await gunzipBytes(raw) : raw;
+  }
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`無法載入 ${url} (${res.status})`);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  return url.endsWith(".gz") ? await gunzipBytes(buf) : buf;
+}
+
+function writeBytes(bytes) {
+  const ptr = wasm.alloc(bytes.length);
+  memU8().set(bytes, ptr);
+  return [ptr, bytes.length];
+}
+
+function callStr(fn, str) {
+  const b = enc.encode(str);
+  const [p, l] = writeBytes(b);
+  const r = fn(p, l);
+  wasm.dealloc(p, l);
+  return r;
+}
+
+function callOpt(name, on) {
+  const b = enc.encode(name);
+  const [p, l] = writeBytes(b);
+  wasm.set_option(p, l, on ? 1 : 0);
+  wasm.dealloc(p, l);
+}
+
+async function boot() {
+  const badge = document.getElementById("statusBadge");
+  try {
+    badge.textContent = "載入 WASM 核心…";
+    const wasmBytes = await fetchOrEmbedded("wasm.gz", "./zhuin_wasm.wasm");
+    const { instance } = await WebAssembly.instantiate(wasmBytes, {});
+    wasm = instance.exports;
+
+    badge.textContent = "載入精簡語言模型…";
+    const modelBytes = await fetchOrEmbedded("model.gz", "./web-model.bin");
+    const [mp, ml] = writeBytes(modelBytes);
+    const okM = wasm.init_model(mp, ml);
+    wasm.dealloc(mp, ml);
+    if (!okM) throw new Error("model.bin 初始化失敗");
+
+    badge.textContent = "載入 10.1 MB int8 ZLM1 神經模型…";
+    const zlmBytes = await fetchOrEmbedded("zlm.gz", "./rerank.zlm");
+    const vocabBytes = await fetchOrEmbedded("vocab.gz", "./vocab.tsv");
+    const [zp, zl] = writeBytes(zlmBytes);
+    const [vp, vl] = writeBytes(vocabBytes);
+    const okZ = wasm.init_zlm(zp, zl, vp, vl);
+    wasm.dealloc(zp, zl);
+    wasm.dealloc(vp, vl);
+    if (!okZ) throw new Error("ZLM1 初始化失敗");
+
+    badge.textContent = "引擎就緒 (WASM + ZLM1 int8)";
+    badge.className = "badge live";
+    syncOptions();
+    renderState(0);
+  } catch (e) {
+    badge.textContent = "載入失敗：" + e.message;
+    console.error(e);
+  }
+}
+
+function syncOptions() {
+  if (!wasm) return;
+  callOpt("rerank", document.getElementById("optRerank").checked);
+  callOpt("toneless", document.getElementById("optToneless").checked);
+  callOpt("mixed_english", document.getElementById("optMixed").checked);
+  callOpt("typo_adjacent", document.getElementById("optTypo").checked);
+  callOpt("tai", document.getElementById("optTai").checked);
+  callStr(wasm.set_context, document.getElementById("ctxInput").value + committed);
+}
+
+function renderState(elapsedMs) {
+  if (!wasm) return;
+  const t0 = performance.now();
+  const len = wasm.build_state_json();
+  const ptr = wasm.state_json_ptr();
+  const jsonStr = dec.decode(memU8().subarray(ptr, ptr + len));
+  const dt = elapsedMs || (performance.now() - t0);
+  const st = JSON.parse(jsonStr);
+
+  if (st.commit) {
+    committed += st.commit;
+    callStr(wasm.set_context, document.getElementById("ctxInput").value + committed);
+  }
+  document.getElementById("committedText").textContent = committed;
+  document.getElementById("preeditText").textContent = st.preedit || "";
+  document.getElementById("keyLog").textContent = "按鍵歷程：" + (keyHistory || "(等待輸入)");
+
+  // Candidates
+  const candTitle = document.getElementById("candTitle");
+  const candReading = document.getElementById("candReading");
+  const candList = document.getElementById("candList");
+  candList.innerHTML = "";
+  if (st.choosing && st.candidates.length > 0) {
+    candTitle.textContent = `${st.title || "候選字"} (第 ${st.page + 1}/${st.page_count} 頁)`;
+    candReading.textContent = st.reading || "";
+    st.candidates.forEach((c, idx) => {
+      const el = document.createElement("div");
+      el.className = "cand-item" + (idx === st.selected ? " sel" : "");
+      el.innerHTML = `<span class="num">${c.label}</span>${c.text}`;
+      el.onclick = () => {
+        const s0 = performance.now();
+        wasm.select_row(idx);
+        renderState(performance.now() - s0);
+      };
+      candList.appendChild(el);
+    });
+  } else {
+    candTitle.textContent = st.composing ? "組字中（按 ↓ 打開候選字、Enter 送出）" : "候選字清單（打字後按 ↓ 展開）";
+    candReading.textContent = "";
+  }
+
+  // X-Ray panel
+  const x = st.xray || {};
+  document.getElementById("modeLabel").textContent =
+    x.mode === "toneless" ? "免打聲調格圖" : x.mode === "toned" ? "大千整句模式" : "待命中";
+  document.getElementById("kpiLatency").textContent = dt > 0 ? `${dt.toFixed(1)} ms` : "-- ms";
+  const kpiFlip = document.getElementById("kpiFlip");
+  if (x.flipped) {
+    kpiFlip.textContent = "ZLM1 翻盤成功!";
+    kpiFlip.className = "val flip";
+  } else if ((x.neural_top || []).length > 0) {
+    kpiFlip.textContent = "共識一致";
+    kpiFlip.className = "val good";
+  } else {
+    kpiFlip.textContent = "等待組字";
+    kpiFlip.className = "val";
+  }
+
+  const tagsEl = document.getElementById("xrayTags");
+  tagsEl.innerHTML = "";
+  (x.tags || []).forEach(t => {
+    const sp = document.createElement("span");
+    sp.className = "tag" + (t.includes("翻盤") || t.includes("救回") ? " flip" : "");
+    sp.textContent = t;
+    tagsEl.appendChild(sp);
+  });
+
+  const ngEl = document.getElementById("ngramRows");
+  ngEl.innerHTML = "";
+  if ((x.ngram_top || []).length === 0) {
+    ngEl.innerHTML = `<div class="rank-row">尚未組字</div>`;
+  } else {
+    x.ngram_top.forEach((r, i) => {
+      const div = document.createElement("div");
+      div.className = "rank-row" + (i === 0 ? " top1" : "");
+      div.innerHTML = `<span>#${i + 1} ${r.text}</span><span class="score">${r.score.toFixed(2)}</span>`;
+      ngEl.appendChild(div);
+    });
+  }
+
+  const nnEl = document.getElementById("neuralRows");
+  nnEl.innerHTML = "";
+  if ((x.neural_top || []).length === 0) {
+    nnEl.innerHTML = `<div class="rank-row">${x.neural_enabled ? "打滿 2 字啟動 ZLM1 重排" : "已關閉神經重排"}</div>`;
+  } else {
+    x.neural_top.forEach((r, i) => {
+      const isFlippedTop = i === 0 && x.flipped;
+      const div = document.createElement("div");
+      div.className = "rank-row" + (isFlippedTop ? " flipped" : i === 0 ? " top1" : "");
+      div.innerHTML = `<span>#${i + 1} ${r.text}</span><span class="score">${r.score.toFixed(2)} (NN ${r.neural.toFixed(1)})</span>`;
+      nnEl.appendChild(div);
+    });
+  }
+
+  document.getElementById("xrayCtx").textContent = "目前語境前文：" + (x.context ? `「${x.context}」` : "(無)");
+}
+
+function sendKey(code, shift) {
+  if (!wasm) return;
+  const t0 = performance.now();
+  wasm.handle_key(code, shift ? 1 : 0);
+  renderState(performance.now() - t0);
+}
+
+function doRescue() {
+  if (!wasm || !committed) return;
+  const t0 = performance.now();
+  const ok = callStr(wasm.reconvert, committed);
+  if (ok) {
+    committed = "";
+    keyHistory += " [Ctrl+Alt+R]";
+  }
+  renderState(performance.now() - t0);
+}
+
+async function playKeys(keys, delayMs = 45) {
+  for (const ch of keys) {
+    keyHistory += ch;
+    sendKey(ch.charCodeAt(0), false);
+    await new Promise(r => setTimeout(r, delayMs));
+  }
+}
+
+document.querySelectorAll("[data-demo]").forEach(btn => {
+  btn.onclick = async () => {
+    if (!wasm) return;
+    wasm.clear_history();
+    committed = "";
+    keyHistory = "";
+    const kind = btn.dataset.demo;
+    document.getElementById("optRerank").checked = true;
+    document.getElementById("optToneless").checked = (kind === "toneless");
+    document.getElementById("optMixed").checked = (kind !== "toneless");
+    document.getElementById("optTypo").checked = true;
+    if (kind === "flip") {
+      document.getElementById("ctxInput").value = "這家餐廳的裝潢很漂亮，可是門口寫著";
+      syncOptions();
+      await playKeys("5/4a/61j4y.3"); // 正門不走 (常被純 n-gram 誤判為正門步走)
+    } else if (kind === "toneless") {
+      document.getElementById("ctxInput").value = "";
+      syncOptions();
+      await playKeys("rupwu0wu0fucpcl"); // 今天天氣很好（完全免打聲調）
+    } else if (kind === "mixed") {
+      document.getElementById("ctxInput").value = "";
+      syncOptions();
+      await playKeys("ji3v;3a93iphone2jo4187"); // 我想買iphone對吧
+    } else if (kind === "typo") {
+      document.getElementById("ctxInput").value = "";
+      syncOptions();
+      await playKeys("suu3cll3jji372kqq/6uu.3"); // 你好我的朋友（故意多按重複鍵）
+    } else if (kind === "rescue") {
+      document.getElementById("ctxInput").value = "";
+      syncOptions();
+      committed = "rup wu0 wu0 fu4cp3cl3";
+      keyHistory = "(英文模式誤打) rup wu0 wu0 fu4cp3cl3";
+      renderState(0);
+      await new Promise(r => setTimeout(r, 700));
+      doRescue();
+    }
+  };
+});
+
+document.getElementById("btnClear").onclick = () => {
+  if (!wasm) return;
+  wasm.clear_history();
+  committed = "";
+  keyHistory = "";
+  document.getElementById("ctxInput").value = "";
+  renderState(0);
+};
+document.getElementById("btnRescueNow").onclick = doRescue;
+["optRerank", "optToneless", "optMixed", "optTypo", "optTai"].forEach(id => {
+  document.getElementById(id).onchange = () => { syncOptions(); renderState(0); };
+});
+document.getElementById("ctxInput").oninput = () => { syncOptions(); renderState(0); };
+
+const editorWrap = document.getElementById("editorWrap");
+editorWrap.addEventListener("keydown", e => {
+  if (!wasm) return;
+  if (e.ctrlKey && e.altKey && (e.key === "r" || e.key === "R")) {
+    e.preventDefault();
+    doRescue();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  const map = {
+    Enter: 0x100, Escape: 0x101, Backspace: 0x102, Delete: 0x103,
+    ArrowLeft: 0x104, ArrowRight: 0x105, ArrowUp: 0x106, ArrowDown: 0x107,
+    Home: 0x108, End: 0x109, PageUp: 0x10A, PageDown: 0x10B, Tab: 0x10C
+  };
+  if (map[e.key] !== undefined) {
+    e.preventDefault();
+    if (e.key === "Backspace" && !document.getElementById("preeditText").textContent && committed.length > 0) {
+      committed = committed.slice(0, -1);
+      renderState(0);
+      return;
+    }
+    sendKey(map[e.key], e.shiftKey);
+  } else if (e.key.length === 1) {
+    e.preventDefault();
+    keyHistory += e.key;
+    sendKey(e.key.toLowerCase().charCodeAt(0), e.shiftKey);
+  }
+});
+
+boot();
+</script>
+</body>
+</html>

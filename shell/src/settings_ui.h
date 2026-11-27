@@ -39,6 +39,7 @@ class SettingsUI {
     ImportWords,
     GoWords,       // quick start: show the words page
     StartTour,     // quick start: open the interactive onboarding tour window
+    OpenXRay,      // quick start: open the native AI Decision X-Ray Lab window (/xray)
     PickColor,     // open the colour dialog: PickColorCurrent, then SetPickedColor
     ToggleTouchKeyboard,
     ResetKeyboardPos,

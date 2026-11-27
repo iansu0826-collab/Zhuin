@@ -11,3 +11,5 @@ __pycache__/
 /tools/newword/target/
 /build/
 /runs/
+/web/web-model.bin
+/web/zhuin-demo-offline.html

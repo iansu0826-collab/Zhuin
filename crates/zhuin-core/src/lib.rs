@@ -22,15 +22,28 @@ pub use lexicon::Lexicon;
 pub use lm::{Lm, LmBuilder, Prune};
 pub use session::{Key, Session};
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
-use std::io::{self, BufReader};
+use std::io;
+#[cfg(not(target_arch = "wasm32"))]
+use std::io::BufReader;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 /// Internet, forum and game terms the trained lexicon lacks (see [`Engine::add_builtin_words`]).
 pub static BUILTIN_WORDS: &str = include_str!("../data/net_words.tsv");
 
+/// Load an `Engine` from in-memory `model.bin` bytes (works on native and `wasm32`).
+pub fn load_model_bytes(bytes: Vec<u8>) -> io::Result<Engine> {
+    let (lex, lm) = model::open_bytes(bytes)?;
+    let mut e = Engine::new(lex, lm);
+    e.add_builtin_words(BUILTIN_WORDS);
+    Ok(e)
+}
+
 /// Memory-map `model.bin` from a model directory, or fall back to
 /// `lexicon.tsv` alone (unigram prior only).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn load_model(dir: &Path) -> io::Result<Engine> {
     let bin = dir.join("model.bin");
     if bin.exists() {

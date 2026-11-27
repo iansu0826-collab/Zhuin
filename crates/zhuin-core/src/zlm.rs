@@ -17,13 +17,33 @@
 //!   exact AVX2+FMA `int8 × f32` kernels, with portable scalar fallback.
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::Mutex;
 
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
 
 use crate::rerank::Rescore;
+
+enum ZlmData {
+    Owned(Vec<u8>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Mapped(Mmap),
+}
+
+impl ZlmData {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            ZlmData::Owned(v) => v,
+            #[cfg(not(target_arch = "wasm32"))]
+            ZlmData::Mapped(m) => m,
+        }
+    }
+}
 
 const ZLM_MAGIC: &[u8; 4] = b"ZLM1";
 const ZLM_HEADER_SIZE: usize = 64;
@@ -160,9 +180,9 @@ impl Scratch {
     }
 }
 
-/// Memory-mapped `ZLM1` int8 language model implementing [`Rescore`].
+/// Memory-mapped or in-memory `ZLM1` int8 language model implementing [`Rescore`].
 pub struct ZlmScorer {
-    mmap: Mmap,
+    data: ZlmData,
     pub cfg: ZlmConfig,
     tok_emb: QMat,
     layers: Vec<Layer>,
@@ -231,8 +251,7 @@ fn take_qmat(data: &[u8], off: &mut usize, rows: usize, cols: usize) -> Result<Q
     Ok(QMat { offset: w_start, rows, cols, scales })
 }
 
-fn load_vocab_tsv(path: &Path, vocab_size: usize) -> Result<(HashMap<char, u16>, Vec<Option<char>>), String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn parse_vocab_tsv(text: &str, vocab_size: usize) -> Result<(HashMap<char, u16>, Vec<Option<char>>), String> {
     let mut vocab = HashMap::with_capacity(vocab_size);
     let mut id_to_char = vec![None; vocab_size];
     for line in text.lines() {
@@ -253,7 +272,7 @@ fn load_vocab_tsv(path: &Path, vocab_size: usize) -> Result<(HashMap<char, u16>,
         }
     }
     if vocab.is_empty() {
-        return Err(format!("vocab file {} contained no single-character entries", path.display()));
+        return Err("vocab data contained no single-character entries".to_string());
     }
     Ok((vocab, id_to_char))
 }
@@ -263,13 +282,25 @@ fn is_han_char(c: char) -> bool {
 }
 
 impl ZlmScorer {
+    /// Load a `ZLM1` model + `vocab.tsv` text from in-memory bytes (works on native and `wasm32`).
+    pub fn from_bytes(zlm_bytes: Vec<u8>, vocab_tsv: &str) -> Result<Self, String> {
+        Self::from_data(ZlmData::Owned(zlm_bytes), vocab_tsv, "in-memory ZLM1")
+    }
+
     /// Load a `ZLM1` model + `vocab.tsv` from explicit file paths.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_files(zlm_path: &Path, vocab_path: &Path) -> Result<Self, String> {
         let file = File::open(zlm_path).map_err(|e| format!("open {}: {e}", zlm_path.display()))?;
         // SAFETY: the model file is read-only and stays immutable while mapped (versioned install dir).
         let mmap = unsafe { Mmap::map(&file) }.map_err(|e| format!("mmap {}: {e}", zlm_path.display()))?;
+        let vocab_text = std::fs::read_to_string(vocab_path).map_err(|e| format!("read {}: {e}", vocab_path.display()))?;
+        Self::from_data(ZlmData::Mapped(mmap), &vocab_text, &zlm_path.display().to_string())
+    }
+
+    fn from_data(data: ZlmData, vocab_tsv: &str, label: &str) -> Result<Self, String> {
+        let mmap = data.as_slice();
         if mmap.len() < ZLM_HEADER_SIZE || &mmap[0..4] != ZLM_MAGIC {
-            return Err(format!("{} is not a valid ZLM1 file", zlm_path.display()));
+            return Err(format!("{label} is not a valid ZLM1 file"));
         }
         let ver = read_u32(&mmap, 4)?;
         if ver != 1 {
@@ -362,10 +393,10 @@ impl ZlmScorer {
             }
         }
 
-        let (vocab, id_to_char) = load_vocab_tsv(vocab_path, vocab_size)?;
+        let (vocab, id_to_char) = parse_vocab_tsv(vocab_tsv, vocab_size)?;
         let scratch = Mutex::new(Scratch::new(&cfg));
         // AVX2 i8×i8 requires symmetric [-127, 127] weights (`_mm256_sign_epi8(-128, -1) == -128`).
-        let has_neg128 = |m: &QMat| m.weights(&mmap[..]).contains(&i8::MIN);
+        let has_neg128 = |m: &QMat| m.weights(mmap).contains(&i8::MIN);
         let symmetric_weights = !has_neg128(&tok_emb)
             && layers.iter().all(|l| {
                 !has_neg128(&l.wq)
@@ -380,7 +411,7 @@ impl ZlmScorer {
         // incremental typing latency to ~4 ms p50; set ZHUIN_ZLM_FAST_INT8=0 for exact f32×i8.
         let fast_int8 = symmetric_weights && !std::env::var_os("ZHUIN_ZLM_FAST_INT8").is_some_and(|v| v == "0");
         Ok(ZlmScorer {
-            mmap,
+            data,
             cfg,
             tok_emb,
             layers,
@@ -395,6 +426,7 @@ impl ZlmScorer {
     }
 
     /// Detect and load `rerank.zlm` (or `best.zlm`) + `vocab.tsv` from a directory.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load_dir(dir: &Path) -> Result<Self, String> {
         let zlm = ["rerank.zlm", "best.zlm"]
             .into_iter()
@@ -409,6 +441,7 @@ impl ZlmScorer {
     }
 
     /// Check whether `dir` contains a loadable `ZLM1` model (`rerank.zlm`/`best.zlm` + `vocab.tsv`).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn has_model(dir: &Path) -> bool {
         (dir.join("rerank.zlm").is_file() || dir.join("best.zlm").is_file())
             && (dir.join("vocab.tsv").is_file() || dir.join("rerank_vocab.tsv").is_file())
@@ -752,7 +785,7 @@ impl ZlmScorer {
         let hd = self.cfg.head_dim();
         let half = hd / 2;
         let scale = 1.0 / (hd as f32).sqrt();
-        let data = &self.mmap[..];
+        let data = self.data.as_slice();
 
         // 1. Dequantize token embedding row into `s.x`.
         let emb_w = self.tok_emb.weights(data);
@@ -842,7 +875,7 @@ impl ZlmScorer {
 
     #[inline]
     fn qlinear(&self, mat: &QMat, x: &[f32], out: &mut [f32], xq_abs: &mut [u8], xq_sign: &mut [i8]) {
-        let w = mat.weights(&self.mmap[..]);
+        let w = mat.weights(self.data.as_slice());
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
             if self.fast_int8 && mat.cols % 32 == 0 && is_x86_feature_detected!("avx2") {

@@ -41,7 +41,7 @@ pub const DEFAULT_NBEST: usize = 5;
 const CACHE_MAX: usize = 4096;
 
 pub struct Rerank {
-    scorer: Box<dyn Rescore>,
+    pub(crate) scorer: Box<dyn Rescore>,
     pub weight: f64,
     pub nbest: usize,
     /// Scores of `(prefix, text)` pairs seen recently: the preedit is rendered again for every

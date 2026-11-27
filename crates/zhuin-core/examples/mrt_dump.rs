@@ -8,7 +8,7 @@
 //
 // Usage:
 //   cargo run --release -p zhuin-core --example mrt_dump -- \
-//     <model-dir> <clauses.txt> <out.tsv> [--nbest 8] [--max-groups 200000] [--easy-keep 0.25] [--threads 4]
+//     <model-dir> <clauses.txt> <out.tsv> [--nbest 8] [--max-groups 200000] [--easy-keep 0.25] [--threads 4] [--toneless]
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use zhuin_core::bopomofo::Syllable;
+use zhuin_core::engine::{bopomofo_to_stream_tokens, Context};
 use zhuin_core::lexicon::UNK;
 use zhuin_core::{load_model, Engine};
 
@@ -23,24 +24,64 @@ fn is_han(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF)
 }
 
-/// Exact selections count (maximal runs of wrong characters) and wrong char count.
+/// Exact selections count (maximal runs of wrong/edited characters) and edit distance.
+/// Handles both equal-length (toned) and variable-length (toneless segmentation) candidates.
 fn diff_metrics(gold: &[char], cand: &[char]) -> (usize, usize) {
-    if gold.len() != cand.len() {
-        return (1, gold.len());
-    }
-    let (mut runs, mut wrong, mut in_run) = (0usize, 0usize, false);
-    for (&g, &c) in gold.iter().zip(cand) {
-        if g != c {
-            wrong += 1;
-            if !in_run {
-                runs += 1;
+    if gold.len() == cand.len() {
+        let (mut runs, mut wrong, mut in_run) = (0usize, 0usize, false);
+        for (&g, &c) in gold.iter().zip(cand) {
+            if g != c {
+                wrong += 1;
+                if !in_run {
+                    runs += 1;
+                }
+                in_run = true;
+            } else {
+                in_run = false;
             }
-            in_run = true;
-        } else {
-            in_run = false;
+        }
+        return (runs, wrong);
+    }
+    // Variable-length Levenshtein DP + backtrace to count contiguous error spans (runs).
+    let (m, n) = (gold.len(), cand.len());
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for i in 0..=m {
+        dp[i][0] = i;
+    }
+    for j in 0..=n {
+        dp[0][j] = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(gold[i - 1] != cand[j - 1]);
+            dp[i][j] = (dp[i - 1][j] + 1).min(dp[i][j - 1] + 1).min(dp[i - 1][j - 1] + cost);
         }
     }
-    (runs, wrong)
+    let edits = dp[m][n];
+    let (mut i, mut j) = (m, n);
+    let mut runs = 0usize;
+    let mut in_err = false;
+    while i > 0 || j > 0 {
+        if i > 0 && j > 0 && gold[i - 1] == cand[j - 1] && dp[i][j] == dp[i - 1][j - 1] {
+            in_err = false;
+            i -= 1;
+            j -= 1;
+        } else {
+            if !in_err {
+                runs += 1;
+                in_err = true;
+            }
+            if i > 0 && j > 0 && dp[i][j] == dp[i - 1][j - 1] + 1 {
+                i -= 1;
+                j -= 1;
+            } else if i > 0 && dp[i][j] == dp[i - 1][j] + 1 {
+                i -= 1;
+            } else {
+                j -= 1;
+            }
+        }
+    }
+    (runs.max(1), edits)
 }
 
 /// Segment `clause` with the model's Taiwan lexicon and return its primary reading.
@@ -108,6 +149,7 @@ fn main() {
     let nbest: usize = flag(&args, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(8);
     let max_groups: usize = flag(&args, "--max-groups").and_then(|s| s.parse().ok()).unwrap_or(200_000);
     let easy_keep: f64 = flag(&args, "--easy-keep").and_then(|s| s.parse().ok()).unwrap_or(0.25);
+    let toneless = args.iter().any(|a| a == "--toneless");
     let threads: usize = flag(&args, "--threads")
         .and_then(|s| s.parse().ok())
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().min(8)));
@@ -130,9 +172,10 @@ fn main() {
         }
     }
     eprintln!(
-        "[mrt_dump] loaded {} clean Han clauses; generating top-{} candidates on {} threads (easy_keep={})...",
+        "[mrt_dump] loaded {} clean Han clauses; generating top-{} candidates ({}) on {} threads (easy_keep={})...",
         clauses.len(),
         nbest,
+        if toneless { "toneless-stream" } else { "toned" },
         threads,
         easy_keep
     );
@@ -174,15 +217,27 @@ fn main() {
                             sr.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
-                        let cands = eng.convert(&reading, nbest);
-                        if cands.len() < 2 {
+                        let raw_cands: Vec<(String, f64)> = if toneless {
+                            let sym_str: String = reading.iter().map(|s| s.with_tone(0).to_string()).collect();
+                            let tokens = bopomofo_to_stream_tokens(&sym_str);
+                            eng.convert_stream_in_context(&tokens, nbest, &[], false, &Context::bos())
+                                .into_iter()
+                                .map(|c| (c.text, c.score))
+                                .collect()
+                        } else {
+                            eng.convert(&reading, nbest)
+                                .into_iter()
+                                .map(|c| (c.text, c.score))
+                                .collect()
+                        };
+                        if raw_cands.len() < 2 {
                             continue;
                         }
                         let gold_chars: Vec<char> = clause.chars().collect();
-                        let mut rows: Vec<(String, f64, usize, usize)> = Vec::with_capacity(cands.len());
+                        let mut rows: Vec<(String, f64, usize, usize)> = Vec::with_capacity(raw_cands.len());
                         let mut gold_rank: Option<usize> = None;
-                        for (i, c) in cands.iter().enumerate() {
-                            let text = c.text.replace('臺', "台");
+                        for (i, (raw_text, score)) in raw_cands.into_iter().enumerate() {
+                            let text = raw_text.replace('臺', "台");
                             // Deduplicate after 臺->台 normalization
                             if rows.iter().any(|(t, _, _, _)| t == &text) {
                                 continue;
@@ -192,7 +247,7 @@ fn main() {
                             if runs == 0 && gold_rank.is_none() {
                                 gold_rank = Some(i);
                             }
-                            rows.push((text, c.score, runs, wchars));
+                            rows.push((text, score, runs, wchars));
                         }
                         let Some(gr) = gold_rank else {
                             sng.fetch_add(1, Ordering::Relaxed);

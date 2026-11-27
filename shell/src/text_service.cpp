@@ -634,7 +634,7 @@ STDMETHODIMP TextService::OnPreservedKey(ITfContext* ctx, REFGUID guid, BOOL* ea
     }
     return S_OK;
   }
-  if (!IsEqualGUID(guid, kGuidReconvertKey) || !IsChinese() || engine_.Composing() || !ctx) return S_OK;
+  if (!IsEqualGUID(guid, kGuidReconvertKey) || engine_.Composing() || !ctx) return S_OK;
   if (engine_.Choosing()) {  // associated phrases
     engine_.Reset();
     HideCandidates();
@@ -911,12 +911,17 @@ bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
 
 namespace {
 bool IsHan(wchar_t c) { return (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xD800 && c <= 0xDFFF); }
+bool IsDachenAscii(wchar_t c) {
+  return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') ||
+         c == L',' || c == L'.' || c == L'/' || c == L';' || c == L'-' || c == L' ';
+}
 }  // namespace
 
 bool TextService::StartReconversion(ITfContext* ctx) {
   if (field_ == Field::Secure || !engine_.Ensure()) return false;
   // First read what to reconvert without mutating document selection: the selection (at most 32
-  // characters), or else the run of Chinese characters right before the caret (at most 8).
+  // Chinese characters or 120 ASCII Dachen keys), or else the run of Chinese characters (up to 8)
+  // or ASCII Dachen keys (up to 48) right before the caret.
   std::wstring text;
   bool scannedBackward = false;
   auto* readSession = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
@@ -926,20 +931,43 @@ bool TextService::StartReconversion(ITfContext* ctx) {
     ITfRange* r = sel.range;
     BOOL empty = TRUE;
     r->IsEmpty(ec, &empty);
-    wchar_t buf[34] = {};
+    wchar_t buf[124] = {};
     ULONG n = 0;
     if (!empty) {
-      if (SUCCEEDED(r->GetText(ec, 0, buf, 33, &n)) && n > 0 && n <= 32) text.assign(buf, n);
+      if (SUCCEEDED(r->GetText(ec, 0, buf, 121, &n)) && n > 0 && n <= 120) {
+        bool hasHan = false;
+        for (ULONG i = 0; i < n; ++i) {
+          if (IsHan(buf[i])) {
+            hasHan = true;
+            break;
+          }
+        }
+        if (!hasHan || n <= 32) text.assign(buf, n);
+      }
     } else {
       LONG moved = 0;
-      if (SUCCEEDED(r->ShiftStart(ec, -8, &moved, nullptr)) && moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 8, &n))) {
-        ULONG k = n;
-        while (k > 0 && IsHan(buf[k - 1])) --k;
-        // Never start inside a surrogate pair: advance past an orphaned leading low surrogate.
-        if (k < n && buf[k] >= 0xDC00 && buf[k] <= 0xDFFF) ++k;
-        if (k < n) {
-          text.assign(buf + k, n - k);
-          scannedBackward = true;
+      if (SUCCEEDED(r->ShiftStart(ec, -48, &moved, nullptr)) && moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 48, &n)) && n > 0) {
+        if (IsHan(buf[n - 1])) {
+          ULONG minK = n > 8 ? n - 8 : 0;
+          ULONG k = n;
+          while (k > minK && IsHan(buf[k - 1])) --k;
+          // Never start inside a surrogate pair: advance past an orphaned leading low surrogate.
+          if (k < n && buf[k] >= 0xDC00 && buf[k] <= 0xDFFF) ++k;
+          if (k < n) {
+            text.assign(buf + k, n - k);
+            scannedBackward = true;
+          }
+        } else if (IsDachenAscii(buf[n - 1])) {
+          ULONG k = n;
+          while (k > 0 && IsDachenAscii(buf[k - 1])) {
+            if (buf[k - 1] == L' ' && k >= 2 && buf[k - 2] == L' ') break;
+            --k;
+          }
+          while (k < n && buf[k] == L' ') ++k;
+          if (k < n) {
+            text.assign(buf + k, n - k);
+            scannedBackward = true;
+          }
         }
       }
     }
@@ -951,6 +979,25 @@ bool TextService::StartReconversion(ITfContext* ctx) {
   ctx->RequestEditSession(clientId_, readSession, TF_ES_SYNC | TF_ES_READ, &hr);
   readSession->Release();
   if (text.empty() || !engine_.Reconvert(text)) return false;
+  bool hadHan = false;
+  for (wchar_t c : text) {
+    if (IsHan(c)) {
+      hadHan = true;
+      break;
+    }
+  }
+  // If we rescued ASCII keys while in English mode, switch cleanly into Chinese mode without
+  // aborting the freshly created composition.
+  if (!IsChinese()) {
+    if (field_ == Field::English) {
+      fieldOverride_ = true;
+    } else {
+      chinese_ = true;
+      if (settings_.appModes && !restrictedContext_) SaveAppMode(exe_, true);
+    }
+    if (langBar_) langBar_->Update();
+    SyncTouchKeyboard(true);
+  }
   // Reconversion succeeded: now expand selection over the backward-scanned run so the composition replaces it.
   if (scannedBackward) {
     const LONG chars = static_cast<LONG>(text.size());
@@ -968,7 +1015,7 @@ bool TextService::StartReconversion(ITfContext* ctx) {
       return S_OK;
     });
   }
-  engine_.Key(ZHUIN_KEY_DOWN, false);  // candidates of the first word right away
+  if (hadHan) engine_.Key(ZHUIN_KEY_DOWN, false);  // candidates of the first word right away
   ApplyResult(ctx);
   return true;
 }

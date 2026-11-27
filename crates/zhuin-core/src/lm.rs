@@ -36,6 +36,7 @@
 
 use crate::fxhash::FastMap;
 use crate::lexicon::{Lexicon, BOS};
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
 use std::sync::Arc;
 
@@ -93,6 +94,7 @@ fn d16(x: u16) -> f32 {
 /// Owned bytes or a memory-mapped file.
 pub enum Backing {
     Owned(Vec<u8>),
+    #[cfg(not(target_arch = "wasm32"))]
     Mapped(Mmap),
 }
 
@@ -100,6 +102,7 @@ impl Backing {
     pub fn bytes(&self) -> &[u8] {
         match self {
             Backing::Owned(v) => v,
+            #[cfg(not(target_arch = "wasm32"))]
             Backing::Mapped(m) => m,
         }
     }
@@ -306,6 +309,111 @@ impl Lm {
     }
     pub fn num_contexts(&self) -> usize {
         self.n_ctx3
+    }
+
+    /// Build a pruned copy of this LM, dropping bigrams with raw count < `min_bi` and trigrams
+    /// with count < `min_tri` while preserving exact Kneser-Ney totals, type counts, and priors.
+    pub fn prune_copy(&self, min_bi: f32, min_tri: f32) -> Lm {
+        let s = self.s();
+        let n = self.n_words;
+
+        // 1. Filter bigrams
+        let mut bioff: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut bi: Vec<u8> = Vec::new();
+        for v in 0..n {
+            bioff.push((bi.len() / 6) as u32);
+            let lo = u32_at(s, self.off[2] + 4 * v) as usize;
+            let hi = u32_at(s, self.off[2] + 4 * (v + 1)) as usize;
+            for i in lo..hi {
+                let p = self.off[3] + 6 * i;
+                let packed = u32_at(s, p);
+                if d13(packed) >= min_bi {
+                    bi.extend_from_slice(&s[p..p + 6]);
+                }
+            }
+        }
+        bioff.push((bi.len() / 6) as u32);
+        let n_bi = bi.len() / 6;
+
+        // 2. Filter trigrams & ctx3
+        let mut c3off: Vec<u32> = Vec::with_capacity(n + 1);
+        let mut ctx3: Vec<u8> = Vec::new();
+        let mut tri: Vec<u8> = Vec::new();
+        for v in 0..n {
+            c3off.push((ctx3.len() / 12) as u32);
+            if min_tri.is_finite() {
+                let clo = u32_at(s, self.off[4] + 4 * v) as usize;
+                let chi = u32_at(s, self.off[4] + 4 * (v + 1)) as usize;
+                for ci in clo..chi {
+                    let cp = self.off[5] + 12 * ci;
+                    let tlo = u32_at(s, cp + 8) as usize;
+                    let thi = u32_at(s, cp + 12 + 8) as usize;
+                    let new_tri_start = (tri.len() / 4) as u32;
+                    let mut kept = 0usize;
+                    for ti in tlo..thi {
+                        let tp = self.off[6] + 4 * ti;
+                        let packed = u32_at(s, tp);
+                        if d13(packed) >= min_tri {
+                            tri.extend_from_slice(&s[tp..tp + 4]);
+                            kept += 1;
+                        }
+                    }
+                    if kept > 0 {
+                        ctx3.extend_from_slice(&s[cp..cp + 8]);
+                        ctx3.extend_from_slice(&new_tri_start.to_le_bytes());
+                    }
+                }
+            }
+        }
+        c3off.push((ctx3.len() / 12) as u32);
+        let n_ctx3 = ctx3.len() / 12;
+        let n_tri = tri.len() / 4;
+        // Sentinel ctx3 entry holding total tri count
+        ctx3.extend_from_slice(&0u32.to_le_bytes());
+        ctx3.extend_from_slice(&0u16.to_le_bytes());
+        ctx3.extend_from_slice(&0u16.to_le_bytes());
+        ctx3.extend_from_slice(&(n_tri as u32).to_le_bytes());
+
+        // 3. Assemble ZHL5 binary
+        let o0 = HEADER;
+        let o1 = o0 + n * 12;
+        let o2 = o1 + n * 4;
+        let o3 = o2 + (n + 1) * 4;
+        let o4 = o3 + bi.len();
+        let o5 = o4 + (n + 1) * 4;
+        let o6 = o5 + ctx3.len();
+        let total = o6 + tri.len() + n * 4;
+
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&(n as u32).to_le_bytes());
+        for &f in &[self.d3, self.d2c, self.d2r, self.cont1_total, self.vocab] {
+            out.extend_from_slice(&f.to_le_bytes());
+        }
+        out.extend_from_slice(&(n_bi as u64).to_le_bytes());
+        out.extend_from_slice(&(n_ctx3 as u64).to_le_bytes());
+        out.extend_from_slice(&(n_tri as u64).to_le_bytes());
+        for &o in &[o0, o1, o2, o3, o4, o5, o6] {
+            out.extend_from_slice(&(o as u64).to_le_bytes());
+        }
+        out.extend_from_slice(&self.prior_total.to_le_bytes());
+        out.resize(HEADER, 0);
+
+        out.extend_from_slice(&s[self.off[0]..self.off[0] + n * 12]);
+        out.extend_from_slice(&s[self.off[1]..self.off[1] + n * 4]);
+        for x in bioff {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.extend_from_slice(&bi);
+        for x in c3off {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.extend_from_slice(&ctx3);
+        out.extend_from_slice(&tri);
+        out.extend_from_slice(&s[self.prior_off..self.prior_off + n * 4]);
+
+        let len = out.len();
+        Lm::open(Arc::new(Backing::Owned(out)), 0, len).expect("pruned LM must be valid")
     }
 
     #[inline]

@@ -14,9 +14,12 @@
 use crate::bopomofo::Syllable;
 use crate::lexicon::Lexicon;
 use crate::lm::{Backing, Lm};
+#[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs::File;
 use std::io::{self, Read, Write};
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 use std::sync::Arc;
 
@@ -144,6 +147,7 @@ fn open_backing(backing: Backing) -> io::Result<(Lexicon, Lm)> {
 }
 
 /// Memory-map a model file. Start-up cost does not depend on LM size.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn open_model(path: &Path) -> io::Result<(Lexicon, Lm)> {
     let f = File::open(path)?;
     // SAFETY: the file is opened read-only; callers must not truncate it

@@ -20,6 +20,7 @@ USAGE:
   zhuin eval-mixed --model <dir> [--test <mixed.tsv>] [--zh-test <zh.tsv>...] [--en-words <words.txt> [--en-top N]] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys> [--toneless]   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--toneless] [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
+  zhuin prune   --model <dir> --out <out.bin> [--bigram-min N] [--trigram-min N]   (compact pruned model.bin for WASM/web)
 ";
 
 fn die(msg: &str) -> ! {
@@ -445,6 +446,35 @@ fn main() -> std::io::Result<()> {
                     println!("{}. {}  ({:.2})", i + 1, c.text, c.score);
                 }
             }
+        }
+        "prune" => {
+            let model_dir = req(rest, "--model");
+            let out_path = req(rest, "--out");
+            let min_bi: f32 = flag(rest, "--bigram-min").and_then(|s| s.parse().ok()).unwrap_or(50.0);
+            let min_tri: f32 = flag(rest, "--trigram-min").and_then(|s| s.parse().ok()).unwrap_or(f32::INFINITY);
+            let (lex, lm) = zhuin_core::model::open_model(&Path::new(&model_dir).join("model.bin"))?;
+            let before_bi = lm.num_bigrams();
+            let before_tri = lm.num_trigrams();
+            let pruned = lm.prune_copy(min_bi, min_tri);
+            if let Some(p) = Path::new(&out_path).parent() {
+                if !p.as_os_str().is_empty() {
+                    fs::create_dir_all(p)?;
+                }
+            }
+            let mut w = BufWriter::new(File::create(&out_path)?);
+            zhuin_core::model::write_bin(&lex, &pruned, &mut w)?;
+            drop(w);
+            let sz = fs::metadata(&out_path)?.len() as f64 / (1024.0 * 1024.0);
+            eprintln!(
+                "pruned {} -> {} ({:.2} MB): bigrams {} -> {}, trigrams {} -> {}",
+                model_dir,
+                out_path,
+                sz,
+                before_bi,
+                pruned.num_bigrams(),
+                before_tri,
+                pruned.num_trigrams()
+            );
         }
         _ => die("unknown command"),
     }

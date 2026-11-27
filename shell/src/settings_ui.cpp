@@ -736,6 +736,8 @@ void SettingsUI::BuildPages() {
       {L"\xE7BE", L"快速上手",
        {button(L"互動上手導覽與初始設定", L"用內建練習框實際體驗每一個功能，並逐步設定常用開關", L"開啟導覽",
                Action::StartTour),
+        button(L"AI 決策透視實驗室（X-Ray）", L"即時對比純 N-gram 與 10.1 MB ZLM1 神經網路重排、64 字前文翻盤與毫秒延遲",
+               L"開啟透視", Action::OpenXRay),
         header(L"1　切換到 Zhuin"),
         info(L"Windows 鍵＋空白鍵", L"切換輸入法，直到工作列右下角出現「中」。單按 Shift 切換中文／英文。"),
         button(L"設為預設輸入法", L"每個程式一開始就使用 Zhuin，不必每次切換", L"設為預設", Action::MakeDefault),

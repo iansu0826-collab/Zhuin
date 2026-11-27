@@ -195,3 +195,10 @@ version = "0.1.0"
 dependencies = [
  "zhuin-core",
 ]
+
+[[package]]
+name = "zhuin-wasm"
+version = "0.1.0"
+dependencies = [
+ "zhuin-core",
+]

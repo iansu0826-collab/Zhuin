@@ -1,0 +1,12 @@
+[package]
+name = "zhuin-wasm"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+description = "Zero-dependency WebAssembly bindings for zhuin-core + ZLM1 + X-Ray"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+zhuin-core = { path = "../zhuin-core" }

@@ -24,6 +24,7 @@
 #include "settings.h"
 #include "settings_ui.h"
 #include "tour_ui.h"
+#include "xray_window.h"
 #include "keyboard_ipc.h"
 
 HINSTANCE g_hInst = nullptr;  // used by the candidate window code (preview)
@@ -986,6 +987,21 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
       }
       break;
     }
+    case A::OpenXRay: {
+      wchar_t self[MAX_PATH * 2] = {};
+      if (GetModuleFileNameW(nullptr, self, MAX_PATH * 2) > 0) {
+        std::wstring cmd = std::wstring(L"\"") + self + L"\" /xray";
+        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+        buf.push_back(0);
+        STARTUPINFOW si = {sizeof(si)};
+        PROCESS_INFORMATION pi = {};
+        if (CreateProcessW(self, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+          CloseHandle(pi.hThread);
+          CloseHandle(pi.hProcess);
+        }
+      }
+      break;
+    }
     case A::OpenFolder:
       OpenUserDataFolder();
       break;
@@ -1897,6 +1913,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   // Installer, last page (as the user): /after-install "<Program Files\Zhuin>\." "<new version folder>\." [/welcome]
   const bool welcome = hasFlag(L"/welcome");
   const bool tour = hasFlag(L"/tour");
+  const bool xray = hasFlag(L"/xray");
   if (const int idx = flagIndex(L"/after-install"); idx > 0) {
     // CI: /after-install <root> <new> /dry-run <file> writes what it would do, asks nothing.
     std::wstring dryRun;
@@ -1932,6 +1949,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     return 1;
   }
 
+  if (xray) {
+    g_d2d->Release();
+    return RunXRayWindow(inst, show);
+  }
   // First install (/welcome) or re-launched tour (/tour): show the interactive onboarding wizard.
   if (welcome || tour) {
     bool openSettings = false;

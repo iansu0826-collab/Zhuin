@@ -1080,13 +1080,25 @@ impl Session {
     }
 
     /// Reconversion: put committed `text` (selected in the document) back into the composition,
-    /// so its words can be chosen again. The text is unchanged until the user picks something
-    /// else: each word is pinned to how it was written. Returns false (and changes nothing) if
-    /// it is not something to reconvert (no Chinese, too long, already composing).
+    /// so its words can be chosen again.
+    ///
+    /// * When `text` contains Chinese characters (up to 40 chars): each word is pinned to how it
+    ///   was written so the user can step through and replace any wrong word.
+    /// * When `text` contains no Chinese characters (up to 120 chars of Dachen ASCII keys, e.g.
+    ///   `"rup wu0 wu0 fu4cp3cl3"` or toneless `"rupwu0wu0fucpcl"` typed while forgetting to
+    ///   switch from English to Chinese): decodes the key sequence directly into Chinese.
+    ///
+    /// Returns false (and changes nothing) if `text` cannot be reconverted or already composing.
     pub fn reconvert(&mut self, eng: &mut Engine, text: &str) -> bool {
         let chars: Vec<char> = text.chars().collect();
         let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
-        if self.is_composing() || chars.is_empty() || chars.len() > 40 || !chars.iter().any(|&c| han(c)) {
+        if self.is_composing() || chars.is_empty() {
+            return false;
+        }
+        if !chars.iter().any(|&c| han(c)) {
+            return self.reconvert_ascii_keys(eng, text);
+        }
+        if chars.len() > 40 {
             return false;
         }
         self.reset();
@@ -1140,6 +1152,97 @@ impl Session {
         true
     }
 
+    /// Rescue a forgotten-to-switch-IME ASCII Dachen key sequence (e.g. `"rup wu0 wu0 fu4cp3cl3"`
+    /// or toneless `"rupwu0wu0fucpcl"`) directly into a Chinese composition.
+    fn reconvert_ascii_keys(&mut self, eng: &mut Engine, text: &str) -> bool {
+        let trimmed = text.trim_start_matches(' ');
+        let chars: Vec<char> = trimmed.chars().collect();
+        if chars.is_empty() || chars.len() > 120 {
+            return false;
+        }
+        // Every character must be a valid Dachen key (including Space for first tone).
+        if !chars.iter().all(|&c| dachen_key(c).is_some()) {
+            return false;
+        }
+        let is_tone_key = |c: char| matches!(c, '3' | '4' | '6' | '7' | ' ');
+        let has_body = chars.iter().any(|&c| !is_tone_key(c));
+        if !has_body {
+            return false;
+        }
+        // Do not hijack a plain known English word (e.g. "hello") that has no tone keys.
+        let has_marked_tone = chars.iter().any(|&c| matches!(c, '3' | '4' | '6' | '7'));
+        if !has_marked_tone {
+            let trimmed_word = trimmed.trim_end_matches(' ');
+            if trimmed_word.chars().all(|c| c.is_ascii_alphabetic())
+                && eng.is_known_english(&trimmed_word.to_ascii_lowercase())
+            {
+                return false;
+            }
+        }
+
+        let bopo = keys_to_bopomofo(trimmed);
+        let parsed = parse_stream(&bopo, 0);
+        if parsed.is_empty() || parsed.len() > 60 {
+            return false;
+        }
+
+        let all_toned = !self.opts.toneless && parsed.iter().all(|s| s.tone() != 0);
+        self.reset();
+        if all_toned {
+            for syl in parsed {
+                self.items.push(Item::Syl(crate::keyboard::syllable_keys(syl)));
+            }
+        } else {
+            // Toneless or partially-toned stream: feed as symbol-level `Item::Sym` tokens so the
+            // lattice decoder resolves syllable boundaries and missing tones jointly with ZLM1.
+            let mut prefix_light = false;
+            for &raw_c in &chars {
+                let c = raw_c.to_ascii_lowercase();
+                if matches!(c, '3' | '4' | '6' | '7' | ' ') {
+                    if c == '7' {
+                        let attach_suffix = self.items.last().is_some_and(|it| {
+                            matches!(it, Item::Sym(s) if !sym_has_suffix_tone(s))
+                        });
+                        if attach_suffix && !prefix_light {
+                            if let Some(Item::Sym(s)) = self.items.last_mut() {
+                                s.push('7');
+                            }
+                        } else {
+                            prefix_light = true;
+                        }
+                    } else if let Some(Item::Sym(s)) = self.items.last_mut() {
+                        if !sym_has_suffix_tone(s) {
+                            s.push(c);
+                        }
+                    }
+                } else {
+                    let mut key = String::with_capacity(2);
+                    if prefix_light {
+                        key.push('7');
+                        prefix_light = false;
+                    }
+                    key.push(c);
+                    self.items.push(Item::Sym(key));
+                }
+            }
+        }
+
+        if self.items.is_empty() {
+            return false;
+        }
+        self.cursor = self.items.len();
+        self.reconverted = Some(text.to_string());
+        self.refresh(eng);
+
+        // Require at least one Han character in the decoded preedit so non-Zhuyin garbage fails cleanly.
+        let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
+        if !self.preedit().chars().any(han) {
+            self.reset();
+            return false;
+        }
+        true
+    }
+
     /// The text before the cursor in the document (when the program lets us read it): the
     /// first words typed are converted as its continuation (up to 64 chars for neural reranking).
     pub fn set_context(&mut self, eng: &Engine, text_before: &str) {
@@ -1160,6 +1263,229 @@ impl Session {
     pub fn clear_history(&mut self) {
         self.history.clear();
         self.context = crate::engine::Context::bos();
+    }
+
+    /// Produce an X-Ray diagnostic JSON snapshot of the active conversion run:
+    /// pure n-gram Top-5 vs `ZLM1` neural reranking Top-5, Rank-1 flip detection,
+    /// 64-char neural context, microsecond latency, and active feature tags.
+    /// Zero overhead on the normal typing hot path (computed on demand only).
+    pub fn inspect_xray_json(&self, eng: &Engine) -> String {
+        fn json_esc(s: &str) -> String {
+            let mut out = String::with_capacity(s.len() + 2);
+            out.push('"');
+            for c in s.chars() {
+                match c {
+                    '"' => out.push_str("\\\""),
+                    '\\' => out.push_str("\\\\"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    c if (c as u32) < 0x20 => {
+                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+                    }
+                    c => out.push(c),
+                }
+            }
+            out.push('"');
+            out
+        }
+
+        let tai_norm = |s: &str| -> String {
+            let mut t = if self.opts.tai { s.replace('臺', "台") } else { s.to_string() };
+            if self.opts.simplified {
+                t = crate::t2s::to_simplified(&t);
+            }
+            t
+        };
+
+        // Locate the active Syl or Sym run (at/before cursor, or the last run in items).
+        let mut target_idx: Option<usize> = None;
+        if self.cursor > 0 && matches!(self.items.get(self.cursor - 1), Some(Item::Syl(_) | Item::Sym(_))) {
+            target_idx = Some(self.cursor - 1);
+        } else if matches!(self.items.get(self.cursor), Some(Item::Syl(_) | Item::Sym(_))) {
+            target_idx = Some(self.cursor);
+        } else {
+            for i in (0..self.items.len()).rev() {
+                if matches!(self.items[i], Item::Syl(_) | Item::Sym(_)) {
+                    target_idx = Some(i);
+                    break;
+                }
+            }
+        }
+
+        let mut mode = "idle";
+        let mut ngram_top: Vec<(String, f64)> = Vec::new();
+        let mut neural_top: Vec<(String, f64, f64, f64)> = Vec::new(); // (text, combined, ngram, neural_lp)
+        #[allow(unused_mut)]
+        let mut latency_us: u64 = 0;
+        let mut ctx_used = self.context.neural().to_string();
+
+        if let Some(pos) = target_idx {
+            let is_sym = matches!(self.items[pos], Item::Sym(_));
+            let mut start = pos;
+            while start > 0 && matches!(self.items[start - 1], Item::Sym(_)) == is_sym && matches!(self.items[start - 1], Item::Syl(_) | Item::Sym(_)) {
+                start -= 1;
+            }
+            let mut end = pos + 1;
+            while end < self.items.len() && matches!(self.items[end], Item::Sym(_)) == is_sym && matches!(self.items[end], Item::Syl(_) | Item::Sym(_)) {
+                end += 1;
+            }
+
+            let pins: Vec<(usize, usize, String)> = self
+                .pins
+                .iter()
+                .filter(|p| p.start >= start && p.end <= end)
+                .map(|p| (p.start - start, p.end - start, p.text.clone()))
+                .collect();
+            let after_number = self.opts.numbers
+                && start.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
+            let ctx = if start == 0 { self.context.clone() } else { crate::engine::Context::bos() };
+            ctx_used = ctx.neural().to_string();
+
+            #[cfg(not(target_arch = "wasm32"))]
+            let t0 = std::time::Instant::now();
+
+            if is_sym {
+                mode = "toneless";
+                let mut tokens = Vec::with_capacity(end - start);
+                for it in &self.items[start..end] {
+                    if let Item::Sym(k) = it {
+                        if let Some(tok) = sym_to_token(k) {
+                            tokens.push(tok);
+                        }
+                    }
+                }
+                if !tokens.is_empty() {
+                    let cands = eng.convert_stream_in_context(&tokens, 8, &pins, after_number, &ctx);
+                    for c in cands.iter().take(5) {
+                        ngram_top.push((tai_norm(&c.text), c.score));
+                    }
+                    if let Some(r) = eng.rerank.get() {
+                        if cands.len() >= 2 && cands[0].text.chars().count() >= 2 {
+                            let texts: Vec<&str> = cands.iter().take(8).map(|c| c.text.as_str()).collect();
+                            if let Some(lps) = r.scorer.logprob_with_prefix(ctx.neural(), &texts) {
+                                for (c, lp) in cands.iter().take(8).zip(lps.into_iter()) {
+                                    let comb = c.score + r.weight * lp;
+                                    neural_top.push((tai_norm(&c.text), comb, c.score, lp));
+                                }
+                                neural_top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                                neural_top.truncate(5);
+                            }
+                        }
+                    }
+                }
+            } else {
+                mode = "toned";
+                let mut syls = Vec::with_capacity(end - start);
+                for it in &self.items[start..end] {
+                    if let Item::Syl(k) = it {
+                        let parsed = parse_stream(&keys_to_bopomofo(k), 0);
+                        if let Some(&s) = parsed.first() {
+                            syls.push(s);
+                        }
+                    }
+                }
+                if !syls.is_empty() {
+                    let cands = eng.convert_in_context(&syls, 5, &pins, after_number, &ctx);
+                    for c in &cands {
+                        ngram_top.push((tai_norm(&c.text), c.score));
+                    }
+                    if let Some(r) = eng.rerank.get() {
+                        if cands.len() >= 2 && syls.len() >= 2 {
+                            let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
+                            if let Some(lps) = r.scorer.logprob_with_prefix(ctx.neural(), &texts) {
+                                for (c, lp) in cands.iter().zip(lps.into_iter()) {
+                                    let comb = c.score + r.weight * lp;
+                                    neural_top.push((tai_norm(&c.text), comb, c.score, lp));
+                                }
+                                neural_top.sort_by(|a, b| b.1.total_cmp(&a.1));
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                latency_us = t0.elapsed().as_micros() as u64;
+            }
+        }
+
+        let flipped = !ngram_top.is_empty()
+            && !neural_top.is_empty()
+            && ngram_top[0].0 != neural_top[0].0;
+
+        let mut tags: Vec<&str> = Vec::new();
+        if flipped {
+            tags.push("ZLM1 翻盤");
+        }
+        if !ctx_used.is_empty() {
+            tags.push("64字前文");
+        }
+        if mode == "toneless" {
+            tags.push("免打聲調格圖");
+        }
+        if self.items.iter().any(|it| matches!(it, Item::Eng(_))) {
+            tags.push("中英混打");
+        }
+        if let Some(orig) = &self.reconverted {
+            let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
+            if !orig.chars().any(han) {
+                tags.push("忘切英文救回");
+            }
+        }
+        tags.push("100% 離線");
+
+        let mut out = String::with_capacity(512);
+        out.push_str("{\"preedit\":");
+        out.push_str(&json_esc(self.preedit()));
+        out.push_str(",\"mode\":");
+        out.push_str(&json_esc(mode));
+        out.push_str(",\"neural_enabled\":");
+        out.push_str(if eng.use_rerank { "true" } else { "false" });
+        out.push_str(",\"neural_loaded\":");
+        out.push_str(if eng.rerank.get().is_some() { "true" } else { "false" });
+        out.push_str(",\"context\":");
+        out.push_str(&json_esc(&ctx_used));
+        out.push_str(",\"latency_us\":");
+        out.push_str(&latency_us.to_string());
+        out.push_str(",\"flipped\":");
+        out.push_str(if flipped { "true" } else { "false" });
+        out.push_str(",\"ngram_top\":[");
+        for (i, (t, sc)) in ngram_top.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!("{{\"text\":{},\"score\":{:.3}}}", json_esc(t), sc),
+            );
+        }
+        out.push_str("],\"neural_top\":[");
+        for (i, (t, comb, ng, nn)) in neural_top.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "{{\"text\":{},\"score\":{:.3},\"ngram\":{:.3},\"neural\":{:.3}}}",
+                    json_esc(t),
+                    comb,
+                    ng,
+                    nn
+                ),
+            );
+        }
+        out.push_str("],\"tags\":[");
+        for (i, tag) in tags.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&json_esc(tag));
+        }
+        out.push_str("]}");
+        out
     }
 
     pub fn options(&self) -> &Options {

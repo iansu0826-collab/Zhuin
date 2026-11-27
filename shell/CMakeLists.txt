@@ -46,7 +46,7 @@ else()
 endif()
 
 # Settings program (x64 build is installed once; both TIP DLLs launch it).
-add_executable(zhuin_settings WIN32 src/settings_app.cpp src/settings_ui.cpp src/tour_ui.cpp src/help.cpp src/theme.cpp src/candidate_window.cpp src/settings.cpp src/zhuin.rc)
+add_executable(zhuin_settings WIN32 src/settings_app.cpp src/settings_ui.cpp src/tour_ui.cpp src/xray_window.cpp src/help.cpp src/theme.cpp src/candidate_window.cpp src/settings.cpp src/zhuin.rc)
 target_include_directories(zhuin_settings PRIVATE include src)
 target_compile_definitions(zhuin_settings PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(zhuin_settings PRIVATE comctl32 comdlg32 user32 gdi32 shell32 ole32 advapi32 msi rstrtmgr userenv)

@@ -323,6 +323,24 @@ pub unsafe extern "C" fn zhuin_session_reconvert(s: *mut ZhuinSession, text: *co
     })
 }
 
+/// Compute an on-demand X-Ray diagnostic JSON snapshot (n-gram vs ZLM1 neural rerank,
+/// Rank-1 flip detection, 64-char context, latency, and active feature tags).
+/// Returned pointer is valid until the next call on `s`.
+///
+/// # Safety
+/// `s` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn zhuin_session_xray_json(s: *mut ZhuinSession) -> *const c_char {
+    guard(c"".as_ptr(), || {
+        let Some(s) = sess(s) else { return c"".as_ptr() };
+        // SAFETY: the engine outlives its sessions (see zhuin_session_new).
+        let Some(e) = (unsafe { s.engine.as_ref() }) else { return c"".as_ptr() };
+        let json = s.session.inspect_xray_json(&e.engine);
+        s.xray = CString::new(json.replace('\0', "")).unwrap_or_default();
+        s.xray.as_ptr()
+    })
+}
+
 /// Switch an option by name: "auto_pair", "simplified", "tai" (台 for 臺), "numbers", "numbers_first", "assoc", "emoji",
 /// "emoji_unnumbered" (emoji take no select key), "mixed_english", "rerank" (neural reranking of the preedit, see [`start_rerank`]), and the fuzzy sounds "fuzzy_en_eng" (ㄣ/ㄥ), "fuzzy_zh_z" (ㄓ/ㄗ),
 /// "fuzzy_ch_c" (ㄔ/ㄘ), "fuzzy_sh_s" (ㄕ/ㄙ), and "typo_adjacent" (adjacent-key typos: ㄎㄧˇ finds 你).
@@ -459,6 +477,8 @@ pub struct ZhuinSession {
     /// Set after Enter added a selection as a user word; handed out once (zhuin_session_notice).
     notice: CString,
     notice_out: CString,
+    /// On-demand X-Ray JSON diagnostic snapshot (`zhuin_session_xray_json`).
+    xray: CString,
 }
 
 impl ZhuinSession {
@@ -728,6 +748,7 @@ pub unsafe extern "C" fn zhuin_session_new(e: *mut ZhuinEngine) -> *mut ZhuinSes
             notice_out: CString::default(),
             infos: Vec::new(),
             reading: CString::default(),
+            xray: CString::default(),
         }))
     })
 }

@@ -2412,3 +2412,35 @@ fn zhuyin_number_selection_optimizations_all_steps() {
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "１０年");
 }
+
+#[test]
+fn forgotten_english_keys_can_be_rescued_by_reconvert() {
+    let (mut e, mut s) = (engine(), Session::new());
+    // 1. Standard Dachen sequence typed in English mode (with tones & Space for 1st tone).
+    assert!(s.reconvert(&mut e, "rup wu0 wu0 fu4cp3cl3"));
+    assert!(s.is_composing());
+    assert_eq!(s.preedit(), "今天天氣很好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "今天天氣很好");
+
+    // 2. Caps Lock / uppercase Dachen keys are rescued too.
+    assert!(s.reconvert(&mut e, "SU3CL3"));
+    assert_eq!(s.preedit(), "你好");
+    // Esc cancels rescue and restores the original ASCII text verbatim.
+    s.handle_key(&mut e, Key::Esc, false);
+    assert!(!s.is_composing());
+    assert_eq!(s.take_commit(), "SU3CL3");
+
+    // 3. Toneless Dachen stream (no tone keys) is rescued via symbol-level lattice.
+    assert!(s.reconvert(&mut e, "sucl"));
+    assert_eq!(s.preedit(), "你好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你好");
+
+    // 4. Plain known English words and non-Dachen strings are rejected cleanly.
+    assert!(!s.reconvert(&mut e, "hello"));
+    assert!(!s.reconvert(&mut e, "   "));
+    assert!(!s.reconvert(&mut e, "3467"));
+    assert!(!s.reconvert(&mut e, "hello!"));
+    assert!(!s.is_composing());
+}

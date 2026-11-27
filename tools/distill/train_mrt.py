@@ -270,6 +270,10 @@ def main() -> None:
     p.add_argument("--init", required=True, help="Stage-1 PyTorch checkpoint (e.g. runs/student-base/best.pt)")
     p.add_argument("--train", required=True, help="mrt_train.tsv from examples/mrt_dump")
     p.add_argument("--val", required=True, help="mrt_val.tsv from examples/mrt_dump")
+    p.add_argument("--train-toneless", default="", help="Optional toneless mrt_train_toneless.tsv for joint MRT")
+    p.add_argument("--val-toneless", default="", help="Optional toneless mrt_val_toneless.tsv for joint validation")
+    p.add_argument("--toneless-weight", type=float, default=0.5, help="Joint val score weight for toneless sel/100")
+    p.add_argument("--max-toned-regress", type=float, default=0.05, help="Guardrail: max allowed toned val sel/100 regression")
     p.add_argument("--out", required=True, help="Output directory for Stage-2 best.pt & best.zlm")
     p.add_argument("--weight", type=float, default=0.55, help="Runtime rerank weight w (matches ZLM_DEFAULT_WEIGHT)")
     p.add_argument("--beta", type=float, default=1.0, help="MRT softmax inverse temperature")
@@ -321,15 +325,33 @@ def main() -> None:
     print(f"[mrt] loading groups from {a.train} & {a.val}...", file=sys.stderr)
     train_groups = load_mrt_groups(a.train, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
     val_groups = load_mrt_groups(a.val, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
-    print(f"[mrt] train={len(train_groups):,} groups, val={len(val_groups):,} groups on {device}", file=sys.stderr)
+    val_tl_groups: list[MrtGroup] = []
+    if a.train_toneless:
+        tl_train = load_mrt_groups(a.train_toneless, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
+        print(f"[mrt] + toneless train={len(tl_train):,} groups from {a.train_toneless}", file=sys.stderr)
+        train_groups.extend(tl_train)
+    if a.val_toneless:
+        val_tl_groups = load_mrt_groups(a.val_toneless, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
+        print(f"[mrt] + toneless val={len(val_tl_groups):,} groups from {a.val_toneless}", file=sys.stderr)
+    print(f"[mrt] total train={len(train_groups):,} groups, val={len(val_groups):,} groups on {device}", file=sys.stderr)
 
     ng_sel, ng_top1 = ngram_baseline(val_groups)
     init_sel, init_top1, init_ce = evaluate_mrt(student, val_groups, cfg.pad_id, device, amp_dtype, a.weight)
-    print(
-        f"[val baseline] n-gram: sel/100={ng_sel:.2f} (top1 {ng_top1:.2f}%) | "
-        f"Stage-1 init (w={a.weight}): sel/100={init_sel:.2f} (top1 {init_top1:.2f}%, gold_ce={init_ce:.4f})",
-        flush=True,
-    )
+    init_tl_sel = 0.0
+    if val_tl_groups:
+        ng_tl_sel, ng_tl_top1 = ngram_baseline(val_tl_groups)
+        init_tl_sel, init_tl_top1, _ = evaluate_mrt(student, val_tl_groups, cfg.pad_id, device, amp_dtype, a.weight)
+        print(
+            f"[val baseline] toned: n-gram {ng_sel:.2f} -> init {init_sel:.2f} (top1 {init_top1:.2f}%) | "
+            f"toneless: n-gram {ng_tl_sel:.2f} (top1 {ng_tl_top1:.2f}%) -> init {init_tl_sel:.2f} (top1 {init_tl_top1:.2f}%)",
+            flush=True,
+        )
+    else:
+        print(
+            f"[val baseline] n-gram: sel/100={ng_sel:.2f} (top1 {ng_top1:.2f}%) | "
+            f"Stage-1 init (w={a.weight}): sel/100={init_sel:.2f} (top1 {init_top1:.2f}%, gold_ce={init_ce:.4f})",
+            flush=True,
+        )
 
     steps_per_epoch = max(1, len(train_groups) // (a.batch_groups * a.grad_accum))
     total_steps = a.max_steps if a.max_steps > 0 else steps_per_epoch * a.epochs
@@ -350,7 +372,7 @@ def main() -> None:
     best_zlm = os.path.join(a.out, "best.zlm")
     latest_pt = os.path.join(a.out, "latest.pt")
 
-    best_val_sel = init_sel
+    best_val_score = (1.0 - a.toneless_weight) * init_sel + a.toneless_weight * init_tl_sel if val_tl_groups else init_sel
     step = 0
     order = list(range(len(train_groups)))
     random.shuffle(order)
@@ -421,19 +443,41 @@ def main() -> None:
 
         if step % a.eval_every == 0 or step == total_steps:
             val_sel, val_top1, val_ce = evaluate_mrt(student, val_groups, cfg.pad_id, device, amp_dtype, a.weight)
-            payload = {"config": cfg.__dict__, "model": student.state_dict(), "step": step, "val_sel": val_sel}
+            val_tl_sel = val_tl_top1 = 0.0
+            if val_tl_groups:
+                val_tl_sel, val_tl_top1, _ = evaluate_mrt(student, val_tl_groups, cfg.pad_id, device, amp_dtype, a.weight)
+                val_score = (1.0 - a.toneless_weight) * val_sel + a.toneless_weight * val_tl_sel
+                toned_ok = val_sel <= init_sel + a.max_toned_regress
+            else:
+                val_score = val_sel
+                toned_ok = True
+            payload = {
+                "config": cfg.__dict__,
+                "model": student.state_dict(),
+                "step": step,
+                "val_sel": val_sel,
+                "val_tl_sel": val_tl_sel,
+            }
             torch.save(payload, latest_pt)
             tag = ""
-            if val_sel < best_val_sel:
-                best_val_sel = val_sel
+            if val_score < best_val_score and toned_ok:
+                best_val_score = val_score
                 torch.save(payload, best_pt)
                 nbytes = student.export_zlm(best_zlm)
                 tag = f"  *NEW BEST* (exported {best_zlm}, {nbytes / 1e6:.2f} MB)"
-            print(
-                f"[eval] step {step:5d} | val sel/100 {val_sel:.2f} (init {init_sel:.2f}) | "
-                f"top1 {val_top1:.2f}% | gold_ce {val_ce:.4f}{tag}",
-                flush=True,
-            )
+            if val_tl_groups:
+                print(
+                    f"[eval] step {step:5d} | toned {val_sel:.2f} (init {init_sel:.2f}, top1 {val_top1:.2f}%) | "
+                    f"toneless {val_tl_sel:.2f} (init {init_tl_sel:.2f}, top1 {val_tl_top1:.2f}%) | "
+                    f"joint {val_score:.2f} | ce {val_ce:.4f}{tag}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[eval] step {step:5d} | val sel/100 {val_sel:.2f} (init {init_sel:.2f}) | "
+                    f"top1 {val_top1:.2f}% | gold_ce {val_ce:.4f}{tag}",
+                    flush=True,
+                )
 
 
 if __name__ == "__main__":
