@@ -6,10 +6,13 @@
 ### 這一版（0.21.1）：`Ctrl+Alt+R` 忘切英文救回全面支援中英混打、大小寫、數字與標點
 - **改採兩段式智慧按鍵重播管線（`Session::reconvert`）**：
   - 修正 0.21.0 中英混打句誤打成英文時，內含英文詞彙會被硬轉成注音的問題（例如 `ji3vu;3ul4a93u w96iPhoneyji4jo6g/ b4xu3j4` 先前會變成「我想要買一台喔嗯𤭢斯作為生日禮物」，現已 100% 精準還原為「**我想要買一台iPhone作為生日禮物**」）。
-  - 完整保留混合大小寫英文（`iPhone`、`MacBook`）、全小寫英文（`iphone`）、英文加數字（`iPhone16`）與英文標點（`MacBook 你好!`），並自動套用 46,754 詞英文詞典、重複鍵容錯與漏聲調補救；重播期間自動隔離學習紀錄不污染個人偏好。
+  - 完整保留混合大小寫英文（`iPhone`、`MacBook`）、全小寫英文（`iphone`）、英文加數字（`iPhone16`）與英文標點（`MacBook 你好!`），並自動套用 46,763 詞英文詞典、重複鍵容錯與漏聲調補救；重播期間自動隔離學習紀錄不污染個人偏好。
   - 保留 **Caps Lock 全大寫誤打保護**（如 `SU3CL3` → `你好`）與**純免打聲調自動回退**（如 `sucl` → `你好`），並維持純英文單字（`hello`、`hello!`）與純數字（`2025`）不誤觸。
 - **TSF 無選取回掃長度與字元範圍放寬**：
   - 英文模式下未選取文字直接按 `Ctrl+Alt+R` 時，往回掃描上限由 48 字元放寬至 **120 字元**並支援可列印 ASCII 符號，長句中英混打誤打也能免選取一鍵整句救回。
+- **開源授權與第三方聲明完整合規**：
+  - 補齊 OpenCC 完整 Apache License 2.0 條文、新增統一第三方聲明檔 `THIRD_PARTY_NOTICES.txt`（涵蓋教育部辭典、維基百科／新聞、CC-100、CKIP GPT2、繁中論壇蒸餾語料、Unicode CLDR & Unihan、Hermit Dave FrequencyWords 與全部 21 個 Rust 相依套件授權）並隨 MSI 安裝至 `licenses\`。
+  - 同步於安裝歡迎頁、設定「關於」頁、Windows 執行檔版本資源（`zhuin.rc`）、`zhuin --version` 及單一離線展示網頁 `zhuin-demo-offline.html` 頁尾補齊 GPL-3.0 著作權、無擔保與對應原始碼聲明。
 - **展示工具與測試**：
   - 本機 `zhuin_settings.exe /xray` 與單一離線展示網頁 `zhuin-demo-offline.html` 的「示範 5：忘切英文救回」同步升級為中英混打長句範例（`我想要買一台iPhone作為生日禮物`）。
   - `cargo test --workspace --release` **165 passed, 0 failed**（含真實 398 MB 模型中英混打救回整合驗證）；x64／x86 編譯零警告；語言模型維持三連模型 v13＋聯合 MRT `ZLM1`（`student-mrt-joint-v2`，10.12 MB int8）。

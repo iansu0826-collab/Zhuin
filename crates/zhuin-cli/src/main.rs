@@ -11,8 +11,11 @@ use zhuin_core::{load_model, train};
 
 const USAGE: &str = "\
 zhuin - Zhuyin conversion engine tools
+Copyright (C) 2026 Zhuin Contributors. Licensed under GNU GPL-3.0-only (NO WARRANTY).
+Source & third-party notices: https://github.com/iansu0826-collab/Zhuin (see LICENSE, THIRD_PARTY_NOTICES.txt)
 
 USAGE:
+  zhuin --version | --help
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
                 [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--join <words file>] [--list-only <rare chars file>] [--primary <char readings file>]
   zhuin count-words --words <file> --corpus <segmented text>...   (occurrences, single or adjacent tokens joined)
@@ -133,6 +136,18 @@ fn main() -> std::io::Result<()> {
     let Some(cmd) = args.first().map(|s| s.as_str()) else { die("missing command") };
     let rest = &args[1..];
     match cmd {
+        "--version" | "-V" => {
+            println!("zhuin {} — Copyright (C) 2026 Zhuin Contributors", env!("CARGO_PKG_VERSION"));
+            println!("License GPL-3.0-only: GNU GPL version 3 <https://www.gnu.org/licenses/gpl-3.0.html>.");
+            println!("This is free software: you are free to change and redistribute it.");
+            println!("There is NO WARRANTY, to the extent permitted by law.");
+            println!("Source & third-party notices: https://github.com/iansu0826-collab/Zhuin");
+            return Ok(());
+        }
+        "--help" | "-h" => {
+            print!("{}", USAGE);
+            return Ok(());
+        }
         "train" => {
             let lex_path = req(rest, "--lexicon");
             let corpora = flags(rest, "--corpus");

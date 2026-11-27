@@ -195,6 +195,7 @@
     <!-- License and third-party notices -->
     <ComponentGroup Id="Licenses" Directory="LICENSEDIR">
       <Component Id="LicenseGpl"><File Id="LicenseGplTxt" Source="$(LicenseDir)\LICENSE.txt" /></Component>
+      <Component Id="LicenseThirdParty"><File Id="LicenseThirdPartyTxt" Source="$(LicenseDir)\THIRD_PARTY_NOTICES.txt" /></Component>
       <Component Id="LicenseEmoji"><File Id="LicenseEmojiTxt" Source="$(LicenseDir)\emoji_LICENSE.txt" /></Component>
       <Component Id="LicenseEnglish"><File Id="LicenseEnglishTxt" Source="$(LicenseDir)\english_LICENSE.txt" /></Component>
       <Component Id="LicenseOpencc"><File Id="LicenseOpenccTxt" Source="$(LicenseDir)\opencc_LICENSE.txt" /></Component>

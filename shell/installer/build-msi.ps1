@@ -55,11 +55,12 @@ if (-not ((& wix extension list -g) -match 'WixToolset.UI.wixext')) {
 }
 
 $licenseDir = Join-Path $Dist 'licenses'
-if (-not (Test-Path (Join-Path $licenseDir 'LICENSE.txt'))) {
+if (-not (Test-Path (Join-Path $licenseDir 'LICENSE.txt')) -or -not (Test-Path (Join-Path $licenseDir 'THIRD_PARTY_NOTICES.txt'))) {
   $repoRoot = Split-Path -Parent (Split-Path -Parent $here)
   $licenseDir = Join-Path $env:TEMP 'zhuin-licenses'
   New-Item -ItemType Directory -Force $licenseDir | Out-Null
   Copy-Item (Join-Path $repoRoot 'LICENSE') (Join-Path $licenseDir 'LICENSE.txt')
+  Copy-Item (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.txt') (Join-Path $licenseDir 'THIRD_PARTY_NOTICES.txt')
   Copy-Item (Join-Path $repoRoot 'crates\zhuin-core\data\emoji_LICENSE.txt') (Join-Path $licenseDir 'emoji_LICENSE.txt')
   Copy-Item (Join-Path $repoRoot 'crates\zhuin-core\data\english_LICENSE.txt') (Join-Path $licenseDir 'english_LICENSE.txt')
   Copy-Item (Join-Path $repoRoot 'crates\zhuin-core\data\t2s\LICENSE.txt') (Join-Path $licenseDir 'opencc_LICENSE.txt')

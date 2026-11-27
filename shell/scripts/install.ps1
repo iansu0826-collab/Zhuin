@@ -24,6 +24,24 @@ if (Test-Path $rerankSrc) {
   Copy-Item "$rerankSrc\*" "$Dest\model\rerank" -Recurse -Force
 }
 
+$licSrc = Join-Path $Package 'licenses'
+if (Test-Path $licSrc) {
+  New-Item -ItemType Directory -Force -Path "$Dest\licenses" | Out-Null
+  Copy-Item "$licSrc\*" "$Dest\licenses" -Force
+} else {
+  $repoRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
+  if (Test-Path (Join-Path $repoRoot 'LICENSE')) {
+    New-Item -ItemType Directory -Force -Path "$Dest\licenses" | Out-Null
+    Copy-Item (Join-Path $repoRoot 'LICENSE') "$Dest\licenses\LICENSE.txt" -Force
+    if (Test-Path (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.txt')) {
+      Copy-Item (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.txt') "$Dest\licenses\THIRD_PARTY_NOTICES.txt" -Force
+    }
+    Copy-Item (Join-Path $repoRoot 'crates\zhuin-core\data\emoji_LICENSE.txt') "$Dest\licenses\emoji_LICENSE.txt" -Force
+    Copy-Item (Join-Path $repoRoot 'crates\zhuin-core\data\english_LICENSE.txt') "$Dest\licenses\english_LICENSE.txt" -Force
+    Copy-Item (Join-Path $repoRoot 'crates\zhuin-core\data\t2s\LICENSE.txt') "$Dest\licenses\opencc_LICENSE.txt" -Force
+  }
+}
+
 foreach ($arch in 'x64', 'x86') {
   $src = Join-Path $Package $arch
   if (-not (Test-Path $src)) { continue }

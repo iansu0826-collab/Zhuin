@@ -4,17 +4,20 @@
 
 | 資料 | 用途 | 授權注意 |
 |---|---|---|
-| 教育部《重編國語辭典修訂本》 | 詞彙與讀音（詞庫骨架） | 官方以 CC BY-ND 3.0 台灣釋出。g0v/moedict-data 的 README 引述教育部解釋：改作限制的標的是文字資料本身，不限制格式轉換及後續應用；本專案只取詞與讀音，仍建議自行確認後再散布詞庫檔 |
-| 維基百科／維基新聞繁中 dump | 語料（詞頻、bigram、蒸餾） | CC BY-SA 4.0，衍生模型需標示並以相同方式分享 |
+| 教育部《重編國語辭典修訂本》 | 詞彙與讀音（詞庫骨架、`syllables.txt`） | 官方以 CC BY-ND 3.0 台灣釋出（[dict.revised.moe.edu.tw](https://dict.revised.moe.edu.tw/)）。g0v/moedict-data 的 README 引述教育部解釋：改作限制的標的是文字資料本身，不限制格式轉換及後續應用；本專案只取詞與讀音，仍建議自行確認後再散布詞庫檔 |
+| 維基百科／維基新聞繁中 dump（含 HF `wikimedia/wikipedia` `20231101.zh`） | 語料（詞頻、bigram、ZLM1 蒸餾） | CC BY-SA 4.0，衍生模型需標示來源、修改說明並以相同方式（或單向相容之 GPL-3.0）分享 |
 | CC-100 繁體網頁語料 | 語料（口語與網頁詞頻） | Common Crawl 使用條款；模型只含詞表、讀音與 n-gram 統計，不含原文 |
 | jieba（`fxsjy/jieba`） | 離線斷詞與常用詞補充 | MIT（僅建置詞庫時使用，未打包進執行檔） |
+| `pypinyin` 與 Unicode Unihan | 離線罕用字與擴充詞讀音標註（`add_missing_chars.py` 等） | `pypinyin` 為 MIT；Unicode Unihan 讀音資料採 Unicode License v3（Unicode-3.0） |
 | Unicode CLDR 繁中註解 | Emoji 候選關鍵字（`emoji_zh_tw.tsv`） | Unicode License v3（見 `crates/zhuin-core/data/emoji_LICENSE.txt`） |
-| FrequencyWords（OpenSubtitles 2018） | 內嵌英文詞頻表與字符模型（`english_words.txt`、`english_trigrams.bin`） | CC BY-SA 4.0（見 `crates/zhuin-core/data/english_LICENSE.txt`） |
-| OpenCC 簡繁轉換表 | 簡體中文輸出對照（`crates/zhuin-core/data/t2s/`） | Apache-2.0（見 `crates/zhuin-core/data/t2s/LICENSE.txt`） |
-| 社群風格評測集 | 離線評測（`data/forum/`） | Apache-2.0 / MIT（見 `data/forum/README.md`） |
-| libchewing 詞庫（可選） | 補充詞頻 | LGPL／GPL 系列；本專案已採用 GPL-3.0 |
-| CKIP Lab `ckiplab/gpt2-base-chinese`（[ckip-transformers](https://github.com/ckiplab/ckip-transformers)） | 蒸餾神經網路選字模型 `ZLM1`（0.15 起，`rerank.zlm`）的老師模型；0.13–0.14.1 曾直接打包 ONNX | GPL-3.0：Zhuin 整體以 GPL-3.0 釋出（`LICENSE`）。0.15 起由純 Rust 原生推論，不再需要 ONNX Runtime 或 VC++ 執行階段 |
-| （舊版 0.13–0.14.1）ONNX Runtime 1.32＋VC++ 執行階段 14.44 | 僅舊版 ONNX 模式需要 | MIT（ONNX Runtime）／VS 可轉散發檔案（VC++ Redist） |
+| FrequencyWords（Hermit Dave / OpenSubtitles 2018） | 內嵌英文詞頻表與字符模型（`english_words.txt`、`english_trigrams.bin`） | CC BY-SA 4.0（見 `crates/zhuin-core/data/english_LICENSE.txt`） |
+| OpenCC 簡繁轉換表 | 簡體中文輸出對照（`crates/zhuin-core/data/t2s/`） | Apache-2.0（全文見 `crates/zhuin-core/data/t2s/LICENSE.txt`） |
+| 繁中論壇語料（HF：`yuhuanstudio/PTT-pretrain-zhtw`、`Riyuechang/PTT-Corpus-100K_Gossiping-1400-39400`、`iddle/dcard_conversations`） | ZLM1 階段一蒸餾語料（嚴格隔離評估句）與離線評測（`data/forum/`） | 資料集標示為 Apache-2.0 / MIT（見 `data/forum/README.md`；原文著作權屬原發文者，交付模型不含原文） |
+| libchewing 詞庫（可選） | 補充詞頻（未使用於交付模型） | LGPL／GPL 系列；本專案已採用 GPL-3.0 |
+| CKIP Lab `ckiplab/gpt2-base-chinese`（[ckip-transformers](https://github.com/ckiplab/ckip-transformers)） | 蒸餾神經網路選字模型 `ZLM1`（0.15 起，`rerank.zlm`）的老師模型；0.13–0.14.1 曾直接打包 ONNX | GPL-3.0：Zhuin 整體以 GPL-3.0-only 釋出（`LICENSE`）。0.15 起由純 Rust 原生推論，不再需要 ONNX Runtime 或 VC++ 執行階段 |
+| （舊版 0.13–0.14.1 歷史留存）ONNX Runtime 1.32＋VC++ 執行階段 14.44 | 僅舊版 ONNX 模式需要 | MIT（ONNX Runtime）／VS 可轉散發檔案（VC++ Redist） |
+
+完整的軟體授權、資料來源與 Rust 相依套件版權聲明統一彙整於根目錄 [THIRD_PARTY_NOTICES.txt](../THIRD_PARTY_NOTICES.txt)（亦隨 MSI 安裝至 `licenses\THIRD_PARTY_NOTICES.txt`）。
 
 結果見 [BASELINE.md](BASELINE.md)。
 

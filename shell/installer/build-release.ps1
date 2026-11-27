@@ -23,6 +23,7 @@ New-Item -ItemType Directory -Force "$dist/x64", "$dist/x86", "$dist/licenses" |
 Copy-Item build/x64/Release/zhuin_tip.dll, build/x64/Release/zhuin_settings.exe, build/x64/Release/zhuin_keyboard.exe, target/x86_64-pc-windows-msvc/release/zhuin_ffi.dll "$dist/x64/"
 Copy-Item build/x86/Release/zhuin_tip.dll, target/i686-pc-windows-msvc/release/zhuin_ffi.dll "$dist/x86/"
 Copy-Item LICENSE "$dist/licenses/LICENSE.txt"
+Copy-Item THIRD_PARTY_NOTICES.txt "$dist/licenses/THIRD_PARTY_NOTICES.txt"
 Copy-Item crates/zhuin-core/data/emoji_LICENSE.txt "$dist/licenses/emoji_LICENSE.txt"
 Copy-Item crates/zhuin-core/data/english_LICENSE.txt "$dist/licenses/english_LICENSE.txt"
 Copy-Item crates/zhuin-core/data/t2s/LICENSE.txt "$dist/licenses/opencc_LICENSE.txt"

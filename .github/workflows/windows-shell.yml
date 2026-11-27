@@ -51,6 +51,7 @@ jobs:
           Copy-Item shell/installer/Zhuin.wxs, shell/installer/Zhuin.zh-TW.wxl, shell/installer/welcome.rtf, shell/installer/error.rtf, shell/installer/build-msi.ps1 dist/installer/
           Copy-Item shell/res/zhuin.ico dist/res/
           Copy-Item LICENSE dist/licenses/LICENSE.txt
+          Copy-Item THIRD_PARTY_NOTICES.txt dist/licenses/THIRD_PARTY_NOTICES.txt
           Copy-Item crates/zhuin-core/data/emoji_LICENSE.txt dist/licenses/emoji_LICENSE.txt
           Copy-Item crates/zhuin-core/data/english_LICENSE.txt dist/licenses/english_LICENSE.txt
           Copy-Item crates/zhuin-core/data/t2s/LICENSE.txt dist/licenses/opencc_LICENSE.txt

@@ -1,4 +1,5 @@
 # All toneless Mandarin syllables (Bopomofo) found in the MOE dictionary readings; used to tell Bopomofo from English.
+# Derived from MOE Revised Mandarin Chinese Dictionary (CC BY-ND 3.0 TW, via g0v/moedict-data; see THIRD_PARTY_NOTICES.txt).
 ㄅㄚ
 ㄅㄛ
 ㄅㄞ

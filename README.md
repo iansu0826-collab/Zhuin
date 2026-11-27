@@ -125,7 +125,7 @@
 
 ## 英文與數字
 
-- **中英混打**（預設開啟；純小寫自動辨識與「免打聲調輸入」互不相容，開啟免打聲調時僅保留 `Shift＋字母` 大寫開頭英文）：中文模式下直接打英文。內建 46,754 詞英文詞頻表（含科技、品牌與台灣常用詞，零堆積記憶體二分搜尋）與 19.7 KB 英文字符 trigram 模型：
+- **中英混打**（預設開啟；純小寫自動辨識與「免打聲調輸入」互不相容，開啟免打聲調時僅保留 `Shift＋字母` 大寫開頭英文）：中文模式下直接打英文。內建 46,763 詞英文詞頻表（含科技、品牌與台灣常用詞，零堆積記憶體二分搜尋）與 19.7 KB（19,683 位元組）英文字符 trigram 模型：
   - 拼不成注音或拆成多個音節的字母自動變成英文（`hello`、`我想買iphone`）；按空白輸出「單字＋空格」，單字中的數字與符號照原樣輸入；英文加數字版本號（`gpt4`、`pixel4`、`opus4`、`win10`、`note8`）與詞典內英文字（`beautiful`、`syrup`、`think`、`check`）完整保留不被誤拆。
   - Shift＋字母開始大寫開頭的單字，大小寫混合完整保留（`iPhone`、`eBay`、`macOS`）。
   - 英文後面直接打中文時（含大寫英文），按聲調鍵會把結尾的中文音節切回中文（`release對吧`、`iPhone二手`、`hello是`、`幫我check一下`、`docker以`）；英文後面緊接一聲字按空白時，2 鍵與 3 鍵一聲字皆會自動拆開（`hello天`、`hello書`、`iphone機`、`chrome開`、`iPhone天`）。
@@ -311,7 +311,7 @@
 - 32 位元程式若位址空間零碎（最大連續可用空間小於約 400 MB），無法載入模型，Zhuin 在該程式中變成普通鍵盤；64 位元程式沒有這個問題。
 - 每個用過輸入法的程式約有 23–29 MB 的私有記憶體（詞庫索引＋神經網路工作緩衝區）；三連語言模型與 `ZLM1` 神經網路權重皆以 `mmap` 由各程式共用（0.15 起移除舊版 500 MB GPT2／ONNX Runtime 依賴）。
 - 神經網路選字在逐音節打字時會沿用前綴 KV cache，每鍵延遲中位數約 4 ms（64 位元）／7 ms（32 位元）；整句冷計算約 10 ms，極慢的電腦若有感可在設定「智慧輸入」關閉。
-- MSI 沒有數位簽章，SmartScreen／部分防毒可能警告；安裝畫面沒有獨立的授權同意步驟與安裝路徑選擇（GPL-3.0 授權與第三方資料聲明已附於歡迎頁、設定「關於」頁面與安裝目錄 `licenses\`）。
+- MSI 沒有數位簽章，SmartScreen／部分防毒可能警告；安裝畫面沒有獨立的授權同意步驟與安裝路徑選擇（GPL-3.0 授權與第三方元件／資料聲明已附於歡迎頁、設定「關於」頁面與安裝目錄 `licenses\`，含 `LICENSE.txt` 與 `THIRD_PARTY_NOTICES.txt`）。
 - 候選字視窗的半透明材質只在 Windows 11；Windows 10 與高對比模式使用不透明背景。
 - 自訂浮動觸控鍵盤未經過數位簽章與 `uiAccess`，受 Windows UIPI 權限隔離限制，無法透過虛擬鍵盤將按鍵送入「以系統管理員身分執行」的高權限視窗；此外自動彈出目前依 TSF 輸入焦點切換觸發，尚未依滑鼠或觸控點擊來源自動區分。
 - 工作列「中／英」圖示的顏色在工作列切換深淺色後，下一次切換中英或換到別的視窗時才更新。
@@ -376,11 +376,11 @@ target/release/zhuin candidates --model model --keys "su3cl3"
 |---|---|
 | 語言模型 | 詞級三連模型、內插式 Kneser–Ney、jieba 斷詞；維基全量＋維基新聞＋CC-100 繁體網頁語料 |
 | 準確度（交付模型 v13＋聯合 MRT `ZLM1`＋188 精選詞庫，每百字選字次數） | 純三連模型：口語 3.15、維基 3.41、PTT 3.16、八卦板 3.77、Dcard 1.90；加上 10 MB 聯合 MRT `ZLM1` 重排：PTT **2.67**（79.60%）、八卦板 **2.94**（80.05%）、Dcard **1.57**（86.05%）（搭配 64 字長前文續打可再降 3%–24%）；免打聲調無空白符號流：Dcard **3.74**（94.00% 字準確率）、PTT **4.94**（92.31% 字準確率）；中英混打 G1（326 筆）：**99.69%**（見 [docs/BASELINE.md](docs/BASELINE.md)） |
-| 詞庫 | 教育部重編國語辭典＋jieba 常用詞＋語料新詞發掘（3,913 個）＋台灣常用詞（約 2,100 個）＋188 個精選台灣專有名詞與網路詞＋罕用字（共 38,846 個單字）＋46,754 詞英文詞頻表 |
+| 詞庫 | 教育部重編國語辭典＋jieba 常用詞＋語料新詞發掘（3,913 個）＋台灣常用詞（約 2,100 個）＋188 個精選台灣專有名詞與網路詞＋罕用字（共 38,846 個單字）＋46,763 詞英文詞頻表 |
 | 模型檔 | 可 mmap 的緊湊格式：`model.bin` 398 MB（載入約 0.25 秒）＋ `rerank.zlm` 10.1 MB int8（載入約 1 ms）；MSI 總大小約 185 MB |
 | 記憶體與延遲 | 開啟神經網路選字後每個程式私有記憶體 64 位元 28.4 MB、32 位元 26.2 MB；每鍵延遲中位數 4.1 ms（64 位元）／6.8 ms（32 位元） |
 | 待做 | 其他鍵盤配置、數位簽章 |
 
-授權：Zhuin 以 [GPL-3.0](LICENSE) 釋出（0.13 起；0.15 的 `ZLM1` 神經網路模型由 GPL-3.0 的 CKIP GPT2 蒸餾而來）。
+著作權與授權：Copyright © 2026 Zhuin Contributors。Zhuin 以 [GNU GPL-3.0-only](LICENSE) 釋出（不提供任何擔保；0.13 起改採 GPL-3.0，0.15 起 `ZLM1` 神經網路模型由 GPL-3.0 的 CKIP GPT2 蒸餾並經零外部 LLM 聯合 MRT 微調而來）。完整第三方元件（含所有 Rust 相依套件）與資料授權聲明見 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
 
-資料來源與授權：詞庫來自教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW，經 g0v/moedict-data）；語料為中文維基百科與維基新聞（CC BY-SA 4.0）、CC-100 與繁中論壇語料（Apache-2.0 / MIT，詳見 [docs/DISTILL_REPORT.md](docs/DISTILL_REPORT.md)）；Emoji 關鍵字來自 Unicode CLDR（Unicode License v3）；內嵌英文詞頻表與字符 trigram 模型衍生自 FrequencyWords（OpenSubtitles 2018，CC BY-SA 4.0，見 [english_LICENSE.txt](crates/zhuin-core/data/english_LICENSE.txt)）加上精選科技與台灣常用詞。三連語言模型只包含詞表、讀音與 n-gram 統計，不含原文。神經網路選字模型（`rerank.zlm`，10.1 MB int8）以中研院資訊所 [CKIP Lab](https://github.com/ckiplab/ckip-transformers) 的 `ckiplab/gpt2-base-chinese`（GPL-3.0）為老師蒸餾並經 0.15.1 階段二判別式同音對比微調（MRT）而成，由純 Rust 引擎原生執行，不再需要 ONNX Runtime 或 VC++ 執行階段。詳見 [docs/DATA.md](docs/DATA.md)。
+資料來源與授權：詞庫與合法音節表來自中華民國教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW，經 g0v/moedict-data）；語料為中文維基百科與維基新聞（CC BY-SA 4.0）、CC-100（Common Crawl）與繁中論壇語料（Apache-2.0 / MIT，詳見 [docs/DISTILL_REPORT.md](docs/DISTILL_REPORT.md)）；簡繁轉換表來自 OpenCC（Apache-2.0，全文見 [t2s/LICENSE.txt](crates/zhuin-core/data/t2s/LICENSE.txt)）；Emoji 關鍵字與罕用字讀音來自 Unicode CLDR 與 Unicode Unihan（Unicode License v3，輔以 `pypinyin` MIT）；內嵌英文詞頻表與字符 trigram 模型衍生自 Hermit Dave / FrequencyWords（OpenSubtitles 2018，CC BY-SA 4.0，見 [english_LICENSE.txt](crates/zhuin-core/data/english_LICENSE.txt)）加上精選科技與台灣常用詞。三連語言模型與神經網路模型檔只包含統計參數與權重，不含原文。神經網路選字模型（`rerank.zlm`，10.12 MB int8）以中研院資訊所 [CKIP Lab](https://github.com/ckiplab/ckip-transformers) 的 `ckiplab/gpt2-base-chinese`（GPL-3.0）為老師蒸餾並經零外部 LLM 聯合判別式同音對比微調（MRT）而成，由純 Rust 引擎原生執行，不再需要 ONNX Runtime 或 VC++ 執行階段。詳見 [docs/DATA.md](docs/DATA.md) 與 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。

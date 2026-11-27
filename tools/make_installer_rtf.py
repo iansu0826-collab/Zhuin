@@ -13,7 +13,7 @@ WELCOME = """這個精靈會在電腦上安裝 Zhuin 注音輸入法（大千鍵
 - 已安裝舊版時會直接升級，設定、自訂詞彙與學習紀錄都會保留。
 - 需要系統管理員權限，以及約 400 MB 的磁碟空間。
 - 輸入法與設定程式都不會連線到網路。
-- 本軟體以 GNU GPL-3.0 授權釋出（不提供任何擔保）；詳細授權條款與第三方資料聲明安裝於程式目錄的 licenses 資料夾。
+- 本軟體著作權屬 Copyright (C) 2026 Zhuin Contributors，以 GNU GPL-3.0-only 授權釋出（不提供任何擔保；使用者得依 GPL-3.0 條款自由重製、修改與再散布，原始碼位於 https://github.com/iansu0826-collab/Zhuin）。完整授權條款與第三方元件／資料聲明安裝於程式目錄的 licenses 資料夾（LICENSE.txt、THIRD_PARTY_NOTICES.txt）。
 
 # 安裝完成後
 - 按 Windows 鍵＋空白鍵 切換到「注音 (Zhuin)」，單按 Shift 切換中文／英文。

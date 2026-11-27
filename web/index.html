@@ -210,6 +210,25 @@ main {
 .keylog {
   margin-top: 10px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--muted);
 }
+footer.legal {
+  max-width: 1360px;
+  margin: 0 auto 28px;
+  padding: 0 24px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.65;
+}
+footer.legal .legal-box {
+  background: rgba(19, 26, 46, 0.72);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 16px;
+}
+footer.legal a { color: var(--accent); text-decoration: none; }
+footer.legal a:hover { text-decoration: underline; }
+footer.legal details { margin-top: 6px; }
+footer.legal summary { cursor: pointer; color: #cbd5e1; user-select: none; }
+footer.legal ul { margin: 6px 0 0; padding-left: 18px; }
 </style>
 </head>
 <body>
@@ -314,6 +333,29 @@ main {
     <div class="ctx-preview" id="xrayCtx">目前語境前文：(無)</div>
   </section>
 </main>
+
+<footer class="legal">
+  <div class="legal-box">
+    <div>
+      <strong>Zhuin 注音輸入法</strong> · Copyright &copy; 2026 Zhuin Contributors ·
+      以 <strong>GNU General Public License v3.0（GPL-3.0-only）</strong>授權釋出（不提供任何擔保；使用者得依 GPL-3.0 條款自由重製、修改與再散布）。
+      對應原始碼與完整授權條文（<code>LICENSE</code>、<code>THIRD_PARTY_NOTICES.txt</code>）：
+      <a href="https://github.com/iansu0826-collab/Zhuin" target="_blank" rel="noopener">github.com/iansu0826-collab/Zhuin</a>
+    </div>
+    <details>
+      <summary>內嵌模型與第三方資料授權聲明（點擊展開）</summary>
+      <ul>
+        <li><strong>核心詞庫與合法音節表</strong>：中華民國教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW，經 <a href="https://github.com/g0v/moedict-data" target="_blank" rel="noopener">g0v/moedict-data</a> 轉檔；僅取詞條與讀音索引，未改作釋義原文）。</li>
+        <li><strong>統計語料</strong>：中文維基百科／維基新聞（Wikimedia Foundation, CC BY-SA 4.0）、CC-100 繁體中文網頁語料（Common Crawl Terms of Use）；模型檔僅含統計參數，不含原文。</li>
+        <li><strong>ZLM1 神經網路重排模型（10.12 MB int8）</strong>：以中研院資訊所 CKIP Lab <code>ckiplab/gpt2-base-chinese</code>（GPL-3.0）為教師模型蒸餾，搭配繁中論壇語料（<code>yuhuanstudio/PTT-pretrain-zhtw</code> Apache-2.0、<code>Riyuechang/PTT-Corpus-100K_Gossiping-1400-39400</code> Apache-2.0、<code>iddle/dcard_conversations</code> MIT）與零外部 LLM 聯合 MRT 微調。</li>
+        <li><strong>內嵌簡繁轉換表</strong>：OpenCC（Copyright &copy; 2010–2024 Carbo Kuo and contributors，Apache License 2.0）。</li>
+        <li><strong>內嵌 Emoji 與罕用字讀音</strong>：Unicode CLDR 繁體中文註解與 Unicode Unihan（Unicode License v3，輔以 <code>pypinyin</code> MIT）。</li>
+        <li><strong>內嵌英文詞頻表與字符模型</strong>：衍生自 Hermit Dave / FrequencyWords OpenSubtitles 2018（CC BY-SA 4.0），經雜訊過濾並補充現代科技與台灣常用英文詞。</li>
+        <li><strong>WebAssembly 核心（<code>zhuin_wasm.wasm</code>）</strong>：純 Rust 零外部 crate 相依編譯，採 GPL-3.0-only 授權。</li>
+      </ul>
+    </details>
+  </div>
+</footer>
 
 <script>
 // Optional embedded Base64-gzipped assets injected by tools/build_offline_demo.py

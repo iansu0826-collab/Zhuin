@@ -785,14 +785,20 @@ void SettingsUI::BuildPages() {
   pages_.push_back({L"\xE946", L"關於",
                     {info(L"Zhuin 注音輸入法", version_.empty() ? L"版本資訊無法取得" : version_),
                      info(L"語言模型", model_.empty() ? L"找不到 model.bin" : model_),
-                     info(L"軟體授權", L"GNU General Public License v3.0（GPL-3.0），不提供任何擔保（詳細條款見安裝目錄 licenses\\LICENSE.txt）"),
-                     info(L"第三方資料與致謝",
-                          L"詞庫：教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW）\n"
-                          L"語料：維基百科／維基新聞（CC BY-SA 4.0）、CC-100\n"
-                          L"神經網路模型：由中研院 CKIP GPT2（GPL-3.0）蒸餾而來\n"
+                     info(L"著作權與軟體授權",
+                          L"Copyright (C) 2026 Zhuin Contributors\n"
+                          L"本軟體以 GNU General Public License v3.0（GPL-3.0-only）釋出，不提供任何擔保；\n"
+                          L"使用者得依 GPL-3.0 條款自由重製、修改與再散布。\n"
+                          L"原始碼：https://github.com/iansu0826-collab/Zhuin\n"
+                          L"完整授權與第三方聲明見安裝目錄 licenses\\LICENSE.txt 與 THIRD_PARTY_NOTICES.txt"),
+                     info(L"第三方資料、模型與元件致謝",
+                          L"詞庫：中華民國教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW，經 g0v/moedict-data）\n"
+                          L"語料：維基百科／維基新聞（CC BY-SA 4.0）、CC-100（Common Crawl）\n"
+                          L"神經網路模型：由中研院 CKIP GPT2（GPL-3.0）蒸餾，搭配繁中論壇語料（Apache-2.0 / MIT）與零外部 LLM 聯合 MRT 微調\n"
                           L"簡繁轉換：OpenCC（Apache-2.0）\n"
-                          L"Emoji：Unicode CLDR（Unicode-3.0）\n"
-                          L"英文詞頻表：FrequencyWords / OpenSubtitles 2018（CC BY-SA 4.0）"),
+                          L"Emoji 與罕用字讀音：Unicode CLDR & Unihan（Unicode-3.0，輔以 pypinyin MIT）\n"
+                          L"英文詞頻表：Hermit Dave / FrequencyWords OpenSubtitles 2018（CC BY-SA 4.0）\n"
+                          L"Rust 相依套件（memmap2、libc 等，MIT / Apache-2.0 / ISC）：詳見 THIRD_PARTY_NOTICES.txt"),
                      button(L"解除安裝 Zhuin", L"自訂詞彙與學習紀錄會保留在使用者資料夾", L"解除安裝…", Action::Uninstall, true)}});
   // A line under each page title.
   const std::pair<const wchar_t*, const wchar_t*> subtitles[] = {
