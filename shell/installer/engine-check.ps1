@@ -70,9 +70,15 @@ if ($e -ne [IntPtr]::Zero) {
       Start-Sleep -Milliseconds 10
     }
     Check 'ZLM1 reranker loads cleanly in background' $loaded
+    # Compose a word with several candidates first (w96j0 + Space = tai2 wan1), so the neural
+    # column is really filled while rerank is on and must really be cleared when it is off.
+    foreach ($c in 'w','9','6','j','0',' ') { [void][Zhuin]::zhuin_session_key($s, [uint32][char]$c, 0) }
+    $xjOn = [Zhuin]::Str([Zhuin]::zhuin_session_xray_json($s))
+    Check 'rerank on: X-Ray lists neural candidates' ($xjOn -match '"neural_enabled":true' -and $xjOn -notmatch '"neural_top":\[\]')
     [void][Zhuin]::zhuin_session_set_option($s, [Zhuin]::U('rerank'), 0)
     $xjOff = [Zhuin]::Str([Zhuin]::zhuin_session_xray_json($s))
-    Check 'disabling rerank sets neural_enabled:false and neural_top:[]' ($xjOff -match '"neural_enabled":false' -and $xjOff -match '"neural_top":\[\]')
+    Check 'rerank off: neural_enabled:false and neural_top:[] for the same composition' ($xjOff -match '"neural_enabled":false' -and $xjOff -match '"neural_top":\[\]')
+    [Zhuin]::zhuin_session_reset($s)
   }
 
   [Zhuin]::zhuin_session_free($s)

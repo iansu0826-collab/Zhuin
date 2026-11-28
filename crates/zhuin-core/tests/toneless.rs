@@ -559,3 +559,17 @@ fn toneless_beam_cache_gives_identical_results() {
         }
     }
 }
+
+/// With adjacent-key typos on, a toneless syllable that cannot exist as typed is corrected by one
+/// neighbouring key (ㄎㄧ ㄏㄠ: d is next to s, so 你好), like in toned typing; off, it is not.
+#[test]
+fn toneless_adjacent_key_typo_is_corrected() {
+    let mut e = build_engine();
+    let mut s = toneless_session();
+    e.opts.typo = false;
+    assert_ne!(type_and_commit(&mut s, &mut e, "ducl"), "你好");
+    e.opts.typo = true;
+    assert_eq!(type_and_commit(&mut s, &mut e, "ducl"), "你好");
+    // Typed correctly, the same words still come out.
+    assert_eq!(type_and_commit(&mut s, &mut e, "sucl"), "你好");
+}

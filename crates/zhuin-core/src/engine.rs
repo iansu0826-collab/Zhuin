@@ -133,6 +133,11 @@ const MAX_TYPO_KEYS: usize = 512;
 /// characters); into no syllable it only competes with raw Bopomofo, so any cost below that works.
 pub const TYPO_PENALTY: f64 = -9.0;
 pub const TYPO_PENALTY_INVALID: f64 = -2.0;
+/// Cost (ln) of correcting a toneless syllable that cannot exist as typed by one neighbouring key.
+/// Higher than [`TYPO_PENALTY_INVALID`]: without tones many more segmentations compete, and any
+/// cheaper correction measurably hurts clean typing (Dcard toneless stream: 3.79 selections per
+/// 100 characters at -2, 3.74 = no correction at -9; with 5% injected typos 7.89 -> 6.52).
+pub const TONELESS_TYPO_PENALTY: f64 = -9.0;
 
 /// Other values of syllable part `slot` (0 initial, 1 medial, 2 final; 1-based value, 0 = none)
 /// typed by a key next to the one for `v` that types the same part.
@@ -2419,7 +2424,8 @@ impl Engine {
                     let syl = Syllable::from_parts(parts[0], parts[1], parts[2], tone);
                     let valid = self.is_valid_syllable(syl)
                         || (self.opts.fuzzy != 0
-                            && self.fuzzy_alts(syl).into_iter().skip(1).any(|a| self.is_valid_syllable(a)));
+                            && self.fuzzy_alts(syl).into_iter().skip(1).any(|a| self.is_valid_syllable(a)))
+                        || (self.opts.typo && self.typo_alts(syl).into_iter().any(|a| self.is_valid_syllable(a)));
                     if valid {
                         dag[i].push(SylEdge { end: i + k, syl });
                     }
@@ -2469,24 +2475,36 @@ impl Engine {
         let max_depth = self.lex.max_len();
         // Explore exact (non-fuzzy) paths first via BFS queue so fuzzy alternatives can never
         // exhaust `MAX_STREAM_PATHS` before exact dictionary words are found.
-        let mut exact_q: std::collections::VecDeque<(usize, Vec<u16>, Vec<Syllable>, Vec<usize>, f64)> =
-            std::collections::VecDeque::new();
-        let mut fuzzy_q: std::collections::VecDeque<(usize, Vec<u16>, Vec<Syllable>, Vec<usize>, f64)> =
-            std::collections::VecDeque::new();
-        exact_q.push_back((start, Vec::new(), Vec::new(), Vec::new(), 0.0));
+        // Queue items: (position, toneless key, typed syllables, their ends, cost, typo used).
+        type Item = (usize, Vec<u16>, Vec<Syllable>, Vec<usize>, f64, bool);
+        let mut exact_q: std::collections::VecDeque<Item> = std::collections::VecDeque::new();
+        let mut fuzzy_q: std::collections::VecDeque<Item> = std::collections::VecDeque::new();
+        exact_q.push_back((start, Vec::new(), Vec::new(), Vec::new(), 0.0, false));
         let mut explored = 0usize;
 
-        while let Some((pos, key, syls, ends, cost)) = exact_q.pop_front().or_else(|| fuzzy_q.pop_front()) {
+        while let Some((pos, key, syls, ends, cost, typo_used)) = exact_q.pop_front().or_else(|| fuzzy_q.pop_front()) {
             if pos >= dag.len() {
                 continue;
             }
             for &edge in &dag[pos] {
-                let alts = self.fuzzy_alts(edge.syl);
-                for (ai, alt) in alts.into_iter().enumerate() {
+                // Fuzzy spellings, then (adjacent-key typos on, at most one per word) the syllable
+                // with one symbol typed by a neighbouring key, as in `matches_at_ex`.
+                let mut alts: Vec<(Syllable, f64, bool)> = self
+                    .fuzzy_alts(edge.syl)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, a)| (a, if i > 0 { FUZZY_PENALTY } else { 0.0 }, false))
+                    .collect();
+                // Without tones a real syllable is too ambiguous to second-guess (it measurably hurts
+                // clean typing), so only a syllable that cannot exist as typed is corrected.
+                if self.opts.typo && !typo_used && !self.is_valid_syllable(edge.syl) {
+                    let c = TONELESS_TYPO_PENALTY;
+                    alts.extend(self.typo_alts(edge.syl).into_iter().filter(|&a| self.is_valid_syllable(a)).map(|a| (a, c, true)));
+                }
+                for (alt, fcost, is_typo) in alts {
                     if explored >= MAX_STREAM_PATHS {
                         return out;
                     }
-                    let fcost = if ai > 0 { FUZZY_PENALTY } else { 0.0 };
                     let mut next_key = Vec::with_capacity(key.len() + 1);
                     next_key.extend_from_slice(&key);
                     next_key.push(alt.toneless().raw());
@@ -2565,10 +2583,11 @@ impl Engine {
                     }
 
                     if slen < max_depth && edge.end < dag.len() {
+                        let item = (edge.end, next_key, next_syls, next_ends, next_cost, typo_used || is_typo);
                         if next_cost == 0.0 {
-                            exact_q.push_back((edge.end, next_key, next_syls, next_ends, next_cost));
+                            exact_q.push_back(item);
                         } else {
-                            fuzzy_q.push_back((edge.end, next_key, next_syls, next_ends, next_cost));
+                            fuzzy_q.push_back(item);
                         }
                     }
                 }

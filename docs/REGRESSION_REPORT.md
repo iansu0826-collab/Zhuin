@@ -11,11 +11,11 @@
 | P0（致命阻斷） | **0** |
 | P1（嚴重退化） | **1**：蒸餾資料洩漏過濾器有漏洞（已修正，但無法回溯檢查既有訓練資料） |
 | P2（功能異常） | **3**：免聲調長組字區逐鍵延遲超過 50 ms 門檻（已修正，見 P2-1）；X-Ray 重算時組字區累加（已修正）；純中文誤判英文 2 句（`su` ＋空白，已修正，見 P2-3） |
-| P3（體驗與維護） | **4**：`engine-check.ps1` rerank 關閉檢查過弱；`resource-check.ps1` 預設鍵序含無效音節；免聲調下 `typo` 開關無作用；舊版本資料夾 `0.21.0` 留在 Program Files |
+| P3（體驗與維護） | **4**：`engine-check.ps1` rerank 關閉檢查過弱（已修正）；`resource-check.ps1` 預設鍵序含無效音節（已修正）；免聲調下 `typo` 開關無作用（已修正）；舊版本資料夾 `0.21.0` 留在 Program Files（非問題，等重新開機） |
 | 準確率基準 | **全部與 0.21 聯合 MRT 基準相同，零退化** |
 | 測試 | `cargo test --workspace --release` **172 passed, 0 failed**；真實模型 Fuzz **120 萬步 0 Panic** |
 
-**未能在本機自動化執行的項目**（需要手動在桌面上操作或會更動系統，見文末）：MSI 安裝／熱升級／解除安裝冒煙測試、TSF 實機打字（密碼／URL／私密欄位、WPF/瀏覽器）、多螢幕 DPI、觸控鍵盤互動、導覽 `IS_PRIVATE` 實測、Python `eval_student.py --zlm` 與 Rust 對齊（本機沒有 PyTorch）。
+**未能在本機自動化執行的項目**（需要手動在桌面上操作或會更動系統，見文末）：MSI 安裝／熱升級／解除安裝冒煙測試、TSF 實機打字（密碼／URL／私密欄位、WPF/瀏覽器）、多螢幕 DPI、觸控鍵盤互動、導覽 `IS_PRIVATE` 實測。（Python NumPy 參考推論與 Rust 對齊原列於此，後來已在桌機完成，見階段六。）
 
 ---
 
@@ -163,19 +163,38 @@
 - **驗證**：純中文誤判英文 PTT / Dcard / 八卦 **0 / 0 / 0**（原為 0 / 1 / 1）；混打 325/326 不變；英文前 5,000 詞自動保留 99.92%、含候選 100% 不變；論壇集 2.67 / 2.94 / 1.57 不變（八卦句 top1 80.05% → 80.10%）；免聲調 3.74 / 4.94 不變；回歸集不變；`cargo test` 174 passed。
 - **副作用**：打 ㄋㄧˊ 時「妮」在候選清單從第 3 名降到第 4 名（讀音機率被兩個讀音平分）。
 
-### P3-1　`engine-check.ps1` 的「關閉 rerank」檢查過弱
-- 這項檢查是在空的組字狀態下讀 X-Ray，`neural_top` 本來就是空的，所以就算沒有 `session.rs` 的 `use_rerank` 修正，舊版 0.21.1 DLL 也會 PASS。建議先打 `w96j0 ` 產生候選，再關掉 rerank 檢查。
+### P3-1　`engine-check.ps1` 的「關閉 rerank」檢查過弱（已修正）
+- 原本在空的組字狀態下讀 X-Ray，`neural_top` 本來就是空的，所以舊版 0.21.1 DLL 也會 PASS。
+- 修正：先打 `w96j0 `（台灣）產生多個候選，檢查 rerank 開啟時 X-Ray 列出神經候選，再關掉 rerank 檢查同一個組字的 `neural_top` 變空。
+- 驗證：對已安裝的 0.21.1 DLL 這項檢查 **FAIL**（正確抓到 P2-2 前的 X-Ray 問題）；對新編譯的 DLL 15/15 PASS。
 
-### P3-2　`resource-check.ps1` 預設鍵序含無效音節
-- 預設 24 音節鍵序的輸出含「g甕…ejm ruls ej/」，代表字串裡有打錯的鍵碼。這對延遲量測影響不大，但沒辦法用來確認轉換結果。建議用 `syllable_keys()` 從正確讀音產生鍵序。（新增的免聲調鍵序也是手寫的，也建議一起改用產生的。）
+### P3-2　`resource-check.ps1` 預設鍵序含無效音節（已修正）
+- 原本的手寫鍵序輸出含「g甕…ejm ruls ej/」，無法用來確認轉換結果。
+- 修正：改用從正確讀音產生的 23 音節鍵序（「我媽媽今天下午要去台北車站買兩張到高雄的火車票」，有聲調與免聲調各一組，已用 CLI 確認兩組都轉成這句），並在輸出加上 `INFO/WARN preedit matches the expected sentence`。期望字串用 `\u` 跳脫（Windows PowerShell 5.1 以 ANSI 讀檔）。
+- 驗證：x64 / x86 × 預設 / `-Rerank -Toneless` 四種都完全符合。免聲調＋ZLM1 一次打完 23 音節：x64 p95 23 ms、x86 p95 32 ms（舊鍵序因為有無效音節，數字不能直接比）。
 
-### P3-3　免聲調模式下 `typo`（相鄰鍵容錯）完全沒有作用
-- `toneless_latency`：開或關 `typo`，延遲分布完全相同（p50 5.05 vs 5.09）。如果這是刻意的設計，建議在設定說明裡註明；如果不是，就是功能缺口。
+### P3-3　免聲調模式下 `typo`（相鄰鍵容錯）完全沒有作用（已修正）
+- **根因**：設定頁說明「注音按到旁邊同一類的鍵也找得到，例如 ㄎㄧˇ ㄏㄠˇ 也能打出你好」，也沒有排除免聲調；但免聲調解碼器（`build_syllable_dag` / `matches_at_stream`）只試模糊音，從未呼叫 `typo_alts`，是功能缺口，不是刻意設計。
+- **修正**（[engine.rs](../crates/zhuin-core/src/engine.rs)）：免聲調格圖也收錄「本身不存在、但換一個相鄰鍵就成立」的音節，詞庫比對時對這種音節嘗試相鄰鍵拼法，每個詞最多一個，成本 `TONELESS_TYPO_PENALTY = -9.0`。
+- **為什麼只修「不存在的音節」、成本為什麼是 -9**：實測三種做法（Dcard 免聲調串流，每百字選字次數；乾淨輸入／注入 5% 相鄰鍵錯字）：
 
-### P3-4　舊版本資料夾留在 Program Files
-- `C:\Program Files\Zhuin\` 同時有 `0.21.0` 和 `0.21.1`。如果設計上預期 `/retire` 會在舊版本 DLL 沒人使用後清掉，建議確認它有被觸發。
+  | 做法 | 乾淨 | 5% 錯字 | 速度 |
+  |---|---:|---:|---|
+  | 不修（原本） | 3.74 | 7.89 | 28 ms/句 |
+  | 合法音節也換鍵（照搬有聲調模式） | 3.87 ✗ | 4.99 | 75 ms/句 ✗ |
+  | 只修不存在的音節，成本 -2（有聲調模式的值） | 3.79 ✗ | 6.55 | 32 ms/句 |
+  | **只修不存在的音節，成本 -9** | **3.74** | **6.52** | 30 ms/句 |
+
+- **驗證**：乾淨輸入 Dcard 3.74 / PTT 4.95（原 4.94）/ 口語 1.19 不變；注入 5% 錯字 Dcard 7.89 → **6.52**、PTT 8.92 → **7.59**、口語 6.55 → **3.57**；有聲調模式完全不受影響；逐鍵延遲（Dcard 句）開 typo 後 p99 8.9 ms、全開 max 47 ms，仍然沒有任何一鍵超過 50 ms。新增測試 `toneless_adjacent_key_typo_is_corrected`（`ducl` = ㄎㄧㄏㄠ → 你好）。
+
+### P3-4　舊版本資料夾留在 Program Files（非問題）
+- `/retire` 有正確執行：`0.21.0` 裡只剩三個當時仍被載入的 DLL，已改名成 `*.old…`，連同資料夾共 6 個路徑都已排入 `PendingFileRenameOperations`，**下次重新開機就會刪除**。這台機器安裝 0.21.1 後還沒重開機而已，不需要修改。
 
 ---
+
+## P2-1 殘留（不修改，記錄）
+- 免聲調很長的組字（約 64 鍵不送出）又開 rerank 時，仍有約 0.6–0.8% 的鍵超過 50 ms（最大 76 ms）；一般句子已全部低於 50 ms。剩下的時間花在 `ZLM1` 重排 8 個整句候選。要再降只能減少 rerank 候選數或長組字時略過 rerank，兩者都會改變準確率，所以不動。
+- 隨機亂鍵（大量無效單音符號）時，多打鍵偵測每鍵仍跑數十次試算解碼，這不是正常打字的情境。
 
 ## 本次修改的檔案
 
@@ -190,6 +209,11 @@
 | `crates/zhuin-core/data/extra_readings.tsv`、`src/engine.rs`、`src/lib.rs` | P2-3 修正：`add_extra_readings`（妮 ㄋㄧ） |
 | `data/regress/mixed_english.tsv` | `su` 由 `en_short_auto` 移至 `en_cand` |
 | `crates/zhuin-core/tests/audit_regressions.rs` | 新增 `extra_reading_makes_short_keys_chinese` |
+| `crates/zhuin-core/src/engine.rs`、`tests/toneless.rs` | P3-3 修正：免聲調相鄰鍵容錯（`TONELESS_TYPO_PENALTY`）＋測試 `toneless_adjacent_key_typo_is_corrected` |
+| `shell/installer/engine-check.ps1` | P3-1 修正：先組字再檢查 rerank 開／關 |
+| `shell/installer/resource-check.ps1` | P3-2 修正：由正確讀音產生的鍵序＋結果比對 |
+| `tools/distill/scan_leaks.py`、`docs/LAPTOP_TASKS.md` | P1-1 後續：筆電用的洩漏掃描工具與交接文件 |
+| `crates/zhuin-core/examples/zlm_score.rs`、`tools/distill/check_zlm_parity.py` | Python NumPy 與 Rust `ZLM1` 分數對齊檢查 |
 | `docs/REGRESSION_REPORT.md` | 本報告 |
 
 （工作區其他未提交的變更是前一次對話補的測試與腳本，已在本次驗證中全部執行並通過。）
@@ -214,5 +238,5 @@ target\release\zhuin.exe eval-mixed --model build/model-0.15.1 --test data/regre
 3. 多螢幕 100% / 150% / 200% DPI 下的候選視窗與觸控鍵盤避讓；拔掉外接螢幕後鍵盤與懸浮球拉回可見區域。
 4. 觸控鍵盤：單一實例、`Ctrl+Alt+K`、長按連發放開後不卡鍵、不搶焦點。
 5. `/tour` 練習框試打後 `%APPDATA%\Zhuin` 學習檔不變；`/xray` 開啟並連續操作後 GDI Handles 不增長（含 P2-2 修正的實機確認）。
-6. Python `eval_student.py --zlm` 與 Rust `ZlmScorer` 的分數對齊（需要筆電上的 PyTorch 環境）。
-7. 用修正後的 P1-1 過濾器重新掃描筆電上的 `data/distill/shards`。
+6. ~~Python 與 Rust `ZLM1` 分數對齊~~：已在桌機完成。NumPy 參考推論不需要 PyTorch；精確路徑（`ZHUIN_ZLM_FAST_INT8=0`）204 句最大差 **1.8e-5 nats**。預設的快速 `i8×i8` 路徑每句最多差約 0.6 nats，這是設計上的近似，準確率不變（PTT 2.67 vs 2.66）。
+7. 用修正後的 P1-1 過濾器重新掃描筆電上的 `data/distill/shards`：步驟見 [LAPTOP_TASKS.md](LAPTOP_TASKS.md)（**唯一需要筆電的項目**）。

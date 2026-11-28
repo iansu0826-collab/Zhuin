@@ -124,7 +124,10 @@ if ($Toneless) {
   [void][Z]::zhuin_session_set_option($s, [Z]::U('toneless'), 1)
 }
 # A sentence of about 24 syllables typed key by key (Dachen keys).
-$keys = if ($Toneless) { 'jia8rupwu0vu8ju.fmw91uggj/z8d9bpwlx;ejmrulsej/5jphk2kjpwu' } else { 'ji3a87rup wu0 vu84j3u.4fm4w96 1u3g4 gj/4z83d9 bp4wl3x;4ejm ruls ej/5jp4hk4 2k7jp6wu6' }
+# 23 syllables typed key by key, generated from the readings of the expected sentence
+# (wo3 ma1 ma5 jin1 tian1 ... huo3 che1 piao4); toneless: the same keys without tones and spaces.
+$keys = if ($Toneless) { 'jia8a8rupwu0vu8julfmw91otk50a9xu;5;2lelvm/2kcjitkqul' } else { 'ji3a8 a87rup wu0 vu84j3ul4fm4w961o3tk 504a93xu;35; 2l4el vm/62k7cji3tk qul4' }
+$expected = [regex]::Unescape('\u6211\u5abd\u5abd\u4eca\u5929\u4e0b\u5348\u8981\u53bb\u53f0\u5317\u8eca\u7ad9\u8cb7\u5169\u5f35\u5230\u9ad8\u96c4\u7684\u706b\u8eca\u7968')
 $lat = New-Object System.Collections.Generic.List[double]
 foreach ($c in $keys.ToCharArray()) {
   $t = [Z]::Ticks()
@@ -137,6 +140,7 @@ $m2 = Mem
 $sorted = $lat.ToArray(); [array]::Sort($sorted)
 $p50 = $sorted[[int]($sorted.Length * 0.5)]; $p95 = $sorted[[int]($sorted.Length * 0.95)]; $max = $sorted[-1]
 Write-Host "preedit: $pre"
+if ($pre -eq $expected) { Write-Host "INFO  preedit matches the expected sentence" } else { Write-Host "WARN  preedit differs from the expected sentence" }
 Write-Host ("RESULT  bits={0} open_ms={1:N0} heap_after_open_MB={2} heap_after_typing_MB={3} working_set_MB={4} virtual_added_MB={5} largest_free_before_MB={6} key_ms_p50={7:N2} p95={8:N2} max={9:N2}" -f `
   $bits, $openMs, (MB ($m1.Private - $m0.Private)), (MB ($m2.Private - $m0.Private)), (MB $m2.WS), (MB ($m1.Virtual - $m0.Virtual)), (MB $freeBefore), $p50, $p95, $max)
 [Z]::zhuin_session_free($s)
