@@ -43,7 +43,7 @@
 
 ### 2. 訓練與驗證分片（`data/distill/shards`）
 - 自動排除 `data/forum/*.tsv` 與 `data/regress/*.tsv` 全部 **6,071 筆評估句子**（精確比對與子句比對），確保零資料洩漏。
-  - **2026-11-29 更正**：這個比對會漏掉「嵌在較長、無標點子句中的測試句」與 `--keep-tai` 時的「臺」寫法，已修正（見 [REGRESSION_REPORT.md](REGRESSION_REPORT.md) P1-1）；用舊過濾器產生的既有分片與 MRT 資料的掃描結果待補（`tools/distill/scan_leaks.py`）。
+  - **2026-11-29 更正**：這個比對會漏掉「嵌在較長、無標點子句中的測試句」與 `--keep-tai` 時的「臺」寫法，已修正（見 [REGRESSION_REPORT.md](REGRESSION_REPORT.md) P1-1）；用舊過濾器產生的既有分片掃描結果見 [LEAK_SCAN.md](LEAK_SCAN.md)：`shards/train` 含 899 句（15%）完整論壇測試句（≥7 字 191 句），驗證集 `shards/val` 110 句、MRT `val_clauses.txt` 62 句，**本報告與 BASELINE 中 0.15–0.21 的 `ZLM1` 論壇集分數都應視為偏樂觀**，正在重訓。
 - 串流四個繁中資料來源（以 `--hf-preset all --max-chars 80000000` 建置，維基百科經 OpenCC `s2twp` 轉為台灣正體）：
   1. `yuhuanstudio/PTT-pretrain-zhtw`（~4,980 萬 tokens）
   2. `Riyuechang/PTT-Corpus-100K_Gossiping-1400-39400`（~100 萬 tokens）

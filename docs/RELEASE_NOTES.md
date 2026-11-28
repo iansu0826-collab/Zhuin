@@ -14,7 +14,7 @@
 - **測試與工具**：
   - `cargo test --workspace --release` **175 passed, 0 failed**；真實模型隨機壓力測試 120 萬步 0 Panic。
   - 新增免打聲調延遲基準 `examples/toneless_latency.rs`、`ZLM1` Python／Rust 分數對齊檢查（精確路徑最大差 1.8e-5）；安裝冒煙測試補檢觸控鍵盤、神經網路模型與授權檔；`engine-check` / `resource-check` 檢查更嚴格。
-  - 蒸餾訓練資料的測試集洩漏過濾器修正（嵌在長句中的測試句、`--keep-tai` 的「臺」寫法），並新增既有資料掃描工具 `tools/distill/scan_leaks.py`；既有訓練資料的掃描結果待補。
+  - 蒸餾訓練資料的測試集洩漏過濾器修正（嵌在長句中的測試句、`--keep-tai` 的「臺」寫法），並新增既有資料掃描工具 `tools/distill/scan_leaks.py`。**掃描結果（[LEAK_SCAN.md](LEAK_SCAN.md)）：現有 `ZLM1` 的訓練資料含 899 句（15%）論壇測試句，論壇集分數（含上面列出的數字）應視為偏樂觀**；`ZLM1` 正在用修正後的過濾器重建資料重訓，新的無洩漏基準會在下一版更新。
 
 ---
 
