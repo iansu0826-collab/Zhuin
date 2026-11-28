@@ -288,3 +288,208 @@ fn oov_english_not_auto_persisted_on_plain_commit() {
     // Unselected OOV English word must NOT be persisted to picks.
     assert!(e.take_unsaved_picks().is_empty());
 }
+
+// ---------------------------------------------------------------- 0.21.1 regression additions
+
+/// Characters of the tiny test vocabulary (the sample lexicon plus a few extra).
+const MINI_CHARS: &str = "我你他好嗎愛礙台抬灣彎今天添氣器汽很們一以意義起去趣吃飯這是事市式試個測注音輸入法髮方便喜歡金的了在有人大中";
+
+/// Build a tiny but structurally valid `ZLM1` model (deterministic pseudo-random int8 weights)
+/// plus its `vocab.tsv`, following the layout read by `ZlmScorer::from_data`.
+fn mini_zlm(max_seq_len: u32) -> (Vec<u8>, String) {
+    let chars: Vec<char> = MINI_CHARS.chars().collect();
+    let vocab_size = 3 + chars.len();
+    let (n_layer, d_model, n_head, d_ff) = (2usize, 32usize, 4usize, 48usize);
+    let mut vocab = String::from("0\t<pad>\n1\t<bos>\n2\t<unk>\n");
+    for (i, c) in chars.iter().enumerate() {
+        vocab.push_str(&format!("{}\t{}\n", i + 3, c));
+    }
+    let mut buf = vec![0u8; 64];
+    buf[0..4].copy_from_slice(b"ZLM1");
+    let put = |b: &mut Vec<u8>, off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut buf, 4, 1);
+    put(&mut buf, 8, vocab_size as u32);
+    put(&mut buf, 12, n_layer as u32);
+    put(&mut buf, 16, d_model as u32);
+    put(&mut buf, 20, n_head as u32);
+    put(&mut buf, 24, d_ff as u32);
+    put(&mut buf, 28, max_seq_len);
+    put(&mut buf, 32, 0); // pad
+    buf[36..40].copy_from_slice(&10000.0f32.to_le_bytes());
+    buf[40..44].copy_from_slice(&1e-5f32.to_le_bytes());
+    put(&mut buf, 44, 1 | (2 << 16)); // bos=1, unk=2
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let align = |b: &mut Vec<u8>| {
+        while b.len() % 64 != 0 {
+            b.push(0);
+        }
+    };
+    let f32s = |b: &mut Vec<u8>, n: usize, v: f32| {
+        align(b);
+        for _ in 0..n {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+    };
+    let mut qmat = |b: &mut Vec<u8>, rows: usize, cols: usize| {
+        align(b);
+        for _ in 0..rows * cols {
+            let v = (next() % 255) as i32 - 127; // symmetric [-127, 127]
+            b.push(v as i8 as u8);
+        }
+        align(b);
+        for _ in 0..rows {
+            b.extend_from_slice(&0.004f32.to_le_bytes());
+        }
+    };
+    qmat(&mut buf, vocab_size, d_model);
+    for _ in 0..n_layer {
+        f32s(&mut buf, d_model, 1.0);
+        for _ in 0..4 {
+            qmat(&mut buf, d_model, d_model);
+        }
+        f32s(&mut buf, d_model, 1.0);
+        qmat(&mut buf, d_ff, d_model);
+        qmat(&mut buf, d_ff, d_model);
+        qmat(&mut buf, d_model, d_ff);
+    }
+    f32s(&mut buf, d_model, 1.0);
+    (buf, vocab)
+}
+
+#[test]
+fn mini_zlm_model_loads() {
+    let (bytes, vocab) = mini_zlm(32);
+    let s = ZlmScorer::from_bytes(bytes, &vocab).expect("mini ZLM1 must load");
+    let lp = s.score_texts(&["今天", "金天"]);
+    assert_eq!(lp.len(), 2);
+    assert!(lp.iter().all(|v| v.is_finite() && *v < 0.0), "{lp:?}");
+}
+
+/// The cross-call incremental prefix KV cache must give exactly the scores of a cold pass:
+/// growing input, backspace, edits in the middle, a context longer than the model window, and
+/// switching context back and forth.
+#[test]
+fn zlm_incremental_kv_cache_matches_cold_pass() {
+    let (bytes, vocab) = mini_zlm(32);
+    let warm = ZlmScorer::from_bytes(bytes.clone(), &vocab).unwrap();
+    let cold = ZlmScorer::from_bytes(bytes, &vocab).unwrap();
+    let long_ctx: String = "我們今天一起去吃飯這個測試很方便".repeat(4); // 64 chars > window (32)
+    let steps: Vec<(&str, Vec<&str>)> = vec![
+        ("", vec!["今", "金"]),
+        ("", vec!["今天", "金天"]),
+        ("", vec!["今天天", "今天添"]),
+        ("", vec!["今天天氣", "今天添器", "金天天氣"]),
+        ("", vec!["今天天"]), // backspace
+        ("", vec!["今添天氣很好", "今天天氣很好"]), // edit in the middle
+        ("我們", vec!["一起去", "以起去"]),
+        ("我們一起", vec!["去吃飯", "趣吃飯"]),
+        (long_ctx.as_str(), vec!["今天", "金天"]),
+        (long_ctx.as_str(), vec!["今天天氣", "今天添器"]),
+        ("", vec!["今天天氣"]), // back to no context
+        ("我們", vec!["一起去"]),
+    ];
+    for (i, (ctx, texts)) in steps.iter().enumerate() {
+        let a = warm.score_texts_with_prefix(ctx, texts);
+        cold.clear_kv_cache();
+        let b = cold.score_texts_with_prefix(ctx, texts);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert!((x - y).abs() < 1e-4, "step {i} ({ctx:?}, {texts:?}): warm {x} vs cold {y}");
+        }
+    }
+}
+
+/// Turning neural reranking off must also turn it off in the X-Ray report (the loaded model
+/// stays in its `OnceLock`, so the report must check `use_rerank` too).
+#[test]
+fn xray_respects_use_rerank_toggle() {
+    let mut e = engine();
+    let (bytes, vocab) = mini_zlm(32);
+    let scorer = ZlmScorer::from_bytes(bytes, &vocab).unwrap();
+    assert!(e.rerank.set(zhuin_core::rerank::Rerank::new(Box::new(scorer))).is_ok());
+    e.use_rerank = true;
+    let mut s = Session::new();
+    typ(&mut s, &mut e, "w96j0 "); // ㄊㄞˊ ㄨㄢ: 台灣 / 抬灣 / 台彎 ...
+    let on = s.inspect_xray_json(&e);
+    assert!(on.contains("\"neural_enabled\":true") && on.contains("\"neural_loaded\":true"), "{on}");
+    assert!(!on.contains("\"neural_top\":[]"), "rerank on: neural_top expected: {on}");
+
+    e.use_rerank = false;
+    let off = s.inspect_xray_json(&e);
+    assert!(off.contains("\"neural_enabled\":false"), "{off}");
+    assert!(off.contains("\"neural_top\":[]"), "rerank off: neural_top must be empty: {off}");
+    assert!(off.contains("\"flipped\":false"), "rerank off: no flip may be reported: {off}");
+    assert!(!off.contains("ZLM1 翻盤"), "{off}");
+}
+
+fn assert_utf16_boundary(text: &str, pos: usize, what: &str) {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    assert!(pos <= units.len(), "{what}: {pos} beyond {text:?}");
+    if pos > 0 && pos < units.len() {
+        assert!(!(0xDC00..=0xDFFF).contains(&units[pos]), "{what}: {pos} splits a surrogate pair in {text:?}");
+    }
+}
+
+/// Characters outside the BMP (CJK Extension B) take two UTF-16 units: the caret, the
+/// selection and the cursor word handed to TSF must never fall inside a surrogate pair.
+#[test]
+fn utf16_cursor_selection_and_word_with_surrogate_pairs() {
+    let mut e = engine();
+    assert!(e.add_user_word("𠀀試", parse_reading("ㄘㄜˋ ㄕˋ"), 50000.0));
+    let mut s = Session::new();
+    s.set_options(Options { select_to_word: true, ..Options::default() });
+    typ(&mut s, &mut e, "su3hk4g4cl3"); // 你 𠀀試 好
+    let pre = s.preedit().to_string();
+    assert!(pre.contains('𠀀'), "user word with an Ext-B character expected: {pre:?}");
+    assert_eq!(s.cursor_utf16(), pre.encode_utf16().count());
+    for step in 0..6 {
+        s.handle_key(&mut e, Key::Left, step % 2 == 1); // plain and Shift+Left
+        let pre = s.preedit().to_string();
+        assert_utf16_boundary(&pre, s.cursor_utf16(), "cursor");
+        if let Some((a, b)) = s.selection_utf16() {
+            assert!(a <= b);
+            assert_utf16_boundary(&pre, a, "selection start");
+            assert_utf16_boundary(&pre, b, "selection end");
+        }
+        if let Some((a, b)) = s.cursor_word_utf16() {
+            assert!(a <= b);
+            assert_utf16_boundary(&pre, a, "cursor word start");
+            assert_utf16_boundary(&pre, b, "cursor word end");
+        }
+    }
+    s.handle_key(&mut e, Key::Enter, false);
+    assert!(s.take_commit().contains('𠀀'));
+}
+
+/// Toneless mode with every fuzzy sound and typo tolerance on, 40 ambiguous keys in a row:
+/// no panic, the buffer stays consistent, and each key stays well within interactive time.
+#[test]
+fn toneless_worst_case_ambiguity_stays_bounded() {
+    let mut e = engine();
+    e.opts.fuzzy = zhuin_core::engine::FUZZY_EN_ENG
+        | zhuin_core::engine::FUZZY_ZH_Z
+        | zhuin_core::engine::FUZZY_CH_C
+        | zhuin_core::engine::FUZZY_SH_S;
+    e.opts.typo = true;
+    let mut s = Session::new();
+    s.set_options(Options { toneless: true, ..Options::default() });
+    let keys = "jiujiujiugjigjiwuwuwuruprupyhyhgngnjijiji";
+    let mut worst = std::time::Duration::ZERO;
+    for c in keys.chars() {
+        let t = std::time::Instant::now();
+        s.handle_key(&mut e, Key::Char(c), false);
+        worst = worst.max(t.elapsed());
+        assert_utf16_boundary(s.preedit(), s.cursor_utf16(), "cursor");
+    }
+    assert!(!s.preedit().is_empty());
+    let _ = s.inspect_xray_json(&e);
+    assert!(worst < std::time::Duration::from_millis(1500), "worst key took {worst:?}");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert!(!s.take_commit().is_empty());
+}

@@ -1439,7 +1439,7 @@ impl Session {
                     for c in cands.iter().take(5) {
                         ngram_top.push((tai_norm(&c.text), c.score));
                     }
-                    if let Some(r) = eng.rerank.get() {
+                    if let Some(r) = eng.rerank.get().filter(|_| eng.use_rerank) {
                         if cands.len() >= 2 && cands[0].text.chars().count() >= 2 {
                             let texts: Vec<&str> = cands.iter().take(8).map(|c| c.text.as_str()).collect();
                             if let Some(lps) = r.scorer.logprob_with_prefix(ctx.neural(), &texts) {
@@ -1469,7 +1469,7 @@ impl Session {
                     for c in &cands {
                         ngram_top.push((tai_norm(&c.text), c.score));
                     }
-                    if let Some(r) = eng.rerank.get() {
+                    if let Some(r) = eng.rerank.get().filter(|_| eng.use_rerank) {
                         if cands.len() >= 2 && syls.len() >= 2 {
                             let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
                             if let Some(lps) = r.scorer.logprob_with_prefix(ctx.neural(), &texts) {

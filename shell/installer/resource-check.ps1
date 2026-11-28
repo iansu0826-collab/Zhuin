@@ -13,7 +13,9 @@ param(
   [Parameter(Mandatory)] [string] $Model,
   [Parameter(Mandatory)] [string] $Work,
   [switch] $Fragment,
-  [int] $FreeMB = 0
+  [int] $FreeMB = 0,
+  [switch] $Rerank,
+  [switch] $Toneless
 )
 $ErrorActionPreference = 'Stop'
 $bits = [IntPtr]::Size * 8
@@ -31,8 +33,10 @@ public static class Z {
   [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_new(IntPtr e);
   [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern void zhuin_session_free(IntPtr s);
   [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern int zhuin_session_key(IntPtr s, uint key, int shift);
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern int zhuin_session_set_option(IntPtr s, byte[] name, int on);
   [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_preedit(IntPtr s);
   [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_commit(IntPtr s);
+  [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern IntPtr zhuin_session_xray_json(IntPtr s);
   [DllImport(D, CallingConvention = CallingConvention.Cdecl)] public static extern void zhuin_session_reset(IntPtr s);
 
   [StructLayout(LayoutKind.Sequential)]
@@ -108,8 +112,19 @@ if ($e -eq [IntPtr]::Zero) {
 }
 $m1 = Mem
 $s = [Z]::zhuin_session_new($e)
+if ($Rerank) {
+  [void][Z]::zhuin_session_set_option($s, [Z]::U('rerank'), 1)
+  for ($w = 0; $w -lt 50; $w++) {
+    if ([Z]::S([Z]::zhuin_session_xray_json($s)) -match '"neural_loaded":true') { break }
+    Start-Sleep -Milliseconds 10
+  }
+  $m1 = Mem
+}
+if ($Toneless) {
+  [void][Z]::zhuin_session_set_option($s, [Z]::U('toneless'), 1)
+}
 # A sentence of about 24 syllables typed key by key (Dachen keys).
-$keys = 'ji3a87rup wu0 vu84j3u.4fm4w96 1u3g4 gj/4z83d9 bp4wl3x;4ejm ruls ej/5jp4hk4 2k7jp6wu6'
+$keys = if ($Toneless) { 'jia8rupwu0vu8ju.fmw91uggj/z8d9bpwlx;ejmrulsej/5jphk2kjpwu' } else { 'ji3a87rup wu0 vu84j3u.4fm4w96 1u3g4 gj/4z83d9 bp4wl3x;4ejm ruls ej/5jp4hk4 2k7jp6wu6' }
 $lat = New-Object System.Collections.Generic.List[double]
 foreach ($c in $keys.ToCharArray()) {
   $t = [Z]::Ticks()

@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <cstring>
 
 #include "zhuin.h"
 
@@ -214,6 +215,16 @@ struct XRayFfi {
       sopt(sess, "mixed_english", 1);
       sopt(sess, "tai", 1);
     }
+    // "rerank" loads rerank.zlm on a background thread (usually 1-3 ms): wait briefly so the first
+    // demo shown when the window opens already includes the ZLM1 rerank.
+    if (FileExistsW(modelDir + L"\\rerank\\rerank.zlm")) {
+      const ULONGLONG until = GetTickCount64() + 300;
+      for (;;) {
+        const char* j = sxray(sess);
+        if ((j && std::strstr(j, "\"neural_loaded\":true")) || GetTickCount64() >= until) break;
+        Sleep(2);
+      }
+    }
     status = L"本機引擎就緒（完整 398 MB model.bin + 10.1 MB int8 ZLM1，100% 離線）";
     return true;
   }
@@ -265,8 +276,10 @@ struct XRayWndState {
       ffi.sopt(ffi.sess, "toneless", toneless ? 1 : 0);
       ffi.sopt(ffi.sess, "mixed_english", toneless ? 0 : 1);
     }
+    // clear_history only drops the typing context; reset also clears the composition, otherwise
+    // every re-evaluation appends its keys to the previous preedit.
+    if (ffi.sreset) ffi.sreset(ffi.sess);
     if (ffi.sclear) ffi.sclear(ffi.sess);
-    else ffi.sreset(ffi.sess);
 
     std::string ctxUtf8 = WideToUtf8(ctxBuf);
     if (ffi.sctx) ffi.sctx(ffi.sess, ctxUtf8.c_str());
@@ -278,7 +291,12 @@ struct XRayWndState {
         ffi.sreconv(ffi.sess, keysUtf8.c_str());
       } else {
         for (unsigned char ch : keysUtf8) {
-          ffi.skey(ffi.sess, static_cast<uint32_t>(ch), 0);
+          if (ch < 0x20 || ch > 0x7E) continue;  // keys are printable ASCII only
+          if (ch >= 'A' && ch <= 'Z') {
+            ffi.skey(ffi.sess, static_cast<uint32_t>(ch - 'A' + 'a'), 1);  // as Shift+letter
+          } else {
+            ffi.skey(ffi.sess, static_cast<uint32_t>(ch), 0);
+          }
         }
       }
     }

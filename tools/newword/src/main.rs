@@ -20,18 +20,32 @@ fn runs(line: &str) -> Vec<Vec<char>> {
     out
 }
 
+const USAGE: &str = "usage: newword <segmented corpus> <min freq> [every Nth line]";
+
+fn die(msg: &str) -> ! {
+    eprintln!("error: {msg}\n{USAGE}");
+    std::process::exit(2);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() < 3 || args.iter().any(|a| a == "--help" || a == "-h") {
+        die("missing arguments");
+    }
     let path = &args[1];
-    let min: u32 = args[2].parse().unwrap();
-    let every: usize = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(1);
+    let min: u32 = args[2].parse().unwrap_or_else(|_| die("<min freq> must be a non-negative integer"));
+    let every: usize = match args.get(3) {
+        Some(s) => s.parse().ok().filter(|&n: &usize| n > 0).unwrap_or_else(|| die("[every] must be a positive integer")),
+        None => 1,
+    };
+    let open = || std::fs::File::open(path).unwrap_or_else(|e| die(&format!("cannot open {path}: {e}")));
     let mut sub: HashMap<String, u32> = HashMap::new();
     let mut chars: HashMap<char, u64> = HashMap::new();
     let mut total: u64 = 0;
-    let f = BufReader::with_capacity(1 << 20, std::fs::File::open(path).unwrap());
+    let f = BufReader::with_capacity(1 << 20, open());
     for (n, line) in f.lines().enumerate() {
         if n % every != 0 { continue; }
-        let line = line.unwrap();
+        let Ok(line) = line else { continue };
         for tok in line.split(' ') {
             for c in tok.chars() { if cjk(c) { *chars.entry(c).or_default() += 1; total += 1; } }
         }
@@ -52,10 +66,10 @@ fn main() {
     // pass 2: neighbours
     let mut left: HashMap<String, HashMap<char, u32>> = HashMap::new();
     let mut right: HashMap<String, HashMap<char, u32>> = HashMap::new();
-    let f = BufReader::with_capacity(1 << 20, std::fs::File::open(path).unwrap());
+    let f = BufReader::with_capacity(1 << 20, open());
     for (n, line) in f.lines().enumerate() {
         if n % every != 0 { continue; }
-        let line = line.unwrap();
+        let Ok(line) = line else { continue };
         for r in runs(&line) {
             for i in 0..r.len() {
                 for l in 2..=5 {

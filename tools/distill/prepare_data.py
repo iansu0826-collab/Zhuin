@@ -27,6 +27,7 @@ import os
 import random
 import re
 import sys
+import unicodedata
 from typing import Iterator
 
 import numpy as np
@@ -42,9 +43,49 @@ PARA_SPLIT_RE = re.compile(r"[\r\n]+")
 URL_RE = re.compile(r"https?://\S+|www\.\S+")
 
 
-def load_excluded_texts(paths: list[str]) -> set[str]:
-    """Load all gold sentences from TSV eval/regression sets (臺 normalized to 台)."""
-    excluded: set[str] = set()
+def leak_key(text: str) -> str:
+    """Normalization used only for leak matching: NFKC (full-width -> half-width) and 臺 -> 台."""
+    return unicodedata.normalize("NFKC", text).replace("臺", "台")
+
+
+class ExcludedSet:
+    """Gold sentences (and their clauses) of the eval sets, matched after `leak_key` normalization.
+
+    `contains_leak(piece)` is true when the piece equals a gold sentence/clause, or when any gold
+    clause of >= 4 characters occurs anywhere inside it (e.g. a test sentence embedded in a longer
+    unpunctuated forum clause, which an exact clause comparison misses).
+    """
+
+    def __init__(self) -> None:
+        self.exact: set[str] = set()
+        self.by_prefix: dict[str, set[str]] = {}
+
+    def add(self, text: str) -> None:
+        k = leak_key(text)
+        self.exact.add(k)
+        if len(k) >= 4:
+            self.by_prefix.setdefault(k[:4], set()).add(k)
+
+    def __len__(self) -> int:
+        return len(self.exact)
+
+    def __contains__(self, text: str) -> bool:
+        return leak_key(text) in self.exact
+
+    def contains_leak(self, piece: str) -> bool:
+        k = leak_key(piece)
+        if k in self.exact:
+            return True
+        for i in range(len(k) - 3):
+            golds = self.by_prefix.get(k[i:i + 4])
+            if golds and any(k.startswith(g, i) for g in golds):
+                return True
+        return False
+
+
+def load_excluded_texts(paths: list[str]) -> ExcludedSet:
+    """Load all gold sentences and their clauses from TSV eval/regression sets."""
+    excluded = ExcludedSet()
     for pat in paths:
         for path in glob.glob(pat):
             if not os.path.isfile(path):
@@ -55,9 +96,13 @@ def load_excluded_texts(paths: list[str]) -> set[str]:
                         continue
                     parts = line.rstrip("\r\n").split("\t")
                     if len(parts) >= 2:
-                        txt = parts[1].strip().replace("臺", "台")
+                        # 2-col TSVs are `reading<TAB>text`; 3-col TSVs (e.g. mixed_english.tsv) are `cat<TAB>keys<TAB>expected`.
+                        txt = parts[-1].strip()
                         if len(txt) >= 3:
                             excluded.add(txt)
+                            for sub in CLAUSE_SPLIT_RE.split(leak_key(txt)):
+                                if len(sub) >= 4:
+                                    excluded.add(sub)
     return excluded
 
 
@@ -88,7 +133,7 @@ def looks_clean_zhtw(text: str) -> bool:
 def extract_samples(
     raw_texts: Iterator[str],
     tok_to_id: dict[str, int],
-    excluded: set[str],
+    excluded: ExcludedSet,
     min_len: int,
     max_len: int,
     clause_ratio: float,
@@ -137,10 +182,7 @@ def extract_samples(
                 if not looks_clean_zhtw(piece):
                     continue
                 # Strict leakage check: exact match or any clause substring matching excluded eval set
-                if piece in excluded:
-                    stats["leaked"] += 1
-                    continue
-                if any(sub in excluded for sub in CLAUSE_SPLIT_RE.split(piece) if len(sub) >= 4):
+                if excluded.contains_leak(piece):
                     stats["leaked"] += 1
                     continue
 

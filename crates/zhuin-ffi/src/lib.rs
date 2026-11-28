@@ -1597,6 +1597,13 @@ mod tests {
             let _ = (zhuin_session_cursor(null_s), zhuin_session_choosing(null_s), zhuin_session_candidate_count(null_s));
             let _ = (zhuin_session_candidate_text(null_s, 0), zhuin_session_candidate_label(null_s, 0));
             let _ = (zhuin_session_candidate_selected(null_s), zhuin_session_page(null_s), zhuin_session_page_count(null_s));
+            let _ = (zhuin_session_reconvert(null_s, bad), zhuin_session_reconvert(null_s, std::ptr::null()));
+            zhuin_session_set_context(null_s, bad);
+            zhuin_session_set_context(null_s, std::ptr::null());
+            zhuin_session_clear_history(null_s);
+            let _ = zhuin_session_xray_json(null_s);
+            let _ = (zhuin_session_selection(null_s, std::ptr::null_mut(), std::ptr::null_mut()), zhuin_session_cursor_word(null_s, std::ptr::null_mut(), std::ptr::null_mut()));
+            let _ = (zhuin_session_notice(null_s), zhuin_session_caret_move(null_s));
 
             // A live session: invalid key codes, rows and indexes far out of range, bad strings.
             let dir = model_dir();
@@ -1606,6 +1613,15 @@ mod tests {
             zhuin_session_set_options(s, bad, 0, 1, 1);
             zhuin_session_set_options(s, std::ptr::null(), u32::MAX, 1, 1);
             let _ = zhuin_session_set_option(s, std::ptr::null(), 1);
+            let _ = zhuin_session_set_option(s, bad, 1);
+            zhuin_session_set_context(s, bad);
+            zhuin_session_set_context(s, std::ptr::null());
+            let _ = zhuin_session_reconvert(s, bad);
+            let _ = zhuin_session_reconvert(s, std::ptr::null());
+            let _ = zhuin_session_selection(s, std::ptr::null_mut(), std::ptr::null_mut());
+            let _ = zhuin_session_cursor_word(s, std::ptr::null_mut(), std::ptr::null_mut());
+            let _ = zhuin_session_xray_json(s);
+            zhuin_session_clear_history(s);
             for key in [0u32, 0x7F, 0xD800, 0xDFFF, 0x10FFFF, 0x110000, 0x1FF, 0x10D, u32::MAX, 's' as u32, 'u' as u32, '3' as u32, '`' as u32, ZHUIN_KEY_DOWN] {
                 let _ = zhuin_session_would_handle(s, key, 1);
                 let _ = zhuin_session_key(s, key, 0);
@@ -1651,6 +1667,106 @@ mod tests {
             zhuin_session_free(s);
             zhuin_close(e);
         }
+    }
+
+    #[test]
+    fn all_named_options_and_xray_reconvert_roundtrip() {
+        unsafe {
+            let dir = model_dir();
+            let e = zhuin_open(dir.as_ptr(), std::ptr::null());
+            assert!(!e.is_null());
+            let s = zhuin_session_new(e);
+            assert!(!s.is_null());
+
+            let known = [
+                c"auto_pair",
+                c"select_to_word",
+                c"simplified",
+                c"tai",
+                c"numbers",
+                c"numbers_first",
+                c"assoc",
+                c"emoji",
+                c"emoji_unnumbered",
+                c"mixed_english",
+                c"half_width_full_punct",
+                c"toneless",
+                c"rerank",
+                c"typo_adjacent",
+                c"fuzzy_en_eng",
+                c"fuzzy_zh_z",
+                c"fuzzy_ch_c",
+                c"fuzzy_sh_s",
+            ];
+            for opt in known {
+                assert_eq!(zhuin_session_set_option(s, opt.as_ptr(), 1), 1, "option {opt:?} should be known");
+                assert_eq!(zhuin_session_set_option(s, opt.as_ptr(), 0), 1);
+            }
+            assert_eq!(zhuin_session_set_option(s, c"nonexistent_option".as_ptr(), 1), 0);
+
+            // Restore defaults needed for ASCII rescue reconversion + X-Ray inspection
+            zhuin_session_set_option(s, c"mixed_english".as_ptr(), 1);
+            zhuin_session_set_option(s, c"tai".as_ptr(), 1);
+            zhuin_session_set_context(s, c"我們".as_ptr());
+            assert_eq!(zhuin_session_reconvert(s, c"su3cl3".as_ptr()), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_preedit(s)).to_str().unwrap(), "你好");
+            let x = CStr::from_ptr(zhuin_session_xray_json(s)).to_str().unwrap();
+            assert!(x.contains("\"preedit\":\"你好\"") && x.contains("忘切英文救回"), "unexpected xray json: {x}");
+
+            // Esc cancels ASCII rescue and restores the original ASCII string
+            assert_eq!(zhuin_session_key(s, ZHUIN_KEY_ESC, 0), 1);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "su3cl3");
+
+            zhuin_session_clear_history(s);
+            zhuin_session_free(s);
+            zhuin_close(e);
+        }
+    }
+
+    #[test]
+    fn concurrent_persistence_does_not_corrupt_tsv() {
+        let dir = model_dir();
+        let work = std::env::temp_dir().join(format!("zhuin-ffi-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let user = work.join("user.tsv");
+        let user_s = user.to_str().unwrap().to_string();
+        let dir_s = dir.into_string().unwrap();
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let d = dir_s.clone();
+            let u = user_s.clone();
+            handles.push(std::thread::spawn(move || unsafe {
+                let dc = CString::new(d).unwrap();
+                let uc = CString::new(u).unwrap();
+                let e = zhuin_open(dc.as_ptr(), uc.as_ptr());
+                assert!(!e.is_null());
+                let s = zhuin_session_new(e);
+                for i in 0..30 {
+                    for c in (if (t + i) % 2 == 0 { "su3cl3" } else { "94w96" }).bytes() {
+                        zhuin_session_key(s, c as u32, 0);
+                    }
+                    zhuin_session_key(s, ZHUIN_KEY_ENTER, 0);
+                    let _ = zhuin_session_commit(s);
+                    if i % 10 == 0 {
+                        zhuin_reload_learning(e);
+                    }
+                }
+                zhuin_session_free(s);
+                zhuin_close(e);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let content = std::fs::read_to_string(&user).unwrap();
+        assert!(!content.is_empty());
+        for line in content.lines() {
+            let cols = line.split('\t').count();
+            assert!(cols >= 2, "corrupted TSV line in user.tsv: {line:?}");
+        }
+        let _ = std::fs::remove_dir_all(&work);
     }
 
 }

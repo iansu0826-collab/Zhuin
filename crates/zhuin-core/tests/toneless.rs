@@ -517,3 +517,45 @@ fn toneless_digit_preview_decimals_and_context_numbers_first() {
     assert_eq!(type_and_commit(&mut s, &mut eng, "g;10 "), "上班");
     assert_eq!(type_and_commit(&mut s, &mut eng, "ji10 "), "我10");
 }
+
+/// The toneless prefix-beam cache must not change any result: the same random editing session
+/// (typing, tones, Space, Backspace, cursor moves, fuzzy sounds, typo tolerance, commits) gives
+/// the same composition after every key with the cache on and off.
+#[test]
+fn toneless_beam_cache_gives_identical_results() {
+    let mut on = build_engine();
+    let mut off = build_engine();
+    off.stream_beam_cache = false;
+    let keys: Vec<Key> = "jp4su3cl3rupwu0vu8ju.fm1ugg/z8d9bp67 "
+        .chars()
+        .map(Key::Char)
+        .chain([Key::Backspace, Key::Left, Key::Right, Key::Home, Key::End, Key::Delete])
+        .collect();
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for round in 0..40 {
+        for e in [&mut on, &mut off] {
+            e.opts.fuzzy = (round % 16) as u8;
+            e.opts.typo = round % 3 != 0;
+        }
+        let mut a = toneless_session();
+        let mut b = toneless_session();
+        for step in 0..60 {
+            let k = if next(10) < 7 { Key::Char("jp4su3cl3rupwuvu8ju.fm1ugg/z8d9bp"[..].chars().nth(next(33)).unwrap()) } else { keys[next(keys.len())] };
+            a.handle_key(&mut on, k, false);
+            b.handle_key(&mut off, k, false);
+            assert_eq!(a.preedit(), b.preedit(), "round {round} step {step} key {k:?}");
+            assert_eq!(a.cursor_utf16(), b.cursor_utf16(), "round {round} step {step}");
+            if next(40) == 0 {
+                a.handle_key(&mut on, Key::Enter, false);
+                b.handle_key(&mut off, Key::Enter, false);
+                assert_eq!(a.take_commit(), b.take_commit());
+            }
+        }
+    }
+}

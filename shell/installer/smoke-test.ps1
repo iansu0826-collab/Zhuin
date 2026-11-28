@@ -22,8 +22,16 @@ function InstalledDir {
 $dest = InstalledDir
 Write-Host "INFO  installed in $dest"
 Check 'installed in a version folder under Program Files\Zhuin' ($dest -like "$root\*")
-foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe', 'x86\zhuin_tip.dll', 'x86\zhuin_ffi.dll', 'model\model.bin') {
+foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe', 'x64\zhuin_keyboard.exe',
+               'x86\zhuin_tip.dll', 'x86\zhuin_ffi.dll', 'model\model.bin',
+               'licenses\LICENSE.txt', 'licenses\THIRD_PARTY_NOTICES.txt',
+               'licenses\emoji_LICENSE.txt', 'licenses\english_LICENSE.txt', 'licenses\opencc_LICENSE.txt') {
   Check "file $f" (Test-Path "$dest\$f")
+}
+if (Test-Path "$dest\model\rerank") {
+  foreach ($rf in 'model\rerank\rerank.zlm', 'model\rerank\vocab.tsv') {
+    if (Test-Path "$dest\$rf") { Check "rerank file $rf" $true }
+  }
 }
 Check 'COM server registered (64-bit)' (Test-Path "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\InprocServer32")
 Check 'COM server registered (32-bit)' (Test-Path "HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID\$clsid\InprocServer32")

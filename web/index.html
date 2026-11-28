@@ -394,6 +394,7 @@ async function fetchOrEmbedded(name, url) {
 }
 
 function writeBytes(bytes) {
+  if (bytes.length === 0) return [0, 0];  // alloc(0) returns NULL; nothing to copy
   const ptr = wasm.alloc(bytes.length);
   memU8().set(bytes, ptr);
   return [ptr, bytes.length];
@@ -577,7 +578,9 @@ function doRescue() {
 async function playKeys(keys, delayMs = 45) {
   for (const ch of keys) {
     keyHistory += ch;
-    sendKey(ch.charCodeAt(0), false);
+    // Uppercase letters arrive like a real keyboard: lowercase key code + Shift.
+    const upper = ch >= "A" && ch <= "Z";
+    sendKey(ch.toLowerCase().charCodeAt(0), upper);
     await new Promise(r => setTimeout(r, delayMs));
   }
 }

@@ -348,6 +348,72 @@ struct Hyp {
 
 const NO_NODE: u32 = u32::MAX;
 
+/// How many recent toneless beam searches [`Engine::decode_stream`] keeps for prefix reuse:
+/// one key can run dozens of decodes (the extra-keystroke trials, each with one key removed),
+/// and each of them is resumed near its end on the next key only if it is still cached.
+const STREAM_BEAM_CACHE_SIZE: usize = 64;
+/// Upper bound on the node signatures plus hypotheses kept in all cached beam searches together
+/// (about 40 bytes each, so a few MB at most, also in 32-bit processes).
+const STREAM_BEAM_CACHE_ITEMS: usize = 160_000;
+
+/// Everything about a [`StreamNode`] that the beam search reads, so two lattices can be
+/// compared node by node (text, chain and syllables folded into a hash).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StreamNodeSig {
+    start: u32,
+    end: u32,
+    word: u32,
+    emit: u64,
+    custom: bool,
+    rest: u64,
+}
+
+impl StreamNodeSig {
+    fn of(nd: &StreamNode) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut h = crate::fxhash::FxHasher::default();
+        nd.text.hash(&mut h);
+        nd.chain.hash(&mut h);
+        for s in &nd.syls {
+            s.raw().hash(&mut h);
+        }
+        nd.syl_ends.hash(&mut h);
+        StreamNodeSig {
+            start: nd.start as u32,
+            end: nd.end as u32,
+            word: nd.word,
+            emit: nd.emit.to_bits(),
+            custom: nd.custom,
+            rest: h.finish(),
+        }
+    }
+}
+
+/// The pruned beam of one toneless decode, kept so that the next decode of a stream with the
+/// same beginning (the next keystroke, or a trial with one key removed) resumes from the first
+/// position whose lattice differs instead of searching from position 0.
+///
+/// Reuse is exact: the beam at position `p` depends only on the nodes ending at or before `p`
+/// (and on the context, the options and the learned state), which are all compared first.
+struct StreamBeamCache {
+    gen: u64,
+    opts: String,
+    ctx_u: u32,
+    ctx_v: u32,
+    ctx_joins: Vec<(String, (u32, u32), u64)>,
+    tokens: Vec<StreamToken>,
+    sigs: Vec<StreamNodeSig>,
+    /// Hypotheses referenced by `kept` (their ancestors are always kept too); `node` indexes
+    /// `sigs`, `prev` indexes `hyps`.
+    hyps: Vec<Hyp>,
+    /// `kept[p]` for `p < tokens.len()`: the beam at position `p` after pruning, in order.
+    kept: Vec<Vec<u32>>,
+}
+
+fn ctx_joins_key(ctx: &Context) -> Vec<(String, (u32, u32), u64)> {
+    ctx.joins.iter().map(|(t, b, lp)| (t.clone(), *b, lp.to_bits())).collect()
+}
+
 /// Can a typed tone match a lexicon tone? `Some(penalty)` (ln-scale, <= 0) if so.
 ///
 /// * typed tone `0` (not typed) matches anything;
@@ -483,6 +549,12 @@ pub struct Engine {
     /// Monotonic counter incremented on any state mutation (learning, user words, picks, etc.)
     /// so `Session` can safely cache decoded runs across cursor moves and menu navigation.
     mutation_gen: u64,
+    /// Reuse the beam search of the previous toneless decode for a stream with the same
+    /// beginning (see [`StreamBeamCache`]); results are identical either way. Off only for
+    /// measurements and tests.
+    pub stream_beam_cache: bool,
+    /// Recent toneless beam searches for prefix reuse (see [`StreamBeamCache`]).
+    stream_beams: std::sync::Mutex<Vec<std::sync::Arc<StreamBeamCache>>>,
 }
 
 impl Engine {
@@ -534,6 +606,8 @@ impl Engine {
             use_rerank: false,
             rerank_keep: HashSet::new(),
             mutation_gen: 0,
+            stream_beam_cache: true,
+            stream_beams: Default::default(),
         }
     }
 
@@ -2612,6 +2686,107 @@ impl Engine {
         total
     }
 
+    /// Find the cached beam search that can be resumed furthest for `tokens`: the position `p`
+    /// to resume at, the cache entry, and the map from its node indexes to those of the same
+    /// nodes in `sigs`.
+    fn stream_beam_lookup(
+        &self,
+        tokens: &[StreamToken],
+        sigs: &[StreamNodeSig],
+        opts_key: &str,
+        ctx: &Context,
+        joins_key: &[(String, (u32, u32), u64)],
+    ) -> Option<(usize, std::sync::Arc<StreamBeamCache>, Vec<u32>)> {
+        let entries: Vec<std::sync::Arc<StreamBeamCache>> = self.stream_beams.lock().ok()?.clone();
+        let m = tokens.len();
+        let mut best: Option<(usize, std::sync::Arc<StreamBeamCache>)> = None;
+        for c in entries {
+            if c.gen != self.mutation_gen || c.ctx_u != ctx.u || c.ctx_v != ctx.v || c.opts != opts_key || c.ctx_joins != joins_key {
+                continue;
+            }
+            let common = c.tokens.iter().zip(tokens).take_while(|(a, b)| a == b).count();
+            // Both searches must be short of their last position at `p` (which is pruned
+            // differently).
+            let p = common.min(c.tokens.len() - 1).min(m - 1);
+            if p >= 1 && best.as_ref().is_none_or(|b| p > b.0) {
+                best = Some((p, c));
+            }
+        }
+        let (p, c) = best?;
+        // The beams up to `p` depend only on the nodes ending at or before `p`: they must be the
+        // same nodes, in the same order.
+        let mut map = vec![NO_NODE; c.sigs.len()];
+        let mut new_iter = sigs.iter().enumerate().filter(|(_, s)| s.end as usize <= p);
+        for (oi, os) in c.sigs.iter().enumerate().filter(|(_, s)| s.end as usize <= p) {
+            let (ni, ns) = new_iter.next()?;
+            if ns != os {
+                return None;
+            }
+            map[oi] = ni as u32;
+        }
+        if new_iter.next().is_some() {
+            return None;
+        }
+        Some((p, c, map))
+    }
+
+    /// Remember the pruned beams of a finished toneless decode (see [`StreamBeamCache`]).
+    #[allow(clippy::too_many_arguments)]
+    fn stream_beam_store(
+        &self,
+        tokens: &[StreamToken],
+        sigs: Vec<StreamNodeSig>,
+        opts: String,
+        ctx: &Context,
+        ctx_joins: Vec<(String, (u32, u32), u64)>,
+        hyps: &[Hyp],
+        kept: Vec<Vec<u32>>,
+    ) {
+        // Keep only the hypotheses still in a beam (their ancestors always are).
+        let mut remap = vec![NO_NODE; hyps.len()];
+        let mut compact: Vec<Hyp> = Vec::new();
+        for list in &kept {
+            for &h in list {
+                if remap[h as usize] == NO_NODE {
+                    remap[h as usize] = compact.len() as u32;
+                    compact.push(hyps[h as usize]);
+                }
+            }
+        }
+        for h in &mut compact {
+            if h.prev != NO_NODE {
+                h.prev = remap[h.prev as usize];
+            }
+        }
+        let kept: Vec<Vec<u32>> = kept.into_iter().map(|l| l.into_iter().map(|h| remap[h as usize]).collect()).collect();
+        let entry = std::sync::Arc::new(StreamBeamCache {
+            gen: self.mutation_gen,
+            opts,
+            ctx_u: ctx.u,
+            ctx_v: ctx.v,
+            ctx_joins,
+            tokens: tokens.to_vec(),
+            sigs,
+            hyps: compact,
+            kept,
+        });
+        if let Ok(mut v) = self.stream_beams.lock() {
+            v.retain(|c| !(c.tokens == entry.tokens && c.gen == entry.gen && c.opts == entry.opts));
+            v.insert(0, entry);
+            v.truncate(STREAM_BEAM_CACHE_SIZE);
+            let mut items = 0;
+            let keep = v
+                .iter()
+                .take_while(|c| {
+                    items += c.sigs.len() + c.hyps.len();
+                    items <= STREAM_BEAM_CACHE_ITEMS
+                })
+                .count()
+                .max(1);
+            v.truncate(keep);
+        }
+    }
+
     fn decode_stream(
         &self,
         tokens: &[StreamToken],
@@ -2675,10 +2850,6 @@ impl Engine {
             starts[nd.start].push(i as u32);
         }
 
-        let mut hyps: Vec<Hyp> = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE }];
-        let mut beams: Vec<Vec<u32>> = vec![Vec::new(); m + 1];
-        beams[0].push(0);
-
         let word_of = |hyps: &[Hyp], h: u32| -> u32 {
             if h == NO_NODE {
                 return ctx.u;
@@ -2693,7 +2864,55 @@ impl Engine {
 
         let is_lone = Self::min_stream_syllables(dag) == 1 && m <= 3;
 
-        for pos in 0..=m {
+        // Resume from a cached beam search of a stream with the same beginning, if any
+        // (`is_lone` streams of up to 3 tokens are never cached).
+        let use_cache = self.stream_beam_cache && m > 3;
+        let sigs: Vec<StreamNodeSig> = if use_cache { nodes.iter().map(StreamNodeSig::of).collect() } else { Vec::new() };
+        let opts_key = if use_cache { format!("{:?}", self.opts) } else { String::new() };
+        let joins_key = if use_cache { ctx_joins_key(ctx) } else { Vec::new() };
+        let mut hyps: Vec<Hyp> = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE }];
+        let mut beams: Vec<Vec<u32>> = vec![Vec::new(); m + 1];
+        let mut kept: Vec<Vec<u32>> = Vec::new();
+        let mut first_pos = 0;
+        let resumed = if use_cache { self.stream_beam_lookup(tokens, &sigs, &opts_key, ctx, &joins_key) } else { None };
+        if let Some((p, cached, map)) = resumed {
+            hyps = cached
+                .hyps
+                .iter()
+                .map(|h| Hyp { score: h.score, node: if h.node == NO_NODE { NO_NODE } else { map[h.node as usize] }, prev: h.prev })
+                .collect();
+            kept = cached.kept[..p].to_vec();
+            beams[p] = cached.kept[p].clone();
+            // Expansions from the reused positions into nodes that end past `p` (those ending at
+            // or before `p` are already in the reused beams), in the order a full search makes them.
+            for (pos, list) in kept.iter().enumerate() {
+                let far: Vec<u32> = starts[pos].iter().copied().filter(|&ni| nodes[ni as usize].end > p).collect();
+                if far.is_empty() {
+                    continue;
+                }
+                for &h in list {
+                    let hy = hyps[h as usize];
+                    let (pw2, pw1) = ctx_of(&hyps, h);
+                    for &ni in &far {
+                        let nd = &nodes[ni as usize];
+                        let lm = match &nd.chain {
+                            Some(chars) => self.user_lm(pw2, pw1, nd.word, chars),
+                            None if pos == 0 => self.lm_first(ctx, nd.word, is_lone && nd.end == m),
+                            None => self.lm.log_prob(pw2, pw1, nd.word),
+                        };
+                        let score = hy.score + lm + nd.emit;
+                        let id = hyps.len() as u32;
+                        hyps.push(Hyp { score, node: ni, prev: h });
+                        beams[nd.end].push(id);
+                    }
+                }
+            }
+            first_pos = p;
+        } else {
+            beams[0].push(0);
+        }
+
+        for pos in first_pos..=m {
             let mut list = std::mem::take(&mut beams[pos]);
             list.sort_by(|&a, &b| hyps[b as usize].score.total_cmp(&hyps[a as usize].score));
             let per_state = if pos == m { usize::MAX } else { self.opts.per_state };
@@ -2708,6 +2927,9 @@ impl Engine {
             if pos == m {
                 beams[pos] = list;
                 break;
+            }
+            if use_cache {
+                kept.push(list.clone());
             }
             for &h in &list {
                 let hy = hyps[h as usize];
@@ -2725,6 +2947,10 @@ impl Engine {
                     beams[nd.end].push(id);
                 }
             }
+        }
+
+        if use_cache {
+            self.stream_beam_store(tokens, sigs, opts_key, ctx, joins_key, &hyps, kept);
         }
 
         let mut out: Vec<StreamCandidate> = Vec::new();
@@ -2974,7 +3200,26 @@ impl Engine {
             };
 
             let mut best_choice: Option<(usize, MergeDir, f64)> = None;
+            let mut prev_trial: Option<(Vec<StreamToken>, Vec<(usize, usize, String)>, Option<StreamCandidate>)> = None;
             for &(idx, kind, merge_dir) in &suspects {
+                let merged_word = base_cmp
+                    .segments
+                    .iter()
+                    .any(|s| s.syls.len() >= 2 && s.start <= idx && idx < s.end);
+                // `ExtraKind::Adj` requires `del_unk == 0 && !merged_word`; skip before decoding.
+                if kind == ExtraKind::Adj && merged_word {
+                    continue;
+                }
+                // If `base_cmp` already has an UNK segment more than 3 tokens away from `idx`,
+                // deleting `idx` cannot alter the syllable DAG around that UNK, so `del_unk` stays >= 1
+                // and any non-`Unk` suspect (`Dup` / `Adj`, which requires `del_unk == 0`) cannot win.
+                if kind != ExtraKind::Unk
+                    && base_unk > 0
+                    && base_cmp.segments.iter().any(|s| s.unk && (idx + 3 < s.start || idx > s.end + 2))
+                {
+                    continue;
+                }
+
                 let mut trial_tokens = cur_tokens.clone();
                 trial_tokens.remove(idx);
                 let mut trial_pins = cur_pins.clone();
@@ -2984,11 +3229,36 @@ impl Engine {
                         p.1 -= 1;
                     }
                 }
-                let Some(del_cmp) = self
-                    .convert_stream_raw(&trial_tokens, 1, &trial_pins, after_number, ctx, Some(gamma))
-                    .into_iter()
-                    .next()
-                else {
+                // `Dup` and `Adj` require `del_syls < base_syls`. When there are no custom pins,
+                // every candidate path has `>= min_stream_syllables(&trial_dag)` syllables, so
+                // check the lightweight syllable DAG (~2 us) before running full lexicon + beam search.
+                if kind != ExtraKind::Unk && trial_pins.is_empty() {
+                    let trial_dag = self.build_syllable_dag(&trial_tokens);
+                    if Self::min_stream_syllables(&trial_dag) >= base_syls {
+                        continue;
+                    }
+                }
+
+                let del_opt = if let Some((ref pt, ref pp, ref pc)) = prev_trial {
+                    if *pt == trial_tokens && *pp == trial_pins {
+                        pc.clone()
+                    } else {
+                        let c = self
+                            .convert_stream_raw(&trial_tokens, 1, &trial_pins, after_number, ctx, Some(gamma))
+                            .into_iter()
+                            .next();
+                        prev_trial = Some((trial_tokens.clone(), trial_pins.clone(), c.clone()));
+                        c
+                    }
+                } else {
+                    let c = self
+                        .convert_stream_raw(&trial_tokens, 1, &trial_pins, after_number, ctx, Some(gamma))
+                        .into_iter()
+                        .next();
+                    prev_trial = Some((trial_tokens.clone(), trial_pins.clone(), c.clone()));
+                    c
+                };
+                let Some(del_cmp) = del_opt else {
                     continue;
                 };
                 let del_unk: usize = del_cmp.segments.iter().filter(|s| s.unk).count();
@@ -3009,10 +3279,6 @@ impl Engine {
                     if del_syls == 0 || del_syls >= base_syls {
                         continue;
                     }
-                    let merged_word = base_cmp
-                        .segments
-                        .iter()
-                        .any(|s| s.syls.len() >= 2 && s.start <= idx && idx < s.end);
                     let avg_base = base_cmp.score / base_syls as f64;
                     let avg_del = del_cmp.score / del_syls as f64;
                     let diff = avg_del - avg_base;
