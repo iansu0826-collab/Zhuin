@@ -5,8 +5,8 @@
 1 ICON "../res/zhuin.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,21,1,0
- PRODUCTVERSION 0,21,1,0
+ FILEVERSION 0,21,2,0
+ PRODUCTVERSION 0,21,2,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -19,10 +19,10 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Zhuin Contributors"
             VALUE "FileDescription", "Zhuin 注音輸入法 (Traditional Chinese Bopomofo IME)"
-            VALUE "FileVersion", "0.21.1.0"
+            VALUE "FileVersion", "0.21.2.0"
             VALUE "LegalCopyright", "Copyright (C) 2026 Zhuin Contributors. Licensed under GPL-3.0-only."
             VALUE "ProductName", "Zhuin 注音輸入法"
-            VALUE "ProductVersion", "0.21.1"
+            VALUE "ProductVersion", "0.21.2"
             VALUE "Comments", "GNU GPL-3.0-only; source: https://github.com/iansu0826-collab/Zhuin"
         END
     END

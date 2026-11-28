@@ -37,7 +37,17 @@ python tools/distill/build_vocab.py --out data/distill/vocab.tsv
 
 ### 2. 建立訓練與驗證二進位分片（自動剔除所有測試集句子）
 
-`prepare_data.py` 會自動讀入 `data/forum/*.tsv` 與 `data/regress/*.tsv`，嚴格過濾任何重疊子句，確保零洩漏。
+`prepare_data.py` 會自動讀入 `data/forum/*.tsv` 與 `data/regress/*.tsv`，比對前先做 NFKC 與「臺→台」正規化，只要語料片段**任何位置**含有長度 ≥ 4 的測試句或子句就剔除（2026-11-29 起；之前只比對完全相同的子句，嵌在長句中的測試句與 `--keep-tai` 的「臺」寫法會漏掉）。
+
+既有資料可以用 `scan_leaks.py` 掃描（唯讀，輸出 `docs/LEAK_SCAN.md`）：
+
+```bash
+cd tools/distill
+python scan_leaks.py --vocab ../../data/distill/vocab.tsv --shards ../../data/distill/shards \
+    --text "../../data/distill/mrt/*_clauses.txt" --exclude "../../data/forum/*.tsv" "../../data/regress/*.tsv" --report ../../docs/LEAK_SCAN.md
+```
+
+`.zlm` 的 NumPy 參考推論與 Rust `ZlmScorer` 的分數對齊：`ZHUIN_ZLM_FAST_INT8=0 cargo run --release -p zhuin-core --example zlm_score -- <rerank 資料夾> texts.txt > rust.tsv`，再執行 `python check_zlm_parity.py --zlm <rerank.zlm> --vocab <vocab.tsv> --rust rust.tsv`。
 
 ```bash
 # 方案 A（最快上手）：直接串流下載 Hugging Face 繁中論壇＋維基語料（約 6,000 萬字）

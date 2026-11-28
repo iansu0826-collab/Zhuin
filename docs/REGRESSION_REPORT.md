@@ -2,6 +2,7 @@
 
 > 依 [REGRESSION_VERIFICATION_PLAN.md](REGRESSION_VERIFICATION_PLAN.md) 執行，2026-11-28，本機桌機（16 執行緒、32 GB RAM、Windows 11、Rust 1.100.0、Python 3.14.3、Node 26）。
 > 模型：`build/model-0.15.1/model.bin`（398 MB）＋ `rerank/rerank.zlm`（與 `runs/student-mrt-joint-v2/best.zlm` SHA-256 相同：`958d5d23…b858`）。
+> **結果：本報告的修正已隨 `0.21.2` 發佈**（見 [RELEASE_NOTES.md](RELEASE_NOTES.md)）。
 > 範圍：工作區**未提交**之變更（前次對話已補的測試／腳本，加上本次的修正，見〈本次修改的檔案〉）。
 
 ## 總結
