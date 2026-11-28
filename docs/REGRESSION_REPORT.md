@@ -10,7 +10,7 @@
 |---|---|
 | P0（致命阻斷） | **0** |
 | P1（嚴重退化） | **1**：蒸餾資料洩漏過濾器有漏洞（已修正，但無法回溯檢查既有訓練資料） |
-| P2（功能異常） | **3**：免聲調長組字區逐鍵延遲超過 50 ms 門檻（已修正，見 P2-1）；X-Ray 重算時組字區累加（已修正）；純中文誤判英文 2 句（`su` ＋空白） |
+| P2（功能異常） | **3**：免聲調長組字區逐鍵延遲超過 50 ms 門檻（已修正，見 P2-1）；X-Ray 重算時組字區累加（已修正）；純中文誤判英文 2 句（`su` ＋空白，已修正，見 P2-3） |
 | P3（體驗與維護） | **4**：`engine-check.ps1` rerank 關閉檢查過弱；`resource-check.ps1` 預設鍵序含無效音節；免聲調下 `typo` 開關無作用；舊版本資料夾 `0.21.0` 留在 Program Files |
 | 準確率基準 | **全部與 0.21 聯合 MRT 基準相同，零退化** |
 | 測試 | `cargo test --workspace --release` **172 passed, 0 failed**；真實模型 Fuzz **120 萬步 0 Panic** |
@@ -57,7 +57,7 @@
 | `forum/ptt.tsv` | `--toneless-stream` | 字 ≥ 92.1%、≤ 5.04 | 字 **92.31%**、**4.94** | ✅ |
 | `regress/colloquial.tsv` | `--toneless-stream` | — | 句 100%、字 98.21%、1.19 | ✅ |
 | `regress/mixed_english.tsv` | `eval-mixed` | ≥ 99.69% | **325/326（99.69%）**（唯一失敗 `ru020 ` → 簡單，已知） | ✅ |
-| 純中文誤判為英文 | `eval-mixed --zh-test` | **0** | PTT 0/2000；Dcard **1**/2000；八卦 **1**/2000 | ⚠️ 見 **P2-3** |
+| 純中文誤判為英文 | `eval-mixed --zh-test` | **0** | 修正前 PTT 0、Dcard **1**、八卦 **1**（/2000）；修正後 **0 / 0 / 0** | ✅ 見 **P2-3** |
 | SIMD 精確路徑 `ZHUIN_ZLM_FAST_INT8=0` | PTT / Dcard | 不翻轉排名 | 2.66 / 1.57（快速 `i8×i8` 為 2.67 / 1.57） | ✅ 差距 ≤ 0.01 |
 
 **免聲調逐鍵延遲**（新增 `examples/toneless_latency.rs`，Dcard 前 300 句轉成無聲調無空白鍵序，共 6,129 鍵，單執行緒、機器空閒）：
@@ -153,10 +153,15 @@
 - **現象**：`XRayWndState::RunEvaluation` 在 DLL 有 `zhuin_session_clear_history` 時只呼叫它（只清前文），沒有呼叫 `reset`，所以每次重算（例如換範例、勾選選項）都會把按鍵接在上一次的組字後面。用 ctypes 對 x64 DLL 重現：第二次得到「你好你好」。
 - **修正**：[xray_window.cpp](../shell/src/xray_window.cpp) 改成先 `reset` 再 `clear_history`。x64/x86 都已重新編譯，**但沒有開視窗實際操作驗證**。
 
-### P2-3　純中文被誤判成英文：「ㄋㄧ」一聲（`su` ＋空白）
-- **證據**：Dcard「溫妮變阿姨了」→「溫su 卞阿姨了」；八卦「吳銓妮律師」→「無權su 律師」。`su` 在英文詞典裡，一聲音節剛好是打 `su` 再按空白。
-- **說明**：歷次發佈只用 PTT 量測（0 誤判），Dcard 與八卦以前沒有量過，所以很可能早就存在，不是這次才退化。
-- **建議**：對「兩個字母且同時是合法注音音節」的英文詞（`su`、`ji`、`cl`…），在前面已經是中文的情況下，空白結尾時優先當成注音；或者把這類短詞從自動判英文名單排除，只保留在候選清單。
+### P2-3　純中文被誤判成英文：「ㄋㄧ」一聲（`su` ＋空白）（已修正）
+- **證據（修正前）**：八卦「溫妮變阿姨了」→「溫su 卞阿姨了」；Dcard「吳銓妮律師」→「無權su 律師」。
+- **根因**：不是英文判斷邏輯的問題，而是詞典缺讀音。訓練詞典裡的「妮」只有 ㄋㄧˊ，ㄋㄧ 一聲**沒有任何字**，所以 `real_syllable("su ")` 不成立，再加上 `su` 是常見英文短詞，空白後就留成英文。測試集與專案自己的 `net_words.tsv`（妮姬 ㄋㄧ ㄐㄧ）都把「妮」讀成 ㄋㄧ，這也是臺灣常用的讀法。
+- **修正**：
+  - 新增 `crates/zhuin-core/data/extra_readings.tsv`（目前只有 `妮	ㄋㄧ`）和 `Engine::add_extra_readings()`，`load_model` / `load_model_bytes`（含 WASM）載入時把它加成**既有詞的另一個讀音**，權重等於該詞原有讀音的總和。它不像內建詞（`add_builtin_words`）那樣加詞彙加分或 rerank 保護，詞典裡沒有的詞會略過。
+  - `su` ＋空白於是和 `no`、`up`、`ai` 等「與真實一聲中文相撞的英文短詞」相同：組字顯示中文（妮），按 ↓ 可選英文「su」。所以把 `mixed_english.tsv` 中的 `su` 從 `en_short_auto` 移到 `en_cand`（該區的標題就是「Short English words colliding with real 1st-tone Chinese」）。
+  - 新增測試 `extra_reading_makes_short_keys_chinese`。
+- **驗證**：純中文誤判英文 PTT / Dcard / 八卦 **0 / 0 / 0**（原為 0 / 1 / 1）；混打 325/326 不變；英文前 5,000 詞自動保留 99.92%、含候選 100% 不變；論壇集 2.67 / 2.94 / 1.57 不變（八卦句 top1 80.05% → 80.10%）；免聲調 3.74 / 4.94 不變；回歸集不變；`cargo test` 174 passed。
+- **副作用**：打 ㄋㄧˊ 時「妮」在候選清單從第 3 名降到第 4 名（讀音機率被兩個讀音平分）。
 
 ### P3-1　`engine-check.ps1` 的「關閉 rerank」檢查過弱
 - 這項檢查是在空的組字狀態下讀 X-Ray，`neural_top` 本來就是空的，所以就算沒有 `session.rs` 的 `use_rerank` 修正，舊版 0.21.1 DLL 也會 PASS。建議先打 `w96j0 ` 產生候選，再關掉 rerank 檢查。
@@ -182,6 +187,9 @@
 | `crates/zhuin-core/examples/toneless_latency.rs` | 新增：免聲調逐鍵延遲基準（每次多開一項功能；`JOIN`、`RANDOM`、`CACHE=0`、`CHECK=1` 快取開關對照） |
 | `crates/zhuin-core/src/engine.rs` | P2-1 修正：`StreamBeamCache` 免聲調 beam 前綴重用（結果不變） |
 | `crates/zhuin-core/tests/toneless.rs` | 新增 `toneless_beam_cache_gives_identical_results` |
+| `crates/zhuin-core/data/extra_readings.tsv`、`src/engine.rs`、`src/lib.rs` | P2-3 修正：`add_extra_readings`（妮 ㄋㄧ） |
+| `data/regress/mixed_english.tsv` | `su` 由 `en_short_auto` 移至 `en_cand` |
+| `crates/zhuin-core/tests/audit_regressions.rs` | 新增 `extra_reading_makes_short_keys_chinese` |
 | `docs/REGRESSION_REPORT.md` | 本報告 |
 
 （工作區其他未提交的變更是前一次對話補的測試與腳本，已在本次驗證中全部執行並通過。）

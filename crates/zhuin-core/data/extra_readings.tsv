@@ -1,0 +1,5 @@
+# Readings of dictionary words the trained lexicon lacks (word<TAB>reading), mostly the readings
+# people in Taiwan type. Loaded by load_model as an extra reading of the existing word, as likely
+# as its other readings together (see Engine::add_extra_readings). Words not in the lexicon are skipped.
+# Original curated list for Zhuin, licensed under GPL-3.0-only (see LICENSE).
+妮	ㄋㄧ

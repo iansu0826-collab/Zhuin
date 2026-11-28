@@ -493,3 +493,26 @@ fn toneless_worst_case_ambiguity_stays_bounded() {
     s.handle_key(&mut e, Key::Enter, false);
     assert!(!s.take_commit().is_empty());
 }
+
+/// An extra reading of a known character (妮 ㄋㄧ, missing from the dictionary) makes its keys a
+/// real first-tone syllable: after Chinese, `su` + Space types the character instead of keeping
+/// "su" as English, and the English word is still offered in the candidate list.
+#[test]
+fn extra_reading_makes_short_keys_chinese() {
+    let mut e = engine();
+    let mut s = Session::new();
+    s.set_options(Options { mixed_english: true, ..Options::default() });
+    typ(&mut s, &mut e, "su3su ");
+    assert!(s.preedit().contains("su"), "without the reading `su ` stays English: {:?}", s.preedit());
+    s.reset();
+
+    assert_eq!(e.add_extra_readings("# comment\n你\tㄋㄧ\n你\tㄋㄧ\n不在詞典裡\tㄅㄨˋ ㄗㄞˋ ㄘˊ ㄉㄧㄢˇ ㄌㄧˇ\n你\tㄋㄧ ㄋㄧ\n"), 1);
+    assert_eq!(e.add_extra_readings("你\tㄋㄧ\n"), 0, "an existing reading is not added twice");
+    typ(&mut s, &mut e, "su3su ");
+    assert_eq!(s.preedit(), "你你");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你你");
+    // The original reading keeps working.
+    typ(&mut s, &mut e, "su3");
+    assert_eq!(s.preedit(), "你");
+}

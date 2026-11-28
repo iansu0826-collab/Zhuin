@@ -151,7 +151,6 @@ en_short_auto	go 	go
 en_short_auto	yo 	yo 
 en_short_auto	sup 	sup 
 en_short_auto	hk 	hk 
-en_short_auto	su 	su 
 
 # --- 4. Short English words colliding with real 1st-tone Chinese (offered in Down candidates) ---
 en_cand	i 	i
@@ -159,6 +158,7 @@ en_cand	no 	no
 en_cand	up 	up
 en_cand	ai 	ai
 en_cand	ui 	ui
+en_cand	su 	su
 en_cand	vm 	vm
 en_cand	dj 	dj
 en_cand	jp 	jp

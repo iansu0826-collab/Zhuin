@@ -1414,6 +1414,45 @@ impl Engine {
         added
     }
 
+    /// Add readings that the trained lexicon lacks for words it has (`word<TAB>reading` lines,
+    /// e.g. 妮 ㄋㄧ, which the dictionary only lists as ㄋㄧˊ). Each becomes another reading of the
+    /// existing word, as likely as its other readings together; unlike [`Engine::add_builtin_words`]
+    /// it gets no word bonus and no rerank protection. Returns the number of readings added.
+    pub fn add_extra_readings(&mut self, tsv: &str) -> usize {
+        let mut added = 0;
+        for line in tsv.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let Some((word, reading)) = t.split_once('\t') else { continue };
+            let reading = crate::bopomofo::parse_reading(reading.trim());
+            if reading.is_empty() || reading.len() != word.chars().count() {
+                continue;
+            }
+            let Some(id) = self.lex.exact_word_id(word).filter(|&id| id > UNK && self.lex.has_entries(id)) else {
+                continue;
+            };
+            if self.lex.find_entry(id, &reading).is_some() {
+                continue;
+            }
+            let total = self.lex.word_totals().get(id as usize).copied().unwrap_or(0.0);
+            self.lex.add(word, reading.clone(), if total > 0.0 { total } else { 1.0 });
+            for s in &reading {
+                let t = s.toneless();
+                self.valid_syl.insert(t.raw());
+                self.prefix_syl.insert(Syllable::from_parts(t.initial(), 0, 0, 0).raw());
+                self.prefix_syl.insert(Syllable::from_parts(t.initial(), t.medial(), 0, 0).raw());
+            }
+            added += 1;
+        }
+        if added > 0 {
+            self.lex.finalize();
+            self.bump_gen();
+        }
+        added
+    }
+
     /// Score adjustment for lexicon entry `eid` as a user entry: the bonus, and its reading
     /// probability replaced by 0 (a reading the user chose is not a rare reading).
     fn user_adjust(&self, eid: u32, lp_reading: f64) -> f64 {
