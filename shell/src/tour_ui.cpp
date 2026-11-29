@@ -92,40 +92,6 @@ CandidateList SampleList(const ZhuinSettings& s) {
   return l;
 }
 
-bool IsCjk(wchar_t c) { return (c >= 0x4E00 && c <= 0x9FFF) || (c >= 0x3400 && c <= 0x4DBF); }
-bool IsBopomofo(wchar_t c) { return c >= 0x3105 && c <= 0x312F; }
-
-int CountCjk(const std::wstring& s) {
-  int n = 0;
-  for (wchar_t c : s)
-    if (IsCjk(c)) ++n;
-  return n;
-}
-
-bool HasPunctOrSymbol(const std::wstring& s) {
-  static const wchar_t kPunct[] =
-      L"，。、；：「」『』（）【】《》〈〉—？！…　()[]{}\"Ωαβ±×÷°→★☆♪✓";
-  for (wchar_t c : s) {
-    if (wcschr(kPunct, c)) return true;
-    if (c >= 0xFF01 && c <= 0xFF5E) return true;  // full-width ASCII
-  }
-  return false;
-}
-
-bool HasMixedOrNumberOrEmoji(const std::wstring& s) {
-  bool ascii = false, cjk = false;
-  for (wchar_t c : s) {
-    if (IsCjk(c)) cjk = true;
-    else if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9')) ascii = true;
-    else if (c >= 0xD800 && c <= 0xDBFF) return true;  // surrogate pair (emoji)
-  }
-  if (ascii && cjk) return true;
-  if (ascii && s.size() >= 3) return true;
-  // Chinese numerals from number conversion (e.g. 二千零二十五, 貳仟...)
-  if (s.find_first_of(L"零一二三四五六七八九十百千萬壹貳參肆伍陸柒捌玖拾佰仟") != std::wstring::npos && CountCjk(s) >= 2)
-    return true;
-  return false;
-}
 }  // namespace
 
 struct TourUI::Palette {
@@ -178,6 +144,8 @@ bool TourUI::Init() {
   if (!CreateFormats()) return false;
   BuildSteps();
   completed_.assign(steps_.size(), false);
+  textGoal_.assign(steps_.size(), false);
+  keyGoal_.assign(steps_.size(), false);
   Layout();
   return true;
 }
@@ -268,7 +236,8 @@ void TourUI::SetStep(int step) {
   hoverSwatch_ = -1;
   choiceItem_ = -1;
   practiceText_.clear();
-  if (step == 5 || step == 6) MarkCompleted(step);  // preview & summary steps count once viewed
+  textViaFill_ = false;
+  if (!steps_[step].hasPractice) MarkCompleted(step);  // preview & summary steps count once viewed  // preview & summary steps count once viewed
   Layout();
 }
 
@@ -288,6 +257,9 @@ void TourUI::SetPracticeFocused(bool focused) { practiceFocused_ = focused; }
 
 void TourUI::MarkCompleted(int step) {
   if (step < 0 || step >= static_cast<int>(completed_.size())) return;
+  // Practice steps are earned only by doing the step's task (typed text + key combination);
+  // flipping a setting or switching the IME on is not enough.
+  if (steps_[step].hasPractice && !(textGoal_[step] && keyGoal_[step])) return;
   if (!completed_[step]) {
     completed_[step] = true;
     if (AnimationsOn()) {
@@ -295,6 +267,31 @@ void TourUI::MarkCompleted(int step) {
       badgeStart_ = NowMs();
     }
   }
+}
+
+void TourUI::CheckGoals() {
+  if (textGoal_[step_] && keyGoal_[step_]) MarkCompleted(step_);
+}
+
+bool TourUI::CanAdvance() const {
+  if (step_ < 0 || step_ >= StepCount()) return false;
+  return !steps_[step_].hasPractice || completed_[step_];
+}
+
+int TourUI::MaxReachableStep() const {
+  // Steps can be revisited freely, but never jumped past a practice step that is not done yet.
+  for (int i = 0; i < StepCount(); ++i)
+    if (steps_[i].hasPractice && !completed_[i]) return i;
+  return StepCount() - 1;
+}
+
+bool TourUI::OnCombo(Combo c) {
+  if (c == Combo::None || step_ < 0 || step_ >= StepCount() || keyGoal_[step_]) return false;
+  const auto& want = steps_[step_].goalCombos;
+  if (std::find(want.begin(), want.end(), c) == want.end()) return false;
+  keyGoal_[step_] = true;
+  CheckGoals();
+  return true;
 }
 
 int TourUI::CompletedCount() const {
@@ -306,26 +303,25 @@ int TourUI::CompletedCount() const {
 
 void TourUI::OnPracticeTextChanged(const std::wstring& text) {
   practiceText_ = text;
-  if (text.empty()) return;
-  switch (step_) {
-    case 0:
-      if (CountCjk(text) >= 1 || text.size() >= 2) MarkCompleted(0);
-      break;
-    case 1:
-      // Typed a sentence or modified the reconvert sample
-      if (CountCjk(text) >= 2 && text != steps_[1].practiceSample) MarkCompleted(1);
-      break;
-    case 2:
-      if (HasMixedOrNumberOrEmoji(text) || CountCjk(text) >= 2) MarkCompleted(2);
-      break;
-    case 3:
-      if (HasPunctOrSymbol(text)) MarkCompleted(3);
-      break;
-    case 4:
-      if (CountCjk(text) >= 2 || std::any_of(text.begin(), text.end(), IsBopomofo)) MarkCompleted(4);
-      break;
-    default:
-      break;
+  if (step_ < 0 || step_ >= StepCount()) return;
+  const StepDef& st = steps_[step_];
+  if (textViaFill_) {
+    // The sample put in by the fill button does not count; once the user edits it away, typing counts again.
+    if (!st.practiceSample.empty() && text.find(st.practiceSample) != std::wstring::npos) return;
+    textViaFill_ = false;
+  }
+  if (textGoal_[step_] || text.empty()) return;
+  std::wstring hay = text;
+  if (st.goalIgnoreCase)
+    for (wchar_t& ch : hay) ch = static_cast<wchar_t>(std::towlower(ch));
+  for (std::wstring needle : st.goalTexts) {
+    if (st.goalIgnoreCase)
+      for (wchar_t& ch : needle) ch = static_cast<wchar_t>(std::towlower(ch));
+    if (!needle.empty() && hay.find(needle) != std::wstring::npos) {
+      textGoal_[step_] = true;
+      CheckGoals();
+      return;
+    }
   }
 }
 
@@ -605,8 +601,12 @@ void TourUI::BuildSteps() {
     st.heroTitle = L"歡迎使用 Zhuin 注音輸入法";
     st.heroDesc = L"只需幾分鐘實際體驗核心功能並決定常用開關，所有變更立即生效；想直接開始打字也能隨時按「略過」。";
     st.hasPractice = true;
-    st.practicePrompt = L"先切換到「注音 (Zhuin)」，並在下方點一下試著打幾個字，或單按 Shift 體驗中英切換：";
-    st.practicePlaceholder = L"點這裡試打「你好」（su3cl3）或單按 Shift 切換英文…";
+    st.practicePrompt = L"按 Win+空白 切換到「注音 (Zhuin)」，在下方打出「你好」（su3cl3），再單按一次 Shift 體驗中英切換；兩項都完成才能進入下一步：";
+    st.practicePlaceholder = L"點這裡打出「你好」（su3cl3），再單按 Shift…";
+    st.goalTexts = {L"你好"};
+    st.goalTextLabel = L"打出「你好」";
+    st.goalCombos = {Combo::ShiftTap, Combo::WinSpace};
+    st.goalKeyLabel = L"單按 Shift 或按 Win+空白";
     st.practiceHint = L"練習框已設為私密欄位，在這裡試打不會影響你日後的學習紀錄。";
     st.shortcuts = {
         {{L"Win", L"空白"}, L"+", L"切換到 Zhuin"},
@@ -630,7 +630,11 @@ void TourUI::BuildSteps() {
     st.heroTitle = L"連續打一整句，打錯隨時回頭改";
     st.heroDesc = L"不必逐字選字：用大千鍵盤一口氣打完一整句，三連語言模型＋精簡神經網路自動依最多 64 字前文選對字。";
     st.hasPractice = true;
-    st.practicePrompt = L"試打「今天天氣很好」（rup wu0 wu0 fu4cp3cl3），用 ← → ↓ 改字；或點右下「填入測試句」按 Ctrl+Alt+R 叫回重選：";
+    st.practicePrompt = L"在下方打出整句「今天天氣很好」（rup wu0 wu0 fu4cp3cl3），可用 ← → ↓ 改字；送出後把游標放在句中按 Ctrl+Alt+R 叫回重新選字：";
+    st.goalTexts = {L"今天天氣很好"};
+    st.goalTextLabel = L"打出「今天天氣很好」";
+    st.goalCombos = {Combo::CtrlAltR};
+    st.goalKeyLabel = L"按 Ctrl+Alt+R 重新轉換";
     st.practicePlaceholder = L"試打一整句，例如：今天天氣很好（聲調：3ˇ 4ˋ 6ˊ 7˙ 一聲空白）";
     st.practiceSample = L"今天天氣很好";
     st.practiceSampleLabel = L"填入重新轉換測試句";
@@ -662,7 +666,12 @@ void TourUI::BuildSteps() {
     st.heroTitle = L"不用切模式，中英、數字與 Emoji 一次打";
     st.heroDesc = L"中文模式下可直接打英文與數字，數字還能一鍵轉大寫國字；開啟聯想詞後，送出字詞自動預測下一個詞。";
     st.hasPractice = true;
-    st.practicePrompt = L"試打「我想買iPhone」或「2025」後按 ↓ 看中文大寫；打「謝謝」按 ↓ 看 Emoji，開聯想詞後按 Shift+數字續打：";
+    st.practicePrompt = L"不切模式直接打出「我想買iPhone」，再打「2025」按 ↓ 看中文大寫數字（打「謝謝」按 ↓ 可看 Emoji）：";
+    st.goalTexts = {L"iPhone"};
+    st.goalIgnoreCase = true;
+    st.goalTextLabel = L"打出「iPhone」";
+    st.goalCombos = {Combo::Down};
+    st.goalKeyLabel = L"組字時按 ↓ 開候選";
     st.practicePlaceholder = L"試打：iPhone、release對吧、2025（再按 ↓）、謝謝…";
     st.practiceHint = L"so、go、up 等剛好是合法注音的短英文按 ↓ 可選；開啟下方「聯想詞」後，送出中文就會跳出下一詞預測。";
     st.shortcuts = {
@@ -692,7 +701,11 @@ void TourUI::BuildSteps() {
     st.heroTitle = L"順手的中文標點、自動括號與符號表";
     st.heroDesc = L"支援華碩風格 Ctrl 快速標點、左括號自動配對並於送出後自動跳出右括號，還有內建工程符號與希臘字母表。";
     st.hasPractice = true;
-    st.practicePrompt = L"試按 Ctrl+,（，）、Ctrl+[（括號清單）、直接打 ( 並輸入字後按 Enter 看游標自動跳出，或按 ` 打開符號選單：";
+    st.practicePrompt = L"按 Ctrl+, 打出全形逗號「，」；也可以試 Ctrl+[（括號清單）、直接打 ( 體驗括號配對，或按 ` 打開符號選單：";
+    st.goalTexts = {L"，"};
+    st.goalTextLabel = L"打出全形逗號「，」";
+    st.goalCombos = {Combo::CtrlComma};
+    st.goalKeyLabel = L"按 Ctrl+,";
     st.practicePlaceholder = L"試試：Ctrl+,  Ctrl+.  Ctrl+[  (括號配對)  或按 ` 鍵開符號選單…";
     st.practiceHint = L"中文模式預設「半形空白＋全形 Ctrl 標點」，打程式與日常中文兩相宜；Shift+空白 可隨時切換全／半形。";
     st.shortcuts = {
@@ -724,7 +737,11 @@ void TourUI::BuildSteps() {
     st.heroTitle = L"依你的發音習慣與用字偏好微調";
     st.heroDesc = L"決定「台／臺」、簡繁與模糊音；選過的字詞會自動記住，候選字按右鍵也能一鍵加入自訂詞彙或清除單詞紀錄。";
     st.hasPractice = true;
-    st.practicePrompt = L"試打「台灣」感受台／臺切換，或開啟下方模糊音後試打 ㄒㄧㄥ ㄨㄣˊ（新聞）；按 ↓ 後在候選字上按右鍵可看快捷選單：";
+    st.practicePrompt = L"打出「台灣」（w96j0）感受台／臺設定，組字時按 ↓ 打開候選清單，在候選字上按右鍵可看快捷選單；開啟下方模糊音後也可試打 ㄒㄧㄥ ㄨㄣˊ（新聞）：";
+    st.goalTexts = {L"台灣", L"臺灣"};
+    st.goalTextLabel = L"打出「台灣」";
+    st.goalCombos = {Combo::Down};
+    st.goalKeyLabel = L"組字時按 ↓ 開候選";
     st.practicePlaceholder = L"試打：台灣、台北，或開啟 ㄣ／ㄥ 後打 ㄒㄧㄥ ㄨㄣˊ…";
     st.practiceHint = L"若開啟「選取組字區的字加入自訂詞彙」，打字未送出前按 Shift+←→ 框選再按 Enter 即可直接建詞。";
     st.shortcuts = {
@@ -805,6 +822,8 @@ void TourUI::BuildSteps() {
     steps_.push_back(std::move(st));
   }
 }
+
+float TourUI::GoalChipWidth(const std::wstring& label) const { return Measure(L"✓ " + label, smallBoldFmt_) + 24.0f; }
 
 float TourUI::Measure(const std::wstring& s, IDWriteTextFormat* fmt) const {
   IDWriteTextLayout* layout = nullptr;
@@ -896,6 +915,13 @@ void TourUI::Layout() {
     py += 30.0f;
     // Prompt text
     py += MeasureWrapped(st.practicePrompt, wrapFmt_, colW - 36.0f) + 10.0f;
+    // Goal chips (text goal + key goal); wrap to two rows when the column is narrow
+    goalsTop_ = py;
+    if (!st.goalTexts.empty() || !st.goalCombos.empty()) {
+      const float chipH = 26.0f * ts_;
+      const bool twoRows = GoalChipWidth(st.goalTextLabel) + 8.0f + GoalChipWidth(st.goalKeyLabel) > colW - 36.0f;
+      py += (twoRows ? chipH * 2 + 6.0f : chipH) + 10.0f;
+    }
     // Keycap shortcuts row
     if (!st.shortcuts.empty()) {
       float kx = left + 18.0f;
@@ -1267,7 +1293,9 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
       centered(imeActive_ ? L"已啟用 Zhuin" : L"立即切換到 Zhuin", smallBoldFmt_, switchImeBtn_,
                imeActive_ ? p.sub : p.onAccent);
     } else {
-      const std::wstring statusStr = done ? L"✓ 已完成體驗" : L"點下方輸入框試打（可隨時略過）";
+      const int met = (textGoal_[step_] ? 1 : 0) + (keyGoal_[step_] ? 1 : 0);
+      const std::wstring statusStr =
+          done ? L"✓ 已完成體驗" : L"完成 " + std::to_wstring(met) + L" / 2 項任務即可繼續";
       const float stW = Measure(statusStr, smallBoldFmt_) + 22.0f;
       const Rect stPill = {pr - stW, py, pr, py + 24.0f};
       fillRound(stPill, 12.0f, done ? p.successBg : p.control, done ? 1.0f : p.controlA);
@@ -1279,6 +1307,34 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
     const float promptH = MeasureWrapped(st.practicePrompt, wrapFmt_, pr - px);
     text(st.practicePrompt, wrapFmt_, {px, py, pr, py + promptH + 4.0f}, p.text);
     py += promptH + 10.0f;
+
+    // Goal chips: what must be typed and pressed before "Next" unlocks
+    if (!st.goalTexts.empty() || !st.goalCombos.empty()) {
+      const float chipH = 26.0f * ts_;
+      float cx = px;
+      const struct {
+        const std::wstring& label;
+        bool met;
+      } chips[] = {{st.goalTextLabel, textGoal_[step_]}, {st.goalKeyLabel, keyGoal_[step_]}};
+      for (const auto& c : chips) {
+        const float cw = GoalChipWidth(c.label);
+        if (cx > px && cx + cw > pr) {
+          cx = px;
+          py += chipH + 6.0f;
+        }
+        const Rect chip = {cx, py, cx + cw, py + chipH};
+        if (c.met) {
+          fillRound(chip, chipH / 2.0f, p.successBg);
+          centered(L"✓ " + c.label, smallBoldFmt_, chip, p.success);
+        } else {
+          fillRound(chip, chipH / 2.0f, p.control, p.controlA);
+          strokeRound(chip, chipH / 2.0f, p.accent, 0.55f);
+          centered(L"○ " + c.label, smallBoldFmt_, chip, p.text);
+        }
+        cx += cw + 8.0f;
+      }
+      py += chipH + 10.0f;
+    }
 
     // Keycaps row
     if (!st.shortcuts.empty()) {
@@ -1575,10 +1631,18 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
     }
   }
   {
-    const bool hot = hoverControl_ == 3;
-    fillRound(nextBtn_, 6.0f, p.accent);
-    if (hot) fillRound(nextBtn_, 6.0f, p.onAccent, 0.14f);
-    centered(isLast ? L"完成並開始使用" : L"下一步 →", bodyBoldFmt_, nextBtn_, p.onAccent);
+    const bool can = CanAdvance();
+    const bool hot = hoverControl_ == 3 && can;
+    if (can) {
+      fillRound(nextBtn_, 6.0f, p.accent);
+      if (hot) fillRound(nextBtn_, 6.0f, p.onAccent, 0.14f);
+      centered(isLast ? L"完成並開始使用" : L"下一步 →", bodyBoldFmt_, nextBtn_, p.onAccent);
+    } else {
+      // Locked until the step's tasks are done (Skip stays available)
+      fillRound(nextBtn_, 6.0f, p.control, p.controlA);
+      strokeRound(nextBtn_, 6.0f, p.controlBorder, p.controlBorderA);
+      centered(isLast ? L"完成並開始使用" : L"下一步 →", bodyBoldFmt_, nextBtn_, p.sub, 0.6f);
+    }
   }
 
   brush->Release();
@@ -1740,16 +1804,20 @@ TourUI::Action TourUI::Click(float x, float y) {
   }
   if (hoverControl_ == 2) return step_ == StepCount() - 1 ? Action::OpenSettings : Action::Skip;
   if (hoverControl_ == 3) {
+    if (!CanAdvance()) return Action::FocusPractice;  // locked: send the user back to the task
     if (step_ == StepCount() - 1) return Action::Finish;
     SetStep(step_ + 1);
     return Action::None;
   }
-  if (hoverControl_ == 5) return Action::ResetPractice;
+  if (hoverControl_ == 5) {
+    textViaFill_ = true;
+    return Action::ResetPractice;
+  }
   if (hoverControl_ == 6) return Action::ClearPractice;
   if (hoverControl_ == 7) return Action::SwitchToZhuin;
 
   if (hoverRail_ >= 0) {
-    if (hoverRail_ != step_) SetStep(hoverRail_);
+    if (hoverRail_ != step_ && hoverRail_ <= MaxReachableStep()) SetStep(hoverRail_);
     return Action::None;
   }
 
@@ -1774,7 +1842,7 @@ TourUI::Action TourUI::Key(WPARAM vk, bool /*shift*/) {
     SetStep(step_ - 1);
     return Action::None;
   }
-  if (vk == VK_RIGHT && (GetKeyState(VK_MENU) < 0) && step_ + 1 < StepCount()) {
+  if (vk == VK_RIGHT && (GetKeyState(VK_MENU) < 0) && step_ + 1 < StepCount() && CanAdvance()) {
     SetStep(step_ + 1);
     return Action::None;
   }

@@ -32,6 +32,9 @@ class TourUI {
     OpenSettings,   // close tour and open the full settings window
   };
 
+  // Key combinations a practice step can ask for (reported by the settings program's keyboard hook).
+  enum class Combo { None, ShiftTap, WinSpace, CtrlAltR, Down, CtrlComma };
+
   struct Rect {
     float left = 0, top = 0, right = 0, bottom = 0;
     bool Contains(float x, float y) const { return x >= left && x < right && y >= top && y < bottom; }
@@ -63,6 +66,10 @@ class TourUI {
   void SetPracticeFocused(bool focused);
   // Called whenever the RichEdit practice box text changes.
   void OnPracticeTextChanged(const std::wstring& text);
+  // A key combination was pressed while the tour was in front; true if it fulfilled a step goal.
+  bool OnCombo(Combo c);
+  // A practice step is gated: Next only works once its text and key goals are both met.
+  bool CanAdvance() const;
   // Initial/reset text to put in the RichEdit when entering or resetting the current step.
   std::wstring PracticeResetText() const;
   std::wstring PracticePlaceholder() const;
@@ -131,6 +138,12 @@ class TourUI {
     std::wstring practiceSampleLabel;  // label for the sample fill button
     std::wstring practiceHint;         // subtle helper tip under practice box
     std::vector<ShortcutTip> shortcuts;
+    // Goals that unlock "Next" on a practice step: type one of goalTexts and press goalCombo(s).
+    std::vector<std::wstring> goalTexts;
+    bool goalIgnoreCase = false;
+    std::wstring goalTextLabel;
+    std::vector<Combo> goalCombos;
+    std::wstring goalKeyLabel;
     std::vector<Item> items;
   };
 
@@ -159,11 +172,16 @@ class TourUI {
   bool SliderAt(int index, float x);
   Action ActivateItem(int index);
   void MarkCompleted(int step);
+  void CheckGoals();
   int CompletedCount() const;
+  int MaxReachableStep() const;
+  float GoalChipWidth(const std::wstring& label) const;
 
   ZhuinSettings s_;
   std::vector<StepDef> steps_;
   std::vector<bool> completed_;
+  std::vector<bool> textGoal_, keyGoal_;
+  bool textViaFill_ = false;  // practice box holds the sample filled by the button, not typed text
   int step_ = 0;
   float w_ = 1020, h_ = 700, scroll_ = 0;
   float ts_ = 1.0f;
@@ -182,6 +200,7 @@ class TourUI {
 
   // Layout geometry (DIPs)
   float railW_ = 252, railTop_ = 104, railItemH_ = 56, footerH_ = 66;
+  float goalsTop_ = 0;
   Rect heroRect_, practiceCard_, practiceBox_, practiceBtn1_, practiceBtn2_, switchImeBtn_, previewCard_;
   Rect skipRailBtn_, prevBtn_, skipFooterBtn_, nextBtn_;
   float contentEnd_ = 0;

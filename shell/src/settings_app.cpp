@@ -1142,6 +1142,16 @@ void Resize(HWND hwnd) {
   Redraw(hwnd);
 }
 
+// Mica extends the frame over the whole client area, so DWM treats GDI-drawn child controls as
+// transparent glass (dark text on the light backdrop disappears). Giving an edit control its own
+// opaque layered surface keeps its text and cue banner visible (child layered windows need the
+// Windows 8+ compatibility entry in zhuin_settings.manifest).
+void MakeOpaqueChild(HWND child) {
+  if (!child) return;
+  SetWindowLongPtrW(child, GWL_EXSTYLE, GetWindowLongPtrW(child, GWL_EXSTYLE) | WS_EX_LAYERED);
+  SetLayeredWindowAttributes(child, 0, 255, LWA_ALPHA);
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
   switch (msg) {
     case WM_CREATE: {
@@ -1151,6 +1161,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       for (HWND* e : {&g_editWord, &g_editReading, &g_editSearch}) {
         *e = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, hwnd, nullptr,
                              g_hInst, nullptr);
+        MakeOpaqueChild(*e);
       }
       SendMessageW(g_editWord, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"詞，例如：班詞"));
       SendMessageW(g_editReading, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"注音（可省略），例如：ㄅㄢ ㄘˊ 或 1j0 h6"));
@@ -1325,6 +1336,45 @@ float g_tourStyledSize = 0.0f;
 RECT g_tourEditRect = {};
 constexpr UINT_PTR kTourAnimTimer = 11;
 constexpr UINT_PTR kTourImeTimer = 12;
+constexpr UINT kTourComboMsg = WM_APP + 41;  // wParam = TourUI::Combo, posted by the keyboard hook
+HWND g_tourHwnd = nullptr;
+HHOOK g_tourKbHook = nullptr;
+bool g_tourShiftAlone = false;
+
+// Low-level keyboard hook (tour window only, in this process): sees the key combinations a practice
+// step asks for even when Zhuin's TSF key handling eats them before they reach the RichEdit.
+LRESULT CALLBACK TourKeyboardHook(int code, WPARAM wp, LPARAM lp) {
+  if (code == HC_ACTION && g_tourHwnd && GetForegroundWindow() == g_tourHwnd) {
+    const auto* k = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lp);
+    const bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
+    const bool up = wp == WM_KEYUP || wp == WM_SYSKEYUP;
+    const DWORD vk = k->vkCode;
+    const bool isShift = vk == VK_SHIFT || vk == VK_LSHIFT || vk == VK_RSHIFT;
+    auto held = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+    using C = TourUI::Combo;
+    C combo = C::None;
+    if (isShift) {
+      // First press (not auto-repeat) with no other modifier starts a lone-Shift tap.
+      if (down && !held(VK_SHIFT) && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_LWIN) && !held(VK_RWIN))
+        g_tourShiftAlone = true;
+      if (up && g_tourShiftAlone) {
+        combo = C::ShiftTap;
+        g_tourShiftAlone = false;
+      }
+    } else if (down) {
+      g_tourShiftAlone = false;
+      const bool ctrl = held(VK_CONTROL), alt = held(VK_MENU), win = held(VK_LWIN) || held(VK_RWIN);
+      if (vk == VK_SPACE && win) combo = C::WinSpace;
+      else if (vk == 'R' && ctrl && alt) combo = C::CtrlAltR;
+      else if (vk == VK_OEM_COMMA && ctrl && !alt) combo = C::CtrlComma;
+      else if (vk == VK_DOWN && !ctrl && !alt) combo = C::Down;
+      // Typing-related combos only count inside the practice box.
+      if (combo != C::None && combo != C::WinSpace && GetFocus() != g_tourEdit) combo = C::None;
+    }
+    if (combo != C::None) PostMessageW(g_tourHwnd, kTourComboMsg, static_cast<WPARAM>(combo), 0);
+  }
+  return CallNextHookEx(g_tourKbHook, code, wp, lp);
+}
 
 float TourDip(int px) { return px * 96.0f / static_cast<float>(g_tourDpi); }
 int TourPx(float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(g_tourDpi) / 96.0f)); }
@@ -1605,6 +1655,7 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
           constexpr WPARAM kSesUseCtf = 0x00010000;  // SES_USECTF
           SendMessageW(g_tourEdit, EM_SETEDITSTYLE, kSesUseCtf, static_cast<LPARAM>(kSesUseCtf));
         }
+        MakeOpaqueChild(g_tourEdit);  // keep typed text visible over the Mica backdrop
         SendMessageW(g_tourEdit, EM_SETEVENTMASK, 0, ENM_CHANGE);
         SendMessageW(g_tourEdit, EM_LIMITTEXT, 240, 0);
         MarkWindowPrivate(g_tourEdit);
@@ -1613,6 +1664,12 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       TourApplyAppearance(hwnd);
       g_tour->SetImeActive(IsZhuinActive());
       SetTimer(hwnd, kTourImeTimer, 350, nullptr);
+      g_tourHwnd = hwnd;
+      g_tourKbHook = SetWindowsHookExW(WH_KEYBOARD_LL, TourKeyboardHook, g_hInst, 0);
+      return 0;
+    }
+    case kTourComboMsg: {
+      if (g_tour->OnCombo(static_cast<TourUI::Combo>(wp))) TourRedraw(hwnd);
       return 0;
     }
     case WM_CTLCOLOREDIT: {
@@ -1749,6 +1806,9 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       }
       break;
     case WM_DESTROY:
+      if (g_tourKbHook) UnhookWindowsHookEx(g_tourKbHook);
+      g_tourKbHook = nullptr;
+      g_tourHwnd = nullptr;
       KillTimer(hwnd, kTourAnimTimer);
       KillTimer(hwnd, kTourImeTimer);
       PostQuitMessage(0);

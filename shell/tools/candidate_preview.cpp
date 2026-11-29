@@ -282,6 +282,8 @@ int wmain(int argc, wchar_t** argv) {
       tour.SetStep(st);
       if (theme == 2 && st == 0) tour.Wheel(-240);  // scroll to show all 3 cards + default button
       if (st == 1) tour.OnPracticeTextChanged(L"今天天氣很好，出門散步");
+      if (st == 1) tour.OnCombo(TourUI::Combo::CtrlAltR);  // both goals met: Next unlocked
+      if (st == 2) tour.OnPracticeTextChanged(L"我想買iPhone");  // text goal only: Next stays locked
       std::wstring path = dir + L"\\tour-" + std::to_wstring(st) + (theme == 1 ? L"-light.png" : L"-dark.png");
       bool ok = UiPng(path, tour, 1020, 700);
       wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
