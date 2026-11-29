@@ -367,13 +367,13 @@ struct XRayWndState {
     SendMessageW(hChkToneless, BM_SETCHECK, id == kIdBtnToneless ? BST_CHECKED : BST_UNCHECKED, 0);
     if (id == kIdBtnFlip) {
       SetWindowTextW(hCtx, L"這家餐廳的裝潢很漂亮，可是門口寫著");
-      SetWindowTextW(hKeys, L"5/4a/61j4y.3");
+      SetWindowTextW(hKeys, L"y04wu/6u/6u,4");
     } else if (id == kIdBtnToneless) {
       SetWindowTextW(hCtx, L"");
       SetWindowTextW(hKeys, L"rupwu0wu0fucpcl");
     } else if (id == kIdBtnMixed) {
       SetWindowTextW(hCtx, L"");
-      SetWindowTextW(hKeys, L"ji3v;3a93iphone2jo4187");
+      SetWindowTextW(hKeys, L"ji3vu;3a93iphone2jo4187");
     } else if (id == kIdBtnTypo) {
       SetWindowTextW(hCtx, L"");
       SetWindowTextW(hKeys, L"suu3cll3jji372kqq/6uu.3");

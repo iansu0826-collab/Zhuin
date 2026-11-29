@@ -599,7 +599,7 @@ document.querySelectorAll("[data-demo]").forEach(btn => {
     if (kind === "flip") {
       document.getElementById("ctxInput").value = "這家餐廳的裝潢很漂亮，可是門口寫著";
       syncOptions();
-      await playKeys("5/4a/61j4y.3"); // 正門不走 (常被純 n-gram 誤判為正門步走)
+      await playKeys("y04wu/6u/6u,4"); // 暫停營業（純 n-gram 誤判為「贊廷營業」，ZLM1 參考前文翻盤）
     } else if (kind === "toneless") {
       document.getElementById("ctxInput").value = "";
       syncOptions();
@@ -607,7 +607,7 @@ document.querySelectorAll("[data-demo]").forEach(btn => {
     } else if (kind === "mixed") {
       document.getElementById("ctxInput").value = "";
       syncOptions();
-      await playKeys("ji3v;3a93iphone2jo4187"); // 我想買iphone對吧
+      await playKeys("ji3vu;3a93iphone2jo4187"); // 我想買iphone對吧
     } else if (kind === "typo") {
       document.getElementById("ctxInput").value = "";
       syncOptions();
