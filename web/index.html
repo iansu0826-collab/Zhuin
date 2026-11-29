@@ -597,9 +597,9 @@ document.querySelectorAll("[data-demo]").forEach(btn => {
     document.getElementById("optMixed").checked = (kind !== "toneless");
     document.getElementById("optTypo").checked = true;
     if (kind === "flip") {
-      document.getElementById("ctxInput").value = "這家餐廳的裝潢很漂亮，可是門口寫著";
+      document.getElementById("ctxInput").value = "總統擁有很大的";
       syncOptions();
-      await playKeys("y04wu/6u/6u,4"); // 暫停營業（純 n-gram 誤判為「贊廷營業」，ZLM1 參考前文翻盤）
+      await playKeys("fm06xu4"); // 權力（網頁精簡模型的純 n-gram 選「權利」，ZLM1 參考前文翻盤；桌面版用「暫停營業」範例）
     } else if (kind === "toneless") {
       document.getElementById("ctxInput").value = "";
       syncOptions();
