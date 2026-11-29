@@ -1166,7 +1166,17 @@ impl Session {
     ///    Chinese characters (e.g. toneless `sucl` / `rupwu0wu0fucpcl`) and all characters are
     ///    valid Dachen keys (not a plain known English word), decodes via the symbol-level lattice.
     fn reconvert_ascii_keys(&mut self, eng: &mut Engine, text: &str) -> bool {
-        let trimmed = text.trim_start_matches(' ');
+        // Keys typed in full-width English mode (`ｓｕ３ｃｌ３`, ideographic space) are the same keys.
+        let normalized: String = text
+            .chars()
+            .map(|c| match c as u32 {
+                0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+                0x3000 => ' ',
+                _ => c,
+            })
+            .collect();
+        let normalized = undo_auto_capitalization(eng, &normalized);
+        let trimmed = normalized.trim_start_matches(' ');
         let chars: Vec<char> = trimmed.chars().collect();
         if chars.is_empty() || chars.len() > 120 {
             return false;
@@ -5170,4 +5180,34 @@ impl Session {
         let cursor_u16 = before.encode_utf16().count() + pend.encode_utf16().count();
         View { text: format!("{before}{pend}{after}"), cursor_u16, runs, stream_runs, units, char_stops }
     }
+}
+
+/// Undo Word-style "capitalize the first letter of each sentence" on keys typed in the wrong
+/// mode: `Su3cl3` was really `su3cl3`. Only a word at the start of the text or after `.`/`!`/`?`
+/// and a space is touched, only when its first letter is its only capital, and never when the
+/// word is a known English word (`Apple`, `Hello` stay as typed).
+fn undo_auto_capitalization(eng: &Engine, text: &str) -> String {
+    let mut chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let mut sentence_start = true;
+    while i < chars.len() {
+        if chars[i] == ' ' {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j < chars.len() && chars[j] != ' ' {
+            j += 1;
+        }
+        if sentence_start && chars[i].is_ascii_uppercase() && !chars[i + 1..j].iter().any(|c| c.is_ascii_uppercase()) {
+            let word: String = chars[i..j].iter().collect();
+            let english = word.chars().all(|c| c.is_ascii_alphabetic()) && eng.is_known_english(&word.to_ascii_lowercase());
+            if !english && j - i > 1 {
+                chars[i] = chars[i].to_ascii_lowercase();
+            }
+        }
+        sentence_start = j < chars.len() && j > i && matches!(chars[j - 1], '.' | '!' | '?');
+        i = j;
+    }
+    chars.into_iter().collect()
 }

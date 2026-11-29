@@ -911,14 +911,16 @@ bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
 
 namespace {
 bool IsHan(wchar_t c) { return (c >= 0x3400 && c <= 0x9FFF) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xD800 && c <= 0xDFFF); }
-bool IsRescuableAscii(wchar_t c) { return c >= 0x20 && c <= 0x7E; }
+// Printable ASCII keys, or the same keys typed in full-width English mode (ｓｕ３ｃｌ３, U+3000 space).
+bool IsRescuableAscii(wchar_t c) { return (c >= 0x20 && c <= 0x7E) || (c >= 0xFF01 && c <= 0xFF5E) || c == 0x3000; }
+bool IsKeySpace(wchar_t c) { return c == L' ' || c == 0x3000; }
 }  // namespace
 
 bool TextService::StartReconversion(ITfContext* ctx) {
   if (field_ == Field::Secure || !engine_.Ensure()) return false;
   // First read what to reconvert without mutating document selection: the selection (at most 32
   // Chinese characters or 120 ASCII keys), or else the run of Chinese characters (up to 8)
-  // or printable ASCII keys (up to 120) right before the caret.
+  // or printable ASCII / full-width ASCII keys (up to 120) right before the caret.
   std::wstring text;
   bool scannedBackward = false;
   auto* readSession = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
@@ -957,10 +959,10 @@ bool TextService::StartReconversion(ITfContext* ctx) {
         } else if (IsRescuableAscii(buf[n - 1])) {
           ULONG k = n;
           while (k > 0 && IsRescuableAscii(buf[k - 1])) {
-            if (buf[k - 1] == L' ' && k >= 2 && buf[k - 2] == L' ') break;
+            if (IsKeySpace(buf[k - 1]) && k >= 2 && IsKeySpace(buf[k - 2])) break;
             --k;
           }
-          while (k < n && buf[k] == L' ') ++k;
+          while (k < n && IsKeySpace(buf[k])) ++k;
           if (k < n) {
             text.assign(buf + k, n - k);
             scannedBackward = true;

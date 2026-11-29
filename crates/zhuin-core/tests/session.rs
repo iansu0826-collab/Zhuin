@@ -2453,6 +2453,41 @@ fn forgotten_english_keys_can_be_rescued_by_reconvert() {
     assert!(!s.is_composing());
     assert_eq!(s.take_commit(), "SU3CL3");
 
+    // 3b. Keys typed in full-width English mode are the same keys; Esc gives back the full-width text.
+    assert!(s.reconvert(&mut e, "ｓｕ３ｃｌ３"));
+    assert_eq!(s.preedit(), "你好");
+    s.handle_key(&mut e, Key::Esc, false);
+    assert_eq!(s.take_commit(), "ｓｕ３ｃｌ３");
+    assert!(s.reconvert(&mut e, "ｒｕｐ　ｗｕ０　ｗｕ０　ｆｕ４ｃｐ３ｃｌ３"));
+    assert_eq!(s.preedit(), "今天天氣很好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "今天天氣很好");
+
+    // 3c. Word capitalizes the first letter of a line or sentence: `Su3cl3` is still 你好,
+    //     full-width too, but a real English word at the start keeps its capital.
+    assert!(s.reconvert(&mut e, "Su3cl3"));
+    assert_eq!(s.preedit(), "你好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你好");
+    assert!(s.reconvert(&mut e, "Ｓｕ３ｃｌ３"));
+    assert_eq!(s.preedit(), "你好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你好");
+    assert!(s.reconvert(&mut e, "Rup wu0 wu0 fu4cp3cl3"));
+    assert_eq!(s.preedit(), "今天天氣很好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "今天天氣很好");
+    assert!(s.reconvert(&mut e, "Hello su3cl3"));
+    assert_eq!(s.preedit(), "Hello 你好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "Hello 你好");
+    assert!(s.reconvert(&mut e, "su3cl3! Su3cl3"));
+    assert_eq!(s.preedit(), "你好!你好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你好!你好");
+    assert!(!s.reconvert(&mut e, "Hello"));
+    assert!(!s.reconvert(&mut e, "ｈｅｌｌｏ"));
+
     // 4. Toneless Dachen stream (no tone keys) falls back to symbol-level lattice.
     assert!(s.reconvert(&mut e, "sucl"));
     assert_eq!(s.preedit(), "你好");
@@ -2480,6 +2515,14 @@ fn forgotten_english_keys_can_be_rescued_by_reconvert() {
         assert_eq!(rs.preedit(), "我想要買一台iphone作為生日禮物");
         rs.handle_key(&mut real_e, Key::Enter, false);
         assert_eq!(rs.take_commit(), "我想要買一台iphone作為生日禮物");
+
+        // Full-width keys and a Word-capitalized first letter rescue to the same sentence.
+        for keys in ["Ｊｉ３ｖｕ；３ｕｌ４ａ９３ｕ　ｗ９６ｉＰｈｏｎｅｙｊｉ４ｊｏ６ｇ／　ｂ４ｘｕ３ｊ４", "Ji3vu;3ul4a93u w96iPhoneyji4jo6g/ b4xu3j4"] {
+            assert!(rs.reconvert(&mut real_e, keys));
+            assert_eq!(rs.preedit(), "我想要買一台iPhone作為生日禮物");
+            rs.handle_key(&mut real_e, Key::Enter, false);
+            assert_eq!(rs.take_commit(), "我想要買一台iPhone作為生日禮物");
+        }
 
         assert!(rs.reconvert(&mut real_e, "ji3vu;3ul4a93u w96iPhone16yji4jo6g/ b4xu3j4"));
         assert_eq!(rs.preedit(), "我想要買一台iPhone16作為生日禮物");
