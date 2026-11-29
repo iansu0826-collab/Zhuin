@@ -13,3 +13,5 @@ __pycache__/
 /runs/
 /web/web-model.bin
 /web/zhuin-demo-offline.html
+*.obj
+/docs/HANDOFF.md

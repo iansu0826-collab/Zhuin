@@ -59,7 +59,7 @@ for more details.
      https://huggingface.co/datasets/Riyuechang/PTT-Corpus-100K_Gossiping-1400-39400
    - Dcard 留言：iddle/dcard_conversations（資料集標示授權：MIT）
      https://huggingface.co/datasets/iddle/dcard_conversations
-   - 說明：已嚴格隔離訓練與評測句（零洩漏）；原貼文著作權仍歸各原作者所有，本專案僅作
+   - 說明：已嚴格隔離訓練與評測句（子句層級洩漏掃描為 0，見 docs/LEAK_SCAN.md）；原貼文著作權仍歸各原作者所有，本專案僅作
      離線學術研究、評測與模型參數訓練之用，交付之 `model.bin` 與 `rerank.zlm` 不含原文。
 
 6. OpenCC（Open Chinese Convert）簡繁轉換表
