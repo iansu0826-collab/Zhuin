@@ -292,3 +292,17 @@ joint-v2 原始指令沒有記錄（run 資料夾無 log、shell 歷史也沒有
 - 驗證集分數用 PyTorch fp32/fp16 模型，引擎用 int8 `.zlm`；兩者分數已在桌機對齊（最大差 1.8e-5 nats），不影響結論。
 
 模型檔：`runs/student-mrt-joint-v3/best.zlm`（10,122,048 bytes）＋ `vocab.tsv`，需另外複製到桌機（不進 git）。
+
+## joint-v4 重訓（桌機 RX 6600，2026-12-21）
+
+排除集加上 `data/context/*.tsv`，並檢查每一個中文欄（含前文），不只最後一欄。
+
+| 步驟 | 輸出 | 洩漏掃描 |
+|---|---|---|
+| `prepare_data.py --windows`（含前文視窗） | `shards-v3`：train 9,536,508 筆／175,544,926 tokens，val 112,911 筆 | 0 |
+| `mrt_dump`（有聲調與 `--toneless` 各一次） | `mrt-v3/{train,val}_{clauses,ctx}`：train 各 150,000 組，val 各 6,000 組 | 0 |
+| `make_mrt_extra.py`＋`mrt_dump --min-len 2` | `mrt-v3/{train,val}_{short,unrelated}`：train 30,000 組、35,036／40,000 組，val 2,000、3,000 組 | 0 |
+| `train_distill.py --preset base`（30,000 步） | `runs/student-base-v3`：val_ce **4.0771** | — |
+| `train_mrt.py`（2 epochs、22,968 步，各檔分開列入） | `runs/student-mrt-joint-v4`：最佳在第 12,600 步 | — |
+
+驗證集（每百字選字次數；joint-v3 → joint-v4）：有聲調無前文 1.33 → 1.21、有前文 1.17 → 0.87；免聲調無前文 2.20 → 2.04、有前文 1.80 → 1.34。整體驗證分數含 short／unrelated，不能與 joint-v3 當時的分數直接比較。
