@@ -125,6 +125,12 @@ class TextService : public ITfTextInputProcessorEx,
   HRESULT SetCompositionText(TfEditCookie ec, ITfContext* ctx, const std::wstring& text, unsigned caret,
                              std::pair<unsigned, unsigned> sel = {0, 0}, std::pair<unsigned, unsigned> word = {0, 0});
   HRESULT EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText);
+  void DropComposition(const std::wstring& text, int back = 0);
+  static void FinishComposition(TfEditCookie ec, ITfContext* ctx, ITfComposition* comp, const std::wstring* finalText);
+  // Excel starts editing a cell with the first key: it ends the composition or moves the focus to
+  // the cell's editor. That is no end of input: the keys go on in a new composition there.
+  bool EnteringEdit();
+  void ContinueIn(ITfContext* ctx);    // show the composition kept by EnteringEdit in `ctx`
   void AnchorAtCaretInSession(TfEditCookie ec, ITfContext* ctx);
   bool CheckNextCharInSession(TfEditCookie ec, ITfContext* ctx, wchar_t close);
   bool ComputeRestrictedContext() const;
@@ -143,6 +149,11 @@ class TextService : public ITfTextInputProcessorEx,
 
   ITfComposition* composition_ = nullptr;
   ITfContext* composingCtx_ = nullptr;
+  unsigned applySeq_ = 0;              // ApplyResult calls, to drop display updates that come late
+  bool excel_ = false;
+  unsigned compKeys_ = 0;              // keys of the current composition
+  ULONGLONG compStart_ = 0;            // when its first key came
+  bool carried_ = false;               // EnteringEdit happened: at most once per composition
 
   EngineHost engine_;
   CandidateWindow window_;

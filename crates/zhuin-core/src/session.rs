@@ -93,7 +93,7 @@ impl Default for Options {
             per_page: 9,
             commit_on_punct: true,
             chinese_punct: true,
-            max_items: 40,
+            max_items: 200,
             full_width: false,
             half_width_full_punct: true,
             emoji: true,
@@ -208,6 +208,10 @@ struct EngineRenderSig {
 }
 
 impl EngineRenderSig {
+    /// The same settings; what was learned in between may differ.
+    fn same_settings(&self, o: &Self) -> bool {
+        Self { mutation_gen: 0, ..self.clone() } == Self { mutation_gen: 0, ..o.clone() }
+    }
     fn of(eng: &Engine) -> Self {
         Self {
             fuzzy: eng.opts.fuzzy,
@@ -244,10 +248,202 @@ struct StreamRunCacheKey {
     eng: EngineRenderSig,
 }
 
+/// How a long run is decoded piece by piece, so that a key never costs more than decoding a short
+/// composition. Runs of up to `whole` units are decoded at once. A longer one is cut at a word
+/// boundary `cut` units into each `window`; a piece before the cut keeps its words until one of
+/// its own keys or picks changes.
+struct Pieces {
+    whole: usize,
+    window: usize,
+    cut: std::ops::RangeInclusive<usize>,
+}
+/// Units are syllables.
+const SYL_PIECES: Pieces = Pieces { whole: 40, window: 30, cut: 14..=20 };
+/// Units are toneless Bopomofo symbols (two to three per syllable).
+const SYM_PIECES: Pieces = Pieces { whole: 90, window: 66, cut: 30..=44 };
+/// Windows remembered between keys: the one a growing run is cut in was decoded some keys ago.
+const DECODED_KEPT: usize = 64;
+
+/// Words before a cut that the next piece continues.
+const CONTEXT_WORDS: usize = 8;
+
+type RunPin = (usize, usize, String);
+
+/// A decoded word of a run ([`Segment`] or [`StreamSegment`]).
+trait Word: Clone {
+    fn range(&self) -> (usize, usize);
+    fn text(&self) -> &str;
+    /// Move the word from a piece starting at `from` to one starting at `to`.
+    fn shift(&mut self, from: usize, to: usize);
+}
+
+impl Word for Segment {
+    fn range(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+    fn text(&self) -> &str {
+        &self.text
+    }
+    fn shift(&mut self, from: usize, to: usize) {
+        self.start = self.start - from + to;
+        self.end = self.end - from + to;
+    }
+}
+
+impl Word for StreamSegment {
+    fn range(&self) -> (usize, usize) {
+        (self.start, self.end)
+    }
+    fn text(&self) -> &str {
+        &self.text
+    }
+    fn shift(&mut self, from: usize, to: usize) {
+        self.start = self.start - from + to;
+        self.end = self.end - from + to;
+        self.syl_ends.iter_mut().for_each(|e| *e = *e - from + to);
+    }
+}
+
+/// The pins inside `[from, to)`, relative to `from`.
+fn pins_within(pins: &[RunPin], from: usize, to: usize) -> Vec<RunPin> {
+    pins.iter().filter(|p| p.0 >= from && p.1 <= to).map(|p| (p.0 - from, p.1 - from, p.2.clone())).collect()
+}
+
+/// A run as it was decoded for the previous key.
+struct Before<'a, U, W> {
+    units: &'a [U],
+    pins: &'a [RunPin],
+    best: &'a [W],
+    /// Where its pieces end (the last one at the end of the run).
+    cuts: &'a [usize],
+}
+
+/// Decode a run longer than `size.whole`, keeping the pieces of `before` that did not change.
+/// `decode(from, to, words so far)` decodes `units[from..to]`. Returns the words and the cuts.
+fn decode_pieces<U: PartialEq, W: Word>(
+    size: &Pieces,
+    units: &[U],
+    pins: &[RunPin],
+    before: Option<Before<U, W>>,
+    mut decode: impl FnMut(usize, usize, &[W]) -> Vec<W>,
+) -> (Vec<W>, Vec<usize>) {
+    let n = units.len();
+    let mut out: Vec<W> = Vec::new();
+    let mut cuts: Vec<usize> = Vec::new();
+    // Pieces kept after the changed part: (start in the old run, end in the old run).
+    let mut tail: Vec<(usize, usize)> = Vec::new();
+    let (mut from, mut to) = (0, n);
+    if let Some(b) = &before {
+        let m = b.units.len();
+        let max = n.min(m);
+        let same_head = (0..max).take_while(|&i| units[i] == b.units[i]).count();
+        let same_tail = (0..max - same_head).take_while(|&i| units[n - 1 - i] == b.units[m - 1 - i]).count();
+        // No pin, old or new, differs in the piece or crosses its ends.
+        let same_pins = |s: usize, e: usize, s2: usize, e2: usize| {
+            let crosses = |pins: &[RunPin], s: usize, e: usize| pins.iter().any(|p| (p.0 < s && s < p.1) || (p.0 < e && e < p.1));
+            !crosses(b.pins, s, e) && !crosses(pins, s2, e2) && pins_within(b.pins, s, e) == pins_within(pins, s2, e2)
+        };
+        let old: Vec<(usize, usize)> =
+            b.cuts.iter().scan(0, |s, &e| Some((std::mem::replace(s, e), e))).collect();
+        let mut head = old.iter().take_while(|&&(s, e)| e <= same_head && same_pins(s, e, s, e)).count();
+        let keep = old[head..]
+            .iter()
+            .rev()
+            .take_while(|&&(s, e)| m - s <= same_tail && same_pins(s, e, n - (m - s), n - (m - e)))
+            .count();
+        let mut first_tail = old.len() - keep;
+        let at = |i: usize| if i < old.len() { n - (m - old[i].0) } else { n };
+        from = if head == 0 { 0 } else { old[head - 1].1 };
+        to = at(first_tail);
+        // A change next to a cut may form a word across it: decode short remains with a neighbour.
+        if from < to && to - from < *size.cut.start() {
+            if head > 0 && to - old[head - 1].0 <= size.window {
+                head -= 1;
+                from = old[head].0;
+            }
+            if first_tail < old.len() && at(first_tail + 1) - from <= size.window {
+                first_tail += 1;
+                to = at(first_tail);
+            }
+        }
+        cuts.extend(old[..head].iter().map(|p| p.1));
+        out.extend(b.best.iter().filter(|w| w.range().1 <= from).cloned());
+        tail = old[first_tail..].to_vec();
+    }
+    while from < to {
+        let mut end = to;
+        let mut words = if to - from > size.whole { decode(from, from + size.window, &out) } else { Vec::new() };
+        if !words.is_empty() {
+            let free = |e: usize| !pins.iter().any(|p| p.0 < from + e && from + e < p.1);
+            let ends = || words.iter().map(|w| w.range().1).filter(|&e| e < size.window && free(e));
+            let cut = ends().filter(|e| size.cut.contains(e)).max().or_else(|| ends().min_by_key(|e| e.abs_diff(*size.cut.end())));
+            match cut {
+                Some(c) => {
+                    words.retain(|w| w.range().1 <= c);
+                    end = from + c;
+                }
+                None => words.clear(),
+            }
+        }
+        if words.is_empty() {
+            words = decode(from, to, &out);
+        }
+        words.iter_mut().for_each(|w| w.shift(0, from));
+        out.extend(words);
+        cuts.push(end);
+        from = end;
+    }
+    if let Some(b) = &before {
+        let m = b.units.len();
+        for (s, e) in tail {
+            out.extend(b.best.iter().filter(|w| w.range().0 >= s && w.range().1 <= e).cloned().map(|mut w| {
+                w.shift(s, n - (m - s));
+                w
+            }));
+            cuts.push(n - (m - e));
+        }
+    }
+    (out, cuts)
+}
+
+/// What the words of a piece continue: the run's own context, or the words before the piece.
+fn piece_context<W: Word>(eng: &Engine, run: &crate::engine::Context, from: usize, before: &[W]) -> crate::engine::Context {
+    if from == 0 {
+        return run.clone();
+    }
+    let text: String = before[before.len().saturating_sub(CONTEXT_WORDS)..].iter().map(Word::text).collect();
+    eng.context_of(&text)
+}
+
+/// The last decoded windows, newest last.
+struct Decoded<K, V>(std::collections::VecDeque<(K, V)>);
+
+impl<K, V> Default for Decoded<K, V> {
+    fn default() -> Self {
+        Decoded(Default::default())
+    }
+}
+
+impl<K: PartialEq, V: Clone> Decoded<K, V> {
+    fn get_or(&mut self, key: K, decode: impl FnOnce() -> V) -> V {
+        if let Some((_, v)) = self.0.iter().rev().find(|(k, _)| *k == key) {
+            return v.clone();
+        }
+        let v = decode();
+        if self.0.len() >= DECODED_KEPT {
+            self.0.pop_front();
+        }
+        self.0.push_back((key, v.clone()));
+        v
+    }
+}
+
 struct RunView {
     first: usize,
     input: Vec<Syllable>,
     best: Vec<Segment>,
+    /// Where the pieces of `best` end (see [`Pieces`]).
+    cuts: Vec<usize>,
     cache_key: RunCacheKey,
 }
 
@@ -255,6 +451,8 @@ struct StreamRunView {
     first: usize,
     tokens: Vec<StreamToken>,
     best: Vec<StreamSegment>,
+    /// Where the pieces of `best` end (see [`Pieces`]).
+    cuts: Vec<usize>,
     /// Standalone untoned pure-digit run shown as raw digits in preedit (matching normal-mode Plan A1).
     raw_digits: Option<String>,
     cache_key: StreamRunCacheKey,
@@ -350,6 +548,9 @@ pub struct Session {
     pending: String,
     cursor: usize,
     pins: Vec<Pin>,
+    /// Items made from keys first shown as English: (first item, end, the keys as typed). Offered in
+    /// the candidate list to turn them back.
+    raw_keys: Vec<(usize, usize, String)>,
     choosing: Option<Choosing>,
     cand_menu: Option<CandMenu>,
     assoc: Option<Assoc>,
@@ -357,6 +558,9 @@ pub struct Session {
     assoc_from: Option<String>,
     commit: String,
     view: Option<View>,
+    /// Windows decoded for recent keys, for cutting long runs.
+    decoded: std::cell::RefCell<Decoded<RunCacheKey, Vec<Segment>>>,
+    decoded_stream: std::cell::RefCell<Decoded<StreamRunCacheKey, Vec<StreamSegment>>>,
     /// Text the user asked to copy (the shell puts it on the clipboard).
     clipboard: Option<String>,
     /// `word<TAB>reading` the user asked to add to the user word list.
@@ -833,6 +1037,108 @@ fn rescue_missed_tone(eng: &Engine, word: &str, terminator: char, on_tone_key: b
     accept.then_some(parts)
 }
 
+/// Keys that type a punctuation mark outside Chinese mode but are Bopomofo on the Dachen layout.
+fn is_punct_key(c: char) -> bool {
+    matches!(c, ',' | '.' | '/' | ';' | '-')
+}
+
+/// Pending keys that are only such punctuation and digits, with at least one punctuation mark: typed
+/// without a tone they mean themselves (`.` + Enter is a full stop, not ㄡ = 歐).
+fn is_literal_punct(keys: &str) -> bool {
+    keys.chars().any(is_punct_key) && keys.chars().all(|c| is_punct_key(c) || c.is_ascii_digit())
+}
+
+/// Length of the code at the start of `word`: letters and at least three digits (a student number
+/// b12345678, room204, 41047a001), or a number with at least three digits. 0 when there is none.
+/// Its characters are never read as Bopomofo.
+fn code_head(word: &str) -> usize {
+    let b = word.as_bytes();
+    let run = |from: usize, f: fn(&u8) -> bool| b[from.min(b.len())..].iter().take_while(|c| f(c)).count();
+    let letters = run(0, u8::is_ascii_alphabetic);
+    let mut end = letters + run(letters, u8::is_ascii_digit);
+    let mut digits = end - letters;
+    if letters == 0 {
+        // 1,000 / 3.14
+        while digits > 0 && matches!(b.get(end), Some(b'.' | b',')) && run(end + 1, u8::is_ascii_digit) > 0 {
+            let n = run(end + 1, u8::is_ascii_digit);
+            end += 1 + n;
+            digits += n;
+        }
+    }
+    if digits < 2 {
+        return 0;
+    }
+    // one more group: 41047a001, b11ee001
+    let l2 = run(end, u8::is_ascii_alphabetic);
+    let d2 = run(end + l2, u8::is_ascii_digit);
+    if (1..=2).contains(&l2) && d2 >= 3 {
+        return end + l2 + d2;
+    }
+    if digits >= 3 { end } else { 0 }
+}
+
+/// How much likelier (natural log) the reading that takes the last digit of a code or number must be.
+const DIGIT_STEAL_MARGIN: f64 = 2.0;
+
+/// `word[at..]` + `end` is a Chinese syllable after a digit. When that digit is itself a Bopomofo key
+/// that makes a much likelier syllable with it (md + 2;3 = md檔, not md2 + ;3), start there instead.
+fn digit_boundary(eng: &Engine, word: &str, at: usize, end: char) -> usize {
+    let b = word.as_bytes();
+    if at < 2 || !b[at - 1].is_ascii_digit() || is_terminator(b[at - 1] as char) || b[at - 1] == b'7' {
+        return at;
+    }
+    let long = format!("{}{end}", &word[at - 1..]);
+    if !real_syllable(eng, &long) {
+        return at;
+    }
+    let short = format!("{}{end}", &word[at..]);
+    if !real_syllable(eng, &short) {
+        return at - 1;
+    }
+    let score = |k: &str| eng.convert(&[item_syllable(k)], 1).first().map_or(f64::NEG_INFINITY, |c| c.score);
+    let margin = if b[at - 2].is_ascii_digit() { DIGIT_STEAL_MARGIN } else { 0.0 };
+    if score(&long) > score(&short) + margin { at - 1 } else { at }
+}
+
+/// Keys typed after a code or number (see [`code_head`]) and ended by a tone key or Space: where the
+/// Chinese starts and its syllables.
+fn chinese_after_code(eng: &Engine, word: &str, head: usize, end: char) -> Option<(usize, Vec<String>)> {
+    let rest = &word[head..];
+    if rest.is_empty() || !is_bopomofo_keys(rest) || rest.chars().any(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let space = end == ' ';
+    if space && rest.len() < 2 {
+        return None; // a unit: 722k, 100g
+    }
+    for at in [head, head - 1] {
+        let b = word.as_bytes()[at];
+        if at < head && (!b.is_ascii_digit() || is_terminator(b as char) || b == b'7') {
+            break;
+        }
+        let keys = format!("{}{end}", &word[at..]);
+        if real_syllable(eng, &keys) {
+            let at = if at == head { digit_boundary(eng, word, at, end) } else { at };
+            let last = format!("{}{end}", &word[at..]);
+            // An English word and digits that are one syllable with its tone: Chinese after all
+            // (app + 283 + 1j4 = app打不), unlike the digits of a code.
+            let letters = word.bytes().take_while(u8::is_ascii_alphabetic).count();
+            let digits = &word[letters..at];
+            let syllable = digits.len() == 3 && !is_terminator(digits.as_bytes()[0] as char) && digits.ends_with(is_terminator);
+            if letters >= 3 && syllable && eng.is_known_english(&word[..letters]) && real_syllable(eng, digits) {
+                return Some((letters, vec![digits.to_string(), last]));
+            }
+            return Some((at, vec![last]));
+        }
+    }
+    if let Some(keys) = (!space).then(|| reordered_syllable_keys(rest)).flatten().map(|k| format!("{k}{end}")) {
+        if real_syllable(eng, &keys) {
+            return Some((head, vec![keys]));
+        }
+    }
+    rescue_missed_tone(eng, rest, end, !space).map(|parts| (head, parts))
+}
+
 /// The end of an English word as a first-tone Chinese syllable: where the best run of at least
 /// `min_keys` lowercase Bopomofo keys (not the whole word) that spells a real first-tone syllable
 /// starts. When `auto` is true (splitting automatically on Space), known English words and
@@ -886,7 +1192,7 @@ fn first_tone_split(eng: &Engine, word: &str, min_keys: usize, auto: bool) -> Op
             }
         }
     }
-    best.map(|(_, _, i)| i)
+    best.map(|(_, _, i)| if auto { digit_boundary(eng, word, i, ' ') } else { i })
 }
 
 /// A tone key typed at the end of an English word: if the keys just before it spell one Chinese
@@ -935,7 +1241,7 @@ fn trailing_syllable_start(eng: &Engine, word: &str, tone: char) -> Option<usize
             }
         }
     }
-    best.map(|(_, _, i)| i)
+    best.map(|(known, _, i)| if known { digit_boundary(eng, word, i, tone) } else { i })
 }
 
 /// The character a US-layout key produces with Shift.
@@ -2107,6 +2413,7 @@ impl Session {
         self.pending.clear();
         self.cursor = 0;
         self.pins.clear();
+        self.raw_keys.clear();
         self.sel_anchor = None;
         self.choosing = None;
         self.cand_menu = None;
@@ -2255,6 +2562,10 @@ impl Session {
                 if k < n {
                     self.run_cand_action(eng, k);
                 }
+            }
+            Key::Char(' ') if !shift => {
+                self.cand_menu = None;
+                return self.space_after_list();
             }
             Key::Enter => self.run_cand_action(eng, sel),
             Key::Down => self.cand_menu.as_mut().unwrap().sel = (sel + 1) % n,
@@ -2743,7 +3054,7 @@ impl Session {
                     return true;
                 }
                 if self.pending.is_empty() {
-                    self.open_choosing(eng);
+                    self.insert_space();
                 } else if self.opts.numbers
                     && is_digits(&self.pending)
                     && ((self.opts.numbers_first
@@ -2777,7 +3088,7 @@ impl Session {
                 true
             }
             Key::Char('`') if !shift => {
-                self.finalize_pending();
+                self.finalize_pending_or_number(eng);
                 self.symbols = Some(SymbolMenu::default());
                 true
             }
@@ -2839,6 +3150,19 @@ impl Session {
                     }
                 }
                 if composing {
+                    // Any other symbol key joins the composition, like Ctrl+punctuation.
+                    if let Some(ch) = symbol_key(c, shift) {
+                        if ch == '\'' {
+                            // an apostrophe: not paired
+                            self.finalize_pending_or_number(eng);
+                            self.pins_insert(self.cursor);
+                            self.items.insert(self.cursor, Item::Punct("'".to_string()));
+                            self.cursor += 1;
+                        } else {
+                            self.punct(eng, &ch.to_string());
+                        }
+                        return true;
+                    }
                     self.commit_all(eng);
                 }
                 false
@@ -2896,6 +3220,15 @@ impl Session {
                         }
                         return true;
                     }
+                    if let Some(Item::Eng(t)) = self.items.get_mut(self.cursor - 1) {
+                        // One character at a time, and typing goes on in the word.
+                        t.pop();
+                        self.raw_keys.retain(|r| !(r.0 < self.cursor && self.cursor <= r.1));
+                        if !t.is_empty() {
+                            self.eng_item = Some(self.cursor - 1);
+                            return true;
+                        }
+                    }
                     // an empty auto-paired 「」: both go
                     let empty_pair = self.auto_close == Some(self.cursor)
                         && matches!(self.items.get(self.cursor - 1), Some(Item::Punct(o)) if closer_for(o).is_some());
@@ -2919,6 +3252,13 @@ impl Session {
                             self.pins_remove(self.cursor);
                         }
                     } else {
+                        if let Some(Item::Eng(t)) = self.items.get_mut(self.cursor) {
+                            t.remove(0);
+                            self.raw_keys.retain(|r| !(r.0 <= self.cursor && self.cursor < r.1));
+                            if !t.is_empty() {
+                                return true;
+                            }
+                        }
                         self.items.remove(self.cursor);
                         self.pins_remove(self.cursor);
                     }
@@ -2927,7 +3267,7 @@ impl Session {
             }
             Key::Left | Key::Right if shift && self.opts.select_to_word => {
                 // Selecting: the anchor stays where the selection started.
-                self.finalize_pending();
+                self.finalize_pending_or_number(eng);
                 if self.sel_anchor.is_none() {
                     self.sel_anchor = Some(self.cursor);
                 }
@@ -2935,22 +3275,22 @@ impl Session {
                 true
             }
             Key::Left => {
-                self.finalize_pending();
+                self.finalize_pending_or_number(eng);
                 self.cursor = self.prev_char_stop(self.cursor);
                 true
             }
             Key::Right => {
-                self.finalize_pending();
+                self.finalize_pending_or_number(eng);
                 self.cursor = self.next_char_stop(self.cursor);
                 true
             }
             Key::Home => {
-                self.finalize_pending();
+                self.finalize_pending_or_number(eng);
                 self.cursor = 0;
                 true
             }
             Key::End => {
-                self.finalize_pending();
+                self.finalize_pending_or_number(eng);
                 self.cursor = self.items.len();
                 true
             }
@@ -2964,6 +3304,25 @@ impl Session {
             }
             Key::PageUp | Key::PageDown | Key::Tab => true,
         }
+    }
+
+    /// A space in the width of the mode, kept in the composition like punctuation.
+    fn insert_space(&mut self) {
+        self.eng_item = None;
+        self.pins_insert(self.cursor);
+        self.items.insert(self.cursor, Item::Punct(if self.opts.full_width { "\u{3000}" } else { " " }.to_string()));
+        self.cursor += 1;
+    }
+
+    /// Space while a list is open: the list was closed (nothing picked); type the space. With nothing
+    /// composed it is committed by us, as the key was already claimed from the application.
+    fn space_after_list(&mut self) -> bool {
+        if self.is_composing() {
+            self.insert_space();
+        } else {
+            self.commit.push(if self.opts.full_width { '\u{3000}' } else { ' ' });
+        }
+        true
     }
 
     fn type_key(&mut self, eng: &Engine, c: char) {
@@ -3131,6 +3490,24 @@ impl Session {
         is_number_word(&text).then_some((s, text))
     }
 
+    /// The untoned punctuation keys before the cursor when they stand alone (`.` + Enter in toneless
+    /// mode): where they start and the marks themselves.
+    fn literal_punct_sym_run(&self) -> Option<(usize, String)> {
+        let mut s = self.cursor;
+        let mut text = String::new();
+        while let Some(Item::Sym(k)) = s.checked_sub(1).and_then(|i| self.items.get(i)) {
+            if !k.chars().all(is_punct_key) {
+                return None; // part of a longer Chinese run
+            }
+            text.insert_str(0, k);
+            s -= 1;
+        }
+        let joined = s > 0 && matches!(self.items.get(s - 1), Some(Item::Syl(_)))
+            || matches!(self.items.get(self.cursor), Some(Item::Sym(_)))
+            || self.pins.iter().any(|p| p.start < self.cursor && s < p.end);
+        (!text.is_empty() && !joined).then_some((s, text))
+    }
+
     /// Under `numbers_first` in toneless mode, return true when the trailing untoned digit symbols
     /// `digit_start..self.cursor` merge with preceding Chinese `Item::Sym` items into a
     /// multi-character word once locked with first-tone Space (e.g. 上班 `g;410 `).
@@ -3144,6 +3521,9 @@ impl Session {
         }
         if run_start == digit_start {
             return false;
+        }
+        if digit_start - run_start > SYM_PIECES.whole {
+            run_start = digit_start - SYM_PIECES.window;
         }
         let mut tokens = Vec::with_capacity(self.cursor - run_start);
         for i in run_start..self.cursor {
@@ -3179,7 +3559,7 @@ impl Session {
     }
 
     /// Space key in toneless mode: locks first tone (and syllable boundary) when preceded by an
-    /// untoned `Item::Sym`; otherwise opens the candidate list.
+    /// untoned `Item::Sym`; otherwise types a space.
     fn space_toneless(&mut self, eng: &mut Engine) {
         if !self.pending.is_empty() {
             // Standalone prefix '7' + Space with numbers enabled -> number "7".
@@ -3210,15 +3590,15 @@ impl Session {
             }
             let pos = self.cursor - 1;
             if self.pins.iter().any(|p| p.start <= pos && pos < p.end) {
-                // Already pinned: Space opens candidate list rather than mutating pinned reading.
-                self.open_choosing(eng);
+                // Already pinned: Space types a space rather than mutating the pinned reading.
+                self.insert_space();
                 return;
             }
             if let Some(Item::Sym(s)) = self.items.get_mut(pos) {
                 s.push(' ');
             }
         } else {
-            self.open_choosing(eng);
+            self.insert_space();
         }
     }
 
@@ -3331,6 +3711,10 @@ impl Session {
         let mut start = end;
         while start > 0 && matches!(self.items.get(start - 1), Some(Item::Syl(_))) {
             start -= 1;
+        }
+        // The end of a long run is enough to judge what follows it.
+        if end - start > SYL_PIECES.whole {
+            start = end - SYL_PIECES.window;
         }
         let prefix: Vec<Syllable> = self.items[start..end]
             .iter()
@@ -3665,39 +4049,58 @@ impl Session {
     /// Turn the end of English item `i` (from byte `at`) into a first-tone Chinese syllable.
     fn split_english(&mut self, i: usize, word: &str, at: usize) {
         let w = word.trim_end();
-        self.items[i] = Item::Eng(w[..at].to_string());
-        self.pins_insert(i + 1);
-        self.items.insert(i + 1, Item::Syl(format!("{} ", &w[at..])));
-        self.cursor = i + 2;
+        self.eng_to_chinese(i, &w[..at], vec![format!("{} ", &w[at..])], format!("{w} "));
+    }
+
+    /// Turn English item `i` into `head` (kept as English, may be empty) and Chinese syllables.
+    /// `raw` is what was typed, offered in the candidate list to undo this.
+    fn eng_to_chinese(&mut self, i: usize, head: &str, parts: Vec<String>, raw: String) {
+        self.items.remove(i);
+        self.pins_remove(i);
+        let mut at = i;
+        if !head.is_empty() {
+            self.pins_insert(at);
+            self.items.insert(at, Item::Eng(head.to_string()));
+            at += 1;
+        }
+        for k in parts {
+            self.pins_insert(at);
+            self.items.insert(at, Item::Syl(k));
+            at += 1;
+        }
+        self.cursor = at;
         self.eng_item = None;
+        self.raw_keys.push((i, at, raw));
+    }
+
+    /// A number typed right after a letter + two digits that happened to be a syllable: b06 (然) +
+    /// 901001 is the student number b06901001.
+    fn join_code(&mut self, i: usize) {
+        let Some(Item::Eng(n)) = self.items.get(i) else { return };
+        if i == 0 || n.len() < 6 || !is_digits(n) || n.ends_with("000") {
+            return;
+        }
+        let Some(Item::Syl(k)) = self.items.get(i - 1) else { return };
+        let b = k.as_bytes();
+        let code = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1..].iter().all(u8::is_ascii_digit);
+        if !code || (i >= 2 && matches!(self.items[i - 2], Item::Syl(_))) || self.pins.iter().any(|p| p.start < i && i <= p.end) {
+            return;
+        }
+        let text = format!("{k}{n}");
+        self.items.remove(i - 1);
+        self.pins_remove(i - 1);
+        self.items[i - 1] = Item::Eng(text);
+        self.cursor = i;
+        self.eng_item = Some(i - 1);
     }
 
     /// Replace `Item::Eng` at `i` with resolved Chinese syllable(s) or split English + Chinese.
-    fn apply_extra_resolution(&mut self, i: usize, word: &str, res: DuplicateResolution) {
+    fn apply_extra_resolution(&mut self, i: usize, word: &str, res: DuplicateResolution, c: char) {
+        let raw = format!("{word}{c}");
         match res {
-            DuplicateResolution::Replace(parts) => {
-                self.replace_eng_with_syllables(i, parts);
-            }
-            DuplicateResolution::Split(at, keys) => {
-                self.eng_item = None;
-                self.items[i] = Item::Eng(word[..at].to_string());
-                self.pins_insert(self.cursor);
-                self.items.insert(self.cursor, Item::Syl(keys));
-                self.cursor += 1;
-            }
+            DuplicateResolution::Replace(parts) => self.eng_to_chinese(i, "", parts, raw),
+            DuplicateResolution::Split(at, keys) => self.eng_to_chinese(i, &word[..at], vec![keys], raw),
         }
-    }
-
-    /// Replace English item `i` with a sequence of Bopomofo syllables (B1 missed-tone rescue).
-    fn replace_eng_with_syllables(&mut self, i: usize, parts: Vec<String>) {
-        self.items.remove(i);
-        self.pins_remove(i);
-        for (j, k) in parts.iter().enumerate() {
-            self.pins_insert(i + j);
-            self.items.insert(i + j, Item::Syl(k.clone()));
-        }
-        self.cursor = i + parts.len();
-        self.eng_item = None;
     }
 
     /// Keys typed while an English word is active. Returns `Some(handled)` when consumed here.
@@ -3719,6 +4122,24 @@ impl Session {
                     && (self.opts.mixed_english
                         || (self.opts.numbers && matches!(self.items.get(i), Some(Item::Eng(t)) if is_number_word(t)))) =>
             {
+                // A student number, room number ... and what follows it.
+                if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
+                    let head = code_head(&format!("{t}{c}"));
+                    if head > t.len() {
+                        if let Some(Item::Eng(t)) = self.items.get_mut(i) {
+                            t.push(c);
+                        }
+                        self.join_code(i);
+                        return Some(true);
+                    }
+                    if head > 0 {
+                        match chinese_after_code(eng, &t, head, c) {
+                            Some((at, parts)) => self.eng_to_chinese(i, &t[..at], parts, format!("{t}{c}")),
+                            None => self.items[i] = Item::Eng(format!("{t}{c}")),
+                        }
+                        return Some(true);
+                    }
+                }
                 // Chinese typed straight after an English word: its syllable ends with a tone key.
                 // Failing that, the keys of one syllable typed out of order (一ㄋˇ for ㄋㄧˇ),
                 // which is what made them English in the first place.
@@ -3752,7 +4173,7 @@ impl Session {
                             .resolve_duplicate_keys(eng, i, &t, c, true)
                             .or_else(|| self.resolve_adjacent_extra_key(eng, i, &t, c, true))
                         {
-                            self.apply_extra_resolution(i, &t, res);
+                            self.apply_extra_resolution(i, &t, res, c);
                             return Some(true);
                         }
                     }
@@ -3760,22 +4181,15 @@ impl Session {
                 if self.opts.mixed_english && !strong_prefix {
                     if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
                         if let Some(parts) = rescue_missed_tone(eng, &t, c, true) {
-                            self.replace_eng_with_syllables(i, parts);
+                            self.eng_to_chinese(i, "", parts, format!("{t}{c}"));
                             return Some(true);
                         }
                     }
                 }
                 match split {
                     Some((at, word, keys)) => {
-                        self.eng_item = None;
-                        if at == 0 {
-                            self.items[i] = Item::Syl(keys); // the whole word was the syllable
-                        } else {
-                            self.items[i] = Item::Eng(word[..at].to_string());
-                            self.pins_insert(self.cursor);
-                            self.items.insert(self.cursor, Item::Syl(keys));
-                            self.cursor += 1;
-                        }
+                        // at == 0: the whole word was the syllable
+                        self.eng_to_chinese(i, &word[..at], vec![keys], format!("{word}{c}"));
                     }
                     None => {
                         if let Some(Item::Eng(t)) = self.items.get_mut(i) {
@@ -3820,7 +4234,13 @@ impl Session {
                 // or a missed-tone Chinese word rescued as a whole (rupwu0 + Space = 今天).
                 if c == ' ' && self.opts.mixed_english && !self.opts.toneless {
                     if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
-                        if !is_number_word(&t) {
+                        let head = code_head(&t);
+                        if head > 0 {
+                            if let Some((at, parts)) = chinese_after_code(eng, &t, head, ' ') {
+                                self.eng_to_chinese(i, &t[..at], parts, format!("{t} "));
+                                return Some(true);
+                            }
+                        } else if !is_number_word(&t) {
                             let split_at = first_tone_split(eng, &t, 2, true);
                             let strong_prefix = split_at.is_some_and(|at| is_strong_english_prefix(eng, &t[..at]));
                             let lex_strong_prefix = split_at.is_some_and(|at| {
@@ -3831,13 +4251,13 @@ impl Session {
                                     .resolve_duplicate_keys(eng, i, &t, ' ', false)
                                     .or_else(|| self.resolve_adjacent_extra_key(eng, i, &t, ' ', false))
                                 {
-                                    self.apply_extra_resolution(i, &t, res);
+                                    self.apply_extra_resolution(i, &t, res, ' ');
                                     return Some(true);
                                 }
                             }
                             if !strong_prefix {
                                 if let Some(parts) = rescue_missed_tone(eng, &t, ' ', false) {
-                                    self.replace_eng_with_syllables(i, parts);
+                                    self.eng_to_chinese(i, "", parts, format!("{t} "));
                                     return Some(true);
                                 }
                             }
@@ -3858,6 +4278,7 @@ impl Session {
                         t.push(if shift { shifted(c) } else { c });
                     }
                 }
+                self.join_code(i);
                 Some(true)
             }
             Key::Backspace => {
@@ -3959,6 +4380,11 @@ impl Session {
                 *c += 1;
             }
         }
+        self.raw_keys.retain(|r| !(r.0 < pos && pos < r.1));
+        for r in self.raw_keys.iter_mut().filter(|r| r.0 >= pos) {
+            r.0 += 1;
+            r.1 += 1;
+        }
         self.pins.retain(|p| !(p.start < pos && pos < p.end));
         for p in self.pins.iter_mut() {
             if p.start >= pos {
@@ -3975,6 +4401,11 @@ impl Session {
             Some(c) if pos < c => Some(c - 1),
             other => other,
         };
+        self.raw_keys.retain(|r| !(r.0 <= pos && pos < r.1));
+        for r in self.raw_keys.iter_mut().filter(|r| r.0 > pos) {
+            r.0 -= 1;
+            r.1 -= 1;
+        }
         self.pins.retain(|p| !(p.start <= pos && pos < p.end));
         for p in self.pins.iter_mut() {
             if p.start > pos {
@@ -4004,6 +4435,12 @@ impl Session {
         if self.opts.numbers && is_digits(&self.pending) {
             let t = std::mem::take(&mut self.pending);
             self.to_number(t);
+            self.eng_item = None;
+        } else if is_literal_punct(&self.pending)
+            && (self.opts.numbers || !self.pending.chars().any(|c| c.is_ascii_digit()))
+        {
+            let t = std::mem::take(&mut self.pending);
+            self.to_english(t);
             self.eng_item = None;
         } else if self.opts.mixed_english
             && !self.pending.is_empty()
@@ -4107,6 +4544,12 @@ impl Session {
                     self.collapse_syms_to_number(start, digits);
                     self.eng_item = None;
                 }
+            }
+        }
+        if self.opts.toneless {
+            if let Some((start, text)) = self.literal_punct_sym_run() {
+                self.collapse_syms_to_number(start, text);
+                self.eng_item = None;
             }
         }
         self.finalize_pending_or_number(eng);
@@ -4316,7 +4759,11 @@ impl Session {
                 self.punct_menu.as_mut().unwrap().sel = (sel + on_page - 1) % on_page;
                 true
             }
-            Key::Right | Key::PageDown | Key::Char(' ') => {
+            Key::Char(' ') => {
+                self.close_punct_menu(eng, None);
+                self.space_after_list()
+            }
+            Key::Right | Key::PageDown => {
                 let m = self.punct_menu.as_mut().unwrap();
                 m.page = (page + 1) % pages;
                 m.sel = 0;
@@ -4358,6 +4805,10 @@ impl Session {
         match (cat, key) {
             (_, Key::Char(' ')) if shift => return false,
             (_, Key::Char('`')) if !shift => self.symbols = None,
+            (_, Key::Char(' ')) => {
+                self.symbols = None;
+                return self.space_after_list();
+            }
             // ---- the list of categories
             (None, Key::Char(c)) if !shift && cat_keys.contains(&c) => {
                 let k = cat_keys.iter().position(|&x| x == c).unwrap();
@@ -4373,7 +4824,7 @@ impl Session {
             }
             (None, Key::Down) => set(self, page, (sel + 1) % on_page),
             (None, Key::Up) => set(self, page, (sel + on_page - 1) % on_page),
-            (None, Key::Right | Key::PageDown | Key::Char(' ')) => set(self, (page + 1) % pages, 0),
+            (None, Key::Right | Key::PageDown) => set(self, (page + 1) % pages, 0),
             (None, Key::Left | Key::PageUp) => set(self, (page + pages - 1) % pages, 0),
             (None, Key::Esc | Key::Backspace) => self.symbols = None,
             // ---- a grid of symbols
@@ -4411,7 +4862,7 @@ impl Session {
                     set(self, np, (((m - 1) / SYM_COLS) * SYM_COLS + sel % SYM_COLS).min(m - 1));
                 }
             }
-            (Some(_), Key::PageDown | Key::Char(' ')) => set(self, (page + 1) % pages, 0),
+            (Some(_), Key::PageDown) => set(self, (page + 1) % pages, 0),
             (Some(_), Key::PageUp) => set(self, (page + pages - 1) % pages, 0),
             (Some(c), Key::Tab) => open_cat(self, if shift { (c + ncat - 1) % ncat } else { (c + 1) % ncat }),
             (Some(c), Key::Esc | Key::Backspace) => {
@@ -4531,6 +4982,19 @@ impl Session {
             }
         }
         self.insert_number_candidates(eng, &mut cands, run.first + seg.start, run.first + seg.end, false);
+        let here = run.first + seg.start;
+        if let Some(Item::Syl(k)) = self.items.get(here).filter(|_| cur_len == 1) {
+            if is_literal_punct(k) {
+                // `.` alone: the mark itself is the second choice
+                let at = cands.len().min(1);
+                cands.insert(at, Cand { text: k.clone(), len: 1, english: true, number_form: false, emoji: false, back: 0 });
+            }
+        }
+        if let Some((a, b, keys)) = self.raw_keys.iter().find(|r| r.0 <= here && here < r.1) {
+            // Chinese made from keys first shown as English: turn them back.
+            let at = cands.len().min(2);
+            cands.insert(at, Cand { text: keys.clone(), len: b - a, english: true, number_form: false, emoji: false, back: here - a });
+        }
         if self.opts.emoji {
             // Emoji for the word at the cursor first, then for the other words of the sentence
             // (nearest first). They replace the word at the cursor when chosen.
@@ -4872,7 +5336,11 @@ impl Session {
                     set(self, np, (last_row * cols + sel % cols).min(n - 1));
                 }
             }
-            Key::PageDown | Key::Char(' ') => set(self, (page + 1) % pages, 0),
+            Key::Char(' ') => {
+                self.choosing = None;
+                return self.space_after_list();
+            }
+            Key::PageDown => set(self, (page + 1) % pages, 0),
             Key::PageUp => set(self, (page + pages - 1) % pages, 0),
             Key::Enter => self.select(eng, page * ps + sel),
             Key::Tab | Key::Esc => {
@@ -4914,10 +5382,8 @@ impl Session {
                 true
             }
             Key::Char(' ') if !shift => {
-                let ch = self.choosing.as_mut().unwrap();
-                ch.page = (page + 1) % pages;
-                ch.sel = 0;
-                true
+                self.choosing = None;
+                self.space_after_list()
             }
             Key::Down => {
                 self.choosing.as_mut().unwrap().sel = (sel + 1) % on_page;
@@ -5005,14 +5471,50 @@ impl Session {
                     ctx_neural: ctx.neural().to_string(),
                     eng: eng_sig.clone(),
                 };
-                let best = if let Some(hit) = prev_runs.iter().find(|r| r.cache_key == cache_key) {
-                    hit.best.clone()
+                let (best, cuts) = if let Some(hit) = prev_runs.iter().find(|r| r.cache_key == cache_key) {
+                    (hit.best.clone(), hit.cuts.clone())
+                } else if input.len() > SYL_PIECES.whole {
+                    let before = prev_runs
+                        .iter()
+                        .find(|r| {
+                            let k = &r.cache_key;
+                            r.first == first
+                                && r.input.len() > SYL_PIECES.whole
+                                && (k.after_number, k.ctx_u, k.ctx_v) == (after_number, ctx.u, ctx.v)
+                                && k.ctx_neural == ctx.neural()
+                                && k.eng.same_settings(&eng_sig)
+                        })
+                        .map(|r| Before { units: &r.input, pins: &r.cache_key.pins, best: &r.best, cuts: &r.cuts });
+                    let mut seen = self.decoded.borrow_mut();
+                    decode_pieces(&SYL_PIECES, &input, &pins, before, |from, to, words| {
+                        let ctx = piece_context(eng, &ctx, from, words);
+                        let key = RunCacheKey {
+                            input: input[from..to].to_vec(),
+                            pins: pins_within(&pins, from, to),
+                            after_number: after_number && from == 0,
+                            ctx_u: ctx.u,
+                            ctx_v: ctx.v,
+                            ctx_neural: ctx.neural().to_string(),
+                            eng: eng_sig.clone(),
+                        };
+                        let (pins, after_number) = (key.pins.clone(), key.after_number);
+                        seen.get_or(key, || {
+                            eng.convert_best_in_context(&input[from..to], &pins, after_number, &ctx)
+                                .map(|c| c.segments)
+                                .unwrap_or_default()
+                        })
+                    })
                 } else {
-                    eng.convert_best_in_context(&input, &pins, after_number, &ctx)
+                    let best: Vec<Segment> = eng
+                        .convert_best_in_context(&input, &pins, after_number, &ctx)
                         .map(|c| c.segments)
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                    if input.len() == SYL_PIECES.window {
+                        self.decoded.borrow_mut().get_or(cache_key.clone(), || best.clone());
+                    }
+                    (best, vec![input.len()])
                 };
-                runs.push(RunView { first, input, best, cache_key });
+                runs.push(RunView { first, input, best, cuts, cache_key });
             } else if let Item::Sym(_) = self.items[i] {
                 let first = i;
                 let mut tokens = Vec::new();
@@ -5040,13 +5542,47 @@ impl Session {
                     ctx_neural: ctx.neural().to_string(),
                     eng: eng_sig.clone(),
                 };
-                let best = if let Some(hit) = prev_stream_runs.iter().find(|r| r.cache_key == cache_key) {
-                    hit.best.clone()
+                let (best, cuts) = if let Some(hit) = prev_stream_runs.iter().find(|r| r.cache_key == cache_key) {
+                    (hit.best.clone(), hit.cuts.clone())
+                } else if tokens.len() > SYM_PIECES.whole {
+                    let before = prev_stream_runs
+                        .iter()
+                        .find(|r| {
+                            let k = &r.cache_key;
+                            r.first == first
+                                && r.tokens.len() > SYM_PIECES.whole
+                                && (k.after_number, k.ctx_u, k.ctx_v) == (after_number, ctx.u, ctx.v)
+                                && k.ctx_neural == ctx.neural()
+                                && k.eng.same_settings(&eng_sig)
+                        })
+                        .map(|r| Before { units: &r.tokens, pins: &r.cache_key.pins, best: &r.best, cuts: &r.cuts });
+                    let mut seen = self.decoded_stream.borrow_mut();
+                    decode_pieces(&SYM_PIECES, &tokens, &pins, before, |from, to, words| {
+                        let ctx = piece_context(eng, &ctx, from, words);
+                        let key = StreamRunCacheKey {
+                            tokens: tokens[from..to].to_vec(),
+                            pins: pins_within(&pins, from, to),
+                            after_number: after_number && from == 0,
+                            ctx_u: ctx.u,
+                            ctx_v: ctx.v,
+                            ctx_neural: ctx.neural().to_string(),
+                            eng: eng_sig.clone(),
+                        };
+                        let (pins, after_number) = (key.pins.clone(), key.after_number);
+                        seen.get_or(key, || {
+                            eng.convert_stream_best_in_context(&tokens[from..to], &pins, after_number, &ctx)
+                                .map(|c| c.segments)
+                                .unwrap_or_default()
+                        })
+                    })
                 } else {
                     let mut decoded = eng
                         .convert_stream_best_in_context(&tokens, &pins, after_number, &ctx)
                         .map(|c| c.segments)
                         .unwrap_or_default();
+                    if tokens.len() == SYM_PIECES.window {
+                        self.decoded_stream.borrow_mut().get_or(cache_key.clone(), || decoded.clone());
+                    }
                     // A single decoded syllable typed alone defaults to user_char / last_choice.
                     if pins.is_empty()
                         && decoded.len() == 1
@@ -5063,7 +5599,7 @@ impl Session {
                             }
                         }
                     }
-                    decoded
+                    (decoded, vec![tokens.len()])
                 };
                 // Show standalone untoned pure-digit Sym runs as raw digits in preedit (matching
                 // normal-mode Plan A1) until a non-digit key, tone, pin, or candidate menu joins them.
@@ -5087,7 +5623,7 @@ impl Session {
                 } else {
                     None
                 };
-                stream_runs.push(StreamRunView { first, tokens, best, raw_digits, cache_key });
+                stream_runs.push(StreamRunView { first, tokens, best, cuts, raw_digits, cache_key });
             } else {
                 i += 1;
             }

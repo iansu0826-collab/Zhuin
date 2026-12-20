@@ -42,13 +42,14 @@ fn pending_syllable_is_shown_as_bopomofo() {
 }
 
 #[test]
-fn space_is_first_tone_then_opens_candidates() {
+fn space_is_first_tone_then_a_space() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "w8 "); // 他 ㄊㄚ + space(first tone)
     assert_eq!(s.preedit(), "他");
     assert!(!s.is_choosing());
-    s.handle_key(&mut e, Key::Char(' '), false); // nothing pending -> candidates
-    assert!(s.is_choosing());
+    s.handle_key(&mut e, Key::Char(' '), false); // nothing pending -> a space
+    assert!(!s.is_choosing());
+    assert_eq!(s.preedit(), "他 ");
 }
 
 #[test]
@@ -130,7 +131,7 @@ fn full(s: &mut Session) {
 }
 
 #[test]
-fn half_width_shift_symbols_are_left_to_the_application() {
+fn idle_half_width_shift_symbols_are_left_to_the_application() {
     // Half-width: Shift+symbol keys give the application's own half-width symbols.
     let (mut e, mut s) = (engine(), Session::new());
     half(&mut s);
@@ -140,8 +141,8 @@ fn half_width_shift_symbols_are_left_to_the_application() {
     assert!(!s.handle_key(&mut e, Key::Char('['), false));
     assert_eq!(s.take_commit(), "");
     typ(&mut s, &mut e, "su3");
-    assert!(!s.handle_key(&mut e, Key::Char('/'), true)); // composition committed, key passes through
-    assert_eq!(s.take_commit(), "你");
+    assert!(s.handle_key(&mut e, Key::Char('/'), true)); // part of the composition (committed with it here)
+    assert_eq!(s.take_commit(), "你?");
 }
 
 #[test]
@@ -2482,9 +2483,9 @@ fn forgotten_english_keys_can_be_rescued_by_reconvert() {
     s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "Hello 你好");
     assert!(s.reconvert(&mut e, "su3cl3! Su3cl3"));
-    assert_eq!(s.preedit(), "你好!你好");
+    assert_eq!(s.preedit(), "你好! 你好");
     s.handle_key(&mut e, Key::Enter, false);
-    assert_eq!(s.take_commit(), "你好!你好");
+    assert_eq!(s.take_commit(), "你好! 你好");
     assert!(!s.reconvert(&mut e, "Hello"));
     assert!(!s.reconvert(&mut e, "ｈｅｌｌｏ"));
 
@@ -2528,5 +2529,222 @@ fn forgotten_english_keys_can_be_rescued_by_reconvert() {
         assert_eq!(rs.preedit(), "我想要買一台iPhone16作為生日禮物");
         rs.handle_key(&mut real_e, Key::Enter, false);
         assert_eq!(rs.take_commit(), "我想要買一台iPhone16作為生日禮物");
+    }
+}
+
+// ---------------------------------------------------------------- 0.21.5
+
+fn half_keep() -> Session {
+    let mut s = Session::new();
+    s.set_options(Options { commit_on_punct: false, ..Options::default() });
+    s
+}
+
+fn enter(s: &mut Session, e: &mut Engine, keys: &str) -> String {
+    for c in keys.chars() {
+        s.handle_key(e, Key::Char(c.to_ascii_lowercase()), c.is_ascii_uppercase());
+    }
+    s.handle_key(e, Key::Enter, false);
+    s.take_commit()
+}
+
+#[test]
+fn lone_punctuation_keys_with_enter_are_the_marks_themselves() {
+    let (mut e, mut s) = (engine(), half_keep());
+    for k in [".", ",", "/", ";", "-"] {
+        assert_eq!(enter(&mut s, &mut e, k), k);
+        assert_eq!(enter(&mut s, &mut e, &format!("su3cl3{k}")), format!("你好{k}"));
+        assert_eq!(enter(&mut s, &mut e, &format!("hello{k}")), format!("hello{k}"));
+        assert_eq!(enter(&mut s, &mut e, &format!("2025{k}")), format!("2025{k}"));
+        // moving the cursor does not turn the mark into a character either
+        typ(&mut s, &mut e, k);
+        s.handle_key(&mut e, Key::Left, false);
+        assert_eq!(enter(&mut s, &mut e, ""), k);
+        // nor does leaving the field
+        typ(&mut s, &mut e, k);
+        s.flush(&mut e);
+        assert_eq!(s.take_commit(), k);
+    }
+    assert_eq!(enter(&mut s, &mut e, "5."), "5.");
+    assert_eq!(enter(&mut s, &mut e, ".."), "..");
+    s.set_options(Options { full_width: true, commit_on_punct: false, ..Options::default() });
+    assert_eq!(enter(&mut s, &mut e, "."), "．");
+}
+
+#[test]
+fn symbol_keys_stay_in_the_composition() {
+    for full in [false, true] {
+        let (mut e, mut s) = (engine(), Session::new());
+        s.set_options(Options { full_width: full, auto_pair: false, commit_on_punct: false, ..Options::default() });
+        let keys = "1234567890-=[]\\;',./`".chars().map(|c| (c, true)).chain("=[]\\'".chars().map(|c| (c, false)));
+        for (c, shift) in keys {
+            typ(&mut s, &mut e, "su3");
+            assert!(s.handle_key(&mut e, Key::Char(c), shift), "{c:?} {shift}");
+            assert!(s.is_composing() && !s.has_commit(), "{c:?} {shift} must not commit");
+            assert_eq!(s.preedit().chars().count(), 2, "{c:?}: {}", s.preedit());
+            assert_eq!(s.preedit().chars().nth(1).unwrap().is_ascii(), !full);
+            typ(&mut s, &mut e, "cl3");
+            assert!(s.preedit().ends_with('好'), "{}", s.preedit());
+            s.reset();
+        }
+    }
+    // the words before it can still be chosen
+    let (mut e, mut s) = (engine(), half_keep());
+    typ(&mut s, &mut e, "g4");
+    s.handle_key(&mut e, Key::Char('/'), true);
+    s.handle_key(&mut e, Key::Down, false);
+    assert!(s.is_choosing());
+}
+
+#[test]
+fn space_types_a_space_and_never_chooses() {
+    for (full, sp) in [(false, " "), (true, "　")] {
+        let (mut e, mut s) = (engine(), Session::new());
+        s.set_options(Options { full_width: full, commit_on_punct: false, ..Options::default() });
+        assert_eq!(enter(&mut s, &mut e, "su3 cl3"), format!("你{sp}好"));
+        // an open list, the grid, the candidate actions and the bracket list: closed, nothing picked
+        for open in 0..4 {
+            typ(&mut s, &mut e, "g4");
+            let before = s.preedit().to_string();
+            if open == 3 {
+                ctrl(&mut s, &mut e, '[', false);
+            } else {
+                s.handle_key(&mut e, Key::Down, false);
+            }
+            if open == 1 {
+                s.handle_key(&mut e, Key::Tab, false);
+            }
+            if open == 2 {
+                assert!(s.open_candidate_menu(&mut e, 0));
+            }
+            assert!(s.is_choosing());
+            assert!(s.handle_key(&mut e, Key::Char(' '), false));
+            assert!(!s.is_choosing(), "case {open}");
+            assert!(s.preedit().starts_with(&before) && s.preedit().contains(sp), "case {open}: {}", s.preedit());
+            s.reset();
+        }
+        // the symbol menu with nothing composed
+        for keys in ["`", "`1"] {
+            typ(&mut s, &mut e, keys);
+            assert!(s.handle_key(&mut e, Key::Char(' '), false));
+            assert!(!s.is_choosing());
+            assert_eq!(s.take_commit(), sp);
+        }
+    }
+}
+
+#[test]
+fn codes_and_numbers_are_never_read_as_bopomofo() {
+    let (mut e, mut s) = (engine(), half_keep());
+    for code in ["b12345678", "b10302045", "b06901001", "r12921034", "410512345", "41047a001", "108", "room204"] {
+        assert_eq!(enter(&mut s, &mut e, code), code);
+        assert_eq!(enter(&mut s, &mut e, &format!("{code}su3cl3")), format!("{code}你好"));
+        assert_eq!(enter(&mut s, &mut e, &format!("{code}ji3")), format!("{code}我"));
+        assert_eq!(enter(&mut s, &mut e, &format!("{code}g4")), format!("{code}是"));
+        assert_eq!(enter(&mut s, &mut e, &format!("{code}wu0 ")), format!("{code}天"));
+    }
+    // 那2025 / 買20000 are not student numbers
+    assert_eq!(enter(&mut s, &mut e, "su32025"), "你2025");
+}
+
+#[test]
+fn backspace_and_delete_take_one_character_of_english() {
+    let (mut e, mut s) = (engine(), half_keep());
+    for word in ["hello", "b12345678"] {
+        typ(&mut s, &mut e, word);
+        typ(&mut s, &mut e, "su3"); // ends the word
+        s.handle_key(&mut e, Key::Backspace, false); // 你
+        for n in (2..word.len()).rev() {
+            s.handle_key(&mut e, Key::Backspace, false);
+            assert_eq!(s.preedit(), &word[..n]);
+        }
+        s.handle_key(&mut e, Key::Backspace, false);
+        s.handle_key(&mut e, Key::Backspace, false);
+        assert!(!s.is_composing(), "{}", s.preedit());
+    }
+    typ(&mut s, &mut e, "hellp ");
+    s.handle_key(&mut e, Key::Backspace, false);
+    s.handle_key(&mut e, Key::Backspace, false);
+    typ(&mut s, &mut e, "o"); // typing goes on in the word
+    assert_eq!(s.preedit(), "hello");
+    s.handle_key(&mut e, Key::Home, false);
+    s.handle_key(&mut e, Key::Delete, false);
+    assert_eq!(s.preedit(), "ello");
+}
+
+#[test]
+fn keys_turned_into_chinese_can_be_turned_back() {
+    let (mut e, mut s) = (engine(), half_keep());
+    for (keys, zh) in [("sucl3", "你好"), ("hellosu3", "hello你")] {
+        typ(&mut s, &mut e, "su3");
+        s.handle_key(&mut e, Key::Char('/'), true);
+        typ(&mut s, &mut e, keys);
+        assert_eq!(s.preedit(), format!("你?{zh}"));
+        s.handle_key(&mut e, Key::Down, false);
+        let row = s.page_candidates().iter().position(|(_, t)| t == keys).expect("typed keys offered");
+        s.select_row(&mut e, row);
+        assert_eq!(s.preedit(), format!("你?{keys}"));
+        s.reset();
+    }
+}
+
+#[test]
+fn long_compositions_lose_no_keys() {
+    let (mut e, mut s) = (engine(), half_keep());
+    typ(&mut s, &mut e, &"su3cl3".repeat(60));
+    assert_eq!(s.preedit().chars().count(), 120);
+    assert_eq!(enter(&mut s, &mut e, ""), "你好".repeat(60));
+}
+
+#[test]
+fn long_compositions_survive_edits_anywhere() {
+    // Long runs are decoded in pieces that are kept between keys; whatever is edited, the text must
+    // be the one that typing the result afresh would give.
+    let words = [("su3cl3", "你好"), ("g4", "是"), ("ji3", "我")];
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rand = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    for _ in 0..20 {
+        let (mut e, mut s) = (engine(), Session::new());
+        s.set_options(Options { commit_on_punct: false, ..Options::default() });
+        let mut model: Vec<char> = Vec::new();
+        while model.len() < 130 {
+            let (k, t) = words[rand(3)];
+            typ(&mut s, &mut e, k);
+            model.extend(t.chars());
+        }
+        let mut at = model.len();
+        for _ in 0..60 {
+            for _ in 0..rand(45) {
+                s.handle_key(&mut e, Key::Left, false);
+                at = at.saturating_sub(1);
+            }
+            for _ in 0..rand(30) {
+                s.handle_key(&mut e, Key::Right, false);
+                at = (at + 1).min(model.len());
+            }
+            if rand(3) == 0 && at > 0 {
+                // whole words only, so the expected text is known
+                let n = if model[at - 1] == '好' { 2 } else if model[at - 1] == '你' { 0 } else { 1 };
+                for _ in 0..n {
+                    s.handle_key(&mut e, Key::Backspace, false);
+                    at -= 1;
+                    model.remove(at);
+                }
+            } else if at == 0 || model[at - 1] != '你' {
+                let (k, t) = words[rand(3)];
+                typ(&mut s, &mut e, k);
+                for c in t.chars() {
+                    model.insert(at, c);
+                    at += 1;
+                }
+            }
+            // 好事 is a word, also across a cut
+            assert_eq!(s.preedit(), model.iter().collect::<String>().replace("好是", "好事"));
+        }
     }
 }

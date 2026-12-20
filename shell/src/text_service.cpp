@@ -3,6 +3,7 @@
 #include "trace.h"
 #include <inputscope.h>
 #include <shellapi.h>
+#include <memory>
 #include <new>
 #include <vector>
 
@@ -46,6 +47,52 @@ class EditSession : public ITfEditSession {
   IUnknown* holdOwner_ = nullptr;
   ITfContext* holdCtx_ = nullptr;
 };
+
+// From msctf itself: in a program that never initialised COM, CoCreateInstance fails.
+ITfCategoryMgr* CreateCategoryMgr() {
+  ITfCategoryMgr* cat = nullptr;
+  using Create = HRESULT(WINAPI*)(ITfCategoryMgr**);
+  HMODULE ctf = GetModuleHandleW(L"msctf.dll");
+  auto create = ctf ? reinterpret_cast<Create>(reinterpret_cast<void*>(GetProcAddress(ctf, "TF_CreateCategoryMgr"))) : nullptr;
+  if (create && SUCCEEDED(create(&cat)) && cat) return cat;
+  cat = nullptr;
+  if (FAILED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr,
+                              reinterpret_cast<void**>(&cat))))
+    return nullptr;
+  return cat;
+}
+
+void CaretAtEnd(TfEditCookie ec, ITfContext* ctx, ITfRange* range) {
+  ITfRange* end = nullptr;
+  if (FAILED(range->Clone(&end)) || !end) return;
+  end->Collapse(ec, TF_ANCHOR_END);
+  TF_SELECTION sel = {};
+  sel.range = end;
+  sel.style.ase = TF_AE_NONE;
+  sel.style.fInterimChar = FALSE;
+  ctx->SetSelection(ec, 1, &sel);
+  end->Release();
+}
+
+bool SameObject(IUnknown* a, IUnknown* b) {
+  if (!a || !b) return a == b;
+  IUnknown *ua = nullptr, *ub = nullptr;
+  a->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&ua));
+  b->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&ub));
+  const bool same = ua == ub;
+  if (ua) ua->Release();
+  if (ub) ub->Release();
+  return same;
+}
+
+// Removes the underline: a program that ends the composition itself keeps the text as it is.
+void ClearUnderline(TfEditCookie ec, ITfContext* ctx, ITfRange* range) {
+  ITfProperty* prop = nullptr;
+  if (ctx && SUCCEEDED(ctx->GetProperty(GUID_PROP_ATTRIBUTE, &prop)) && prop) {
+    prop->Clear(ec, range);
+    prop->Release();
+  }
+}
 
 bool IsProcessElevatedOrSystem() {
   static const bool restricted = []() -> bool {
@@ -237,6 +284,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD f
   resetSentences_ = settings_.resetSentences;
   reloadLearning_ = settings_.reloadLearning;
   exe_ = CurrentExeName();
+  excel_ = _wcsicmp(exe_.c_str(), L"excel.exe") == 0;
   chinese_ = settings_.startChinese;
   if (settings_.appModes) {  // this program's own mode, remembered or English for terminals / editors
     const int mode = LoadAppMode(exe_);
@@ -285,9 +333,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD f
     source->AdviseSink(IID_ITfThreadFocusSink, static_cast<ITfThreadFocusSink*>(this), &threadFocusSinkCookie_);
     source->Release();
   }
-  ITfCategoryMgr* cat = nullptr;
-  if (SUCCEEDED(CoCreateInstance(CLSID_TF_CategoryMgr, nullptr, CLSCTX_INPROC_SERVER, IID_ITfCategoryMgr,
-                                 reinterpret_cast<void**>(&cat)))) {
+  if (ITfCategoryMgr* cat = CreateCategoryMgr()) {
     cat->RegisterGUID(c_guidDisplayAttr, &displayAttrAtom_);
     cat->RegisterGUID(c_guidDisplayAttrSel, &displayAttrSelAtom_);
     cat->RegisterGUID(c_guidDisplayAttrWord, &displayAttrWordAtom_);
@@ -361,6 +407,23 @@ STDMETHODIMP TextService::OnKillThreadFocus() {
 
 STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev) {
   if (focus != prev) {
+    // carried_ with nothing in the document: the editor announced by the last change is here.
+    const bool entering = EnteringEdit() || (carried_ && !composition_ && compKeys_ == 1 && engine_.Composing());
+    Trace(L"focus change composing=%d keys=%u comp=%p entering=%d", engine_.Composing() ? 1 : 0, compKeys_,
+          static_cast<void*>(composition_), entering ? 1 : 0);
+    if (entering) {
+      carried_ = true;
+      DropComposition(L"");
+      HideCandidates();
+      ITfContext* top = nullptr;
+      if (focus && SUCCEEDED(focus->GetTop(&top)) && top) {
+        RefreshField(top);
+        if (field_ == Field::Secure) engine_.Reset();
+        ContinueIn(top);
+        top->Release();
+      }
+      return S_OK;
+    }
     if (engine_.Composing() || engine_.Choosing()) AbortAndReset();
     engine_.ClearHistory();
     field_ = Field::Normal;  // checked again on focus context and with the next key
@@ -615,6 +678,12 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
       *eaten = FALSE;  // the program types the key after the committed text
       return S_OK;
     case Act::Engine: {
+      if (!engine_.Composing()) {
+        compKeys_ = 0;
+        compStart_ = GetTickCount64();
+        carried_ = false;
+      }
+      ++compKeys_;
       bool handled = engine_.Key(k.code, k.shift);
       ApplyResult(ctx);
       *eaten = handled ? TRUE : FALSE;
@@ -1223,37 +1292,41 @@ void TextService::ApplyResult(ITfContext* ctx, bool async) {
   };
   ApplyState st{std::move(commit), move, composing, choosing, std::move(pre), caret, sel, word, std::move(notice),
                 std::move(hint)};
-  HRESULT hr = Run(
-      ctx,
-      [this, ctx, st](TfEditCookie ec) -> HRESULT {
-        int arrowVk = 0, arrowTimes = 0;
-        if (!st.commit.empty()) {
-          const bool stepped =
-              st.move > 0 && !composition_ && st.commit.size() == 1 && CheckNextCharInSession(ec, ctx, st.commit[0]);
-          if (stepped) {
-            arrowVk = VK_RIGHT;
-            arrowTimes = 1;
-          } else {
-            EndCompositionWith(ec, ctx, &st.commit);
-            if (st.move < 0) {
-              arrowVk = VK_LEFT;
-              arrowTimes = -st.move;
-            }
-          }
+  const unsigned seq = ++applySeq_;
+  auto edit = [this, ctx, st, seq](TfEditCookie ec) -> HRESULT {
+    // Run late, after another key: what that key showed is newer.
+    if (seq != applySeq_ && st.commit.empty()) return S_OK;
+    int arrowVk = 0, arrowTimes = 0;
+    if (!st.commit.empty()) {
+      const bool stepped =
+          st.move > 0 && !composition_ && st.commit.size() == 1 && CheckNextCharInSession(ec, ctx, st.commit[0]);
+      if (stepped) {
+        arrowVk = VK_RIGHT;
+        arrowTimes = 1;
+      } else {
+        EndCompositionWith(ec, ctx, &st.commit);
+        if (st.move < 0) {
+          arrowVk = VK_LEFT;
+          arrowTimes = -st.move;
         }
-        if (st.composing) {
-          SetCompositionText(ec, ctx, st.pre, st.caret, st.sel, st.word);
-        } else if (st.commit.empty() && composition_) {
-          std::wstring empty;
-          EndCompositionWith(ec, ctx, &empty);
-        }
-        if (!st.composing && st.choosing) AnchorAtCaretInSession(ec, ctx);
-        if (arrowTimes > 0) PressArrows(static_cast<WORD>(arrowVk), arrowTimes);
-        FinishNoticeAndHint(st.composing, st.notice, st.hint);
-        return S_OK;
-      },
-      async);
+      }
+    }
+    if (st.composing && seq == applySeq_) {
+      SetCompositionText(ec, ctx, st.pre, st.caret, st.sel, st.word);
+    } else if (!st.composing && st.commit.empty() && composition_) {
+      std::wstring empty;
+      EndCompositionWith(ec, ctx, &empty);
+    }
+    if (!st.composing && st.choosing) AnchorAtCaretInSession(ec, ctx);
+    if (arrowTimes > 0) PressArrows(static_cast<WORD>(arrowVk), arrowTimes);
+    FinishNoticeAndHint(st.composing, st.notice, st.hint);
+    return S_OK;
+  };
+  HRESULT hr = Run(ctx, edit, async);
+  // A program busy with the key itself may refuse an edit right now; the text must not get lost.
+  if (!async && hr == TF_E_SYNCHRONOUS) hr = Run(ctx, edit, true);
   if (FAILED(hr)) {
+    Trace(L"edit failed %08lx", static_cast<unsigned long>(hr));
     FinishNoticeAndHint(st.composing, st.notice, st.hint);
   }
 }
@@ -1368,41 +1441,82 @@ void TextService::AbortAndReset(bool keepInside) {
   std::wstring text = engine_.TakeCommit(&move);
   const int back = (keepInside && move < 0) ? -move : 0;  // ended inside a bracket pair: the caret stays inside
   HideCandidates();
-  if (composition_ && composingCtx_) {
-    ITfContext* ctx = composingCtx_;
-    ctx->AddRef();
-    HRESULT hr = Run(ctx, [this, ctx, text, back](TfEditCookie ec) {
-      HRESULT r = EndCompositionWith(ec, ctx, &text);
-      if (back > 0) PressArrows(VK_LEFT, back);
-      return r;
-    });
-    if (hr == TF_E_SYNCHRONOUS) {
-      // Called outside a key event (e.g. focus loss / language bar): retry asynchronously and let
-      // EndCompositionWith release composition_ / composingCtx_ once the edit session executes.
-      HRESULT ahr = Run(
-          ctx,
-          [this, ctx, text, back](TfEditCookie ec) {
-            HRESULT r = EndCompositionWith(ec, ctx, &text);
-            if (back > 0) PressArrows(VK_LEFT, back);
-            return r;
-          },
-          true);
-      ctx->Release();
-      if (SUCCEEDED(ahr)) return;
-    } else {
-      ctx->Release();
-    }
-  }
-  SafeRelease(composition_);
-  SafeRelease(composingCtx_);
+  DropComposition(text, back);
 }
 
-STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie, ITfComposition*) {
+// Ends the composition in the document with `text`. It is let go of at once: an edit session that
+// runs later works on that very composition, never on one the next keys have started.
+void TextService::DropComposition(const std::wstring& text, int back) {
+  ++applySeq_;  // an update still on its way belongs to it
+  if (!composition_ || !composingCtx_) {
+    SafeRelease(composition_);
+    SafeRelease(composingCtx_);
+    return;
+  }
+  auto release = [](IUnknown* p) { p->Release(); };
+  std::shared_ptr<ITfComposition> comp(composition_, release);
+  std::shared_ptr<ITfContext> ctx(composingCtx_, release);
+  composition_ = nullptr;
+  composingCtx_ = nullptr;
+  auto finish = [comp, ctx, text, back](TfEditCookie ec) {
+    FinishComposition(ec, ctx.get(), comp.get(), &text);
+    if (back > 0) PressArrows(VK_LEFT, back);
+    return S_OK;
+  };
+  HRESULT hr = Run(ctx.get(), finish);
+  // Outside a key event (focus loss, language bar) the document may only be edited later.
+  if (hr == TF_E_SYNCHRONOUS) hr = Run(ctx.get(), finish, true);
+  if (FAILED(hr)) {
+    // No edit session at all: the composition is at least ended, and OnCompositionTerminated
+    // takes its underline away.
+    Trace(L"drop composition failed %08lx", static_cast<unsigned long>(hr));
+    ITfContextOwnerCompositionServices* own = nullptr;
+    if (SUCCEEDED(ctx->QueryInterface(IID_ITfContextOwnerCompositionServices, reinterpret_cast<void**>(&own))) && own) {
+      own->TerminateComposition(nullptr);
+      own->Release();
+    }
+  }
+}
+
+bool TextService::EnteringEdit() {
+  return excel_ && !carried_ && composition_ && compKeys_ == 1 && engine_.Composing() && GetTickCount64() - compStart_ < 1500;
+}
+
+void TextService::ContinueIn(ITfContext* ctx) {
+  Trace(L"continue in %p composing=%d", static_cast<void*>(ctx), engine_.Composing() ? 1 : 0);
+  if (engine_.Composing()) ApplyResult(ctx, true);
+}
+
+STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ec, ITfComposition* comp) {
   // The application ended our composition (e.g. the user clicked elsewhere).
-  engine_.Reset();
-  HideCandidates();
+  const bool current = composition_ && (!comp || SameObject(comp, composition_));
+  const bool entering = current && EnteringEdit();
+  Trace(L"terminated current=%d composing=%d keys=%u entering=%d", current ? 1 : 0, engine_.Composing() ? 1 : 0, compKeys_,
+        entering ? 1 : 0);
+  ITfComposition* ended = comp ? comp : composition_;
+  ITfRange* range = nullptr;
+  if (ended && SUCCEEDED(ended->GetRange(&range)) && range) {
+    ITfContext* ctx = nullptr;
+    range->GetContext(&ctx);
+    if (entering) range->SetText(ec, 0, L"", 0);  // typed again in the cell's editor
+    ClearUnderline(ec, ctx, range);
+    SafeRelease(ctx);
+    range->Release();
+  }
+  if (!current) return S_OK;  // one we had let go of already
+  ++applySeq_;
   SafeRelease(composition_);
   SafeRelease(composingCtx_);
+  HideCandidates();
+  if (entering) {
+    carried_ = true;
+    if (ITfContext* ctx = FocusContext()) {
+      ContinueIn(ctx);
+      ctx->Release();
+    }
+    return S_OK;
+  }
+  engine_.Reset();
   return S_OK;
 }
 
@@ -1442,6 +1556,8 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
     }
     range->Release();
     range = nullptr;
+    Trace(L"start composition ctx=%p hr=%08lx comp=%p keys=%u", static_cast<void*>(ctx), static_cast<unsigned long>(hr),
+          static_cast<void*>(composition_), compKeys_);
     if (FAILED(hr) || !composition_) return FAILED(hr) ? hr : E_FAIL;
     composingCtx_ = ctx;
     composingCtx_->AddRef();
@@ -1512,18 +1628,6 @@ HRESULT TextService::SetCompositionText(TfEditCookie ec, ITfContext* ctx, const 
 
 // Replaces the composition text with *finalText (if given), clears the underline and ends the composition.
 HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const std::wstring* finalText) {
-  // The caret at the end of `range`.
-  auto caretAt = [&](ITfRange* range) {
-    ITfRange* end = nullptr;
-    if (FAILED(range->Clone(&end)) || !end) return;
-    end->Collapse(ec, TF_ANCHOR_END);
-    TF_SELECTION sel = {};
-    sel.range = end;
-    sel.style.ase = TF_AE_NONE;
-    sel.style.fInterimChar = FALSE;
-    ctx->SetSelection(ec, 1, &sel);
-    end->Release();
-  };
   if (!composition_) {
     // Not composing (e.g. direct punctuation): insert at the selection.
     if (finalText && !finalText->empty()) {
@@ -1532,7 +1636,7 @@ HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const 
         ITfRange* range = nullptr;
         if (SUCCEEDED(insert->InsertTextAtSelection(ec, 0, finalText->c_str(), static_cast<LONG>(finalText->size()), &range)) &&
             range)
-          caretAt(range);  // Word leaves the caret before the inserted text (，。、 typed alone)
+          CaretAtEnd(ec, ctx, range);  // Word leaves the caret before the inserted text (，。、 typed alone)
         SafeRelease(range);
         insert->Release();
       }
@@ -1540,19 +1644,20 @@ HRESULT TextService::EndCompositionWith(TfEditCookie ec, ITfContext* ctx, const 
     return S_OK;
   }
 
-  ITfRange* range = nullptr;
-  if (SUCCEEDED(composition_->GetRange(&range)) && range) {
-    if (finalText) range->SetText(ec, 0, finalText->c_str(), static_cast<LONG>(finalText->size()));
-    ITfProperty* prop = nullptr;
-    if (SUCCEEDED(ctx->GetProperty(GUID_PROP_ATTRIBUTE, &prop))) {
-      prop->Clear(ec, range);
-      prop->Release();
-    }
-    caretAt(range);  // after the committed text
-    range->Release();
-  }
-  composition_->EndComposition(ec);
+  FinishComposition(ec, ctx, composition_, finalText);
   SafeRelease(composition_);
   SafeRelease(composingCtx_);
   return S_OK;
+}
+
+// The same for a composition that may not be the current one any more.
+void TextService::FinishComposition(TfEditCookie ec, ITfContext* ctx, ITfComposition* comp, const std::wstring* finalText) {
+  ITfRange* range = nullptr;
+  if (SUCCEEDED(comp->GetRange(&range)) && range) {
+    if (finalText) range->SetText(ec, 0, finalText->c_str(), static_cast<LONG>(finalText->size()));
+    ClearUnderline(ec, ctx, range);
+    CaretAtEnd(ec, ctx, range);  // after the committed text
+    range->Release();
+  }
+  comp->EndComposition(ec);
 }

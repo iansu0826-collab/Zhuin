@@ -149,11 +149,16 @@ fn run(seed: u64, steps: usize) -> (Duration, usize, usize) {
     let (mut slowest, mut slow_len, mut longest, mut slow_what) = (Duration::ZERO, 0, 0, String::new());
     let mut history: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     let mut cur_opts = String::from("options default");
+    // Every other seed rarely ends the composition: long ones, up to the limit.
+    let long = seed % 2 == 0;
     for step in 0..steps {
         let t = Instant::now();
         let what = match r.below(1000) {
             0..=879 => {
-                let (k, shift) = random_key(&mut r);
+                let (mut k, shift) = random_key(&mut r);
+                if long && matches!(k, Key::Enter | Key::Esc) && r.chance(97) {
+                    k = Key::Char(TYPING.as_bytes()[r.below(TYPING.len() as u64) as usize] as char);
+                }
                 let _ = s.would_handle(k, shift);
                 s.handle_key(&mut e, k, shift);
                 format!("key {k:?}{}", if shift { " +shift" } else { "" })
@@ -185,6 +190,7 @@ fn run(seed: u64, steps: usize) -> (Duration, usize, usize) {
                 s.toggle_grid(&mut e);
                 "toggle grid".to_string()
             }
+            975..=988 if long && r.chance(90) => "nothing".to_string(),
             975..=984 => {
                 s.flush(&mut e);
                 "flush".to_string()

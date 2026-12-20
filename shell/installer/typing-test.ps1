@@ -338,10 +338,24 @@ if ($edgeOk) {
   function EdgeClear { [T]::Chord([uint16[]](0x11), 0x41); [T]::Tap(0x2E); Start-Sleep -Milliseconds 300 }
   function EdgeCase($name, $want) { $got = EdgeState; Write-Host "INFO  edge $name -> $got"; Check "Edge: $name gives $want" ($got -eq $want) }
   $nh = [regex]::Unescape('\u4f60\u597d')   # the sample model's su3cl3
-  # Default Chinese mode is half-width: symbol keys pass through after Chinese text, while
+  # Default Chinese mode is half-width: symbol keys join the composition (Enter only commits), while
   # Ctrl+punctuation with nothing composed still inserts full-width Chinese punctuation.
   EdgeClear; [T]::Type('su3cl3+'); [T]::Tap(0x0D)
-  EdgeCase "half width (default) su3cl3 + Enter" ('"' + $nh + '+\n"|4')
+  EdgeCase "half width (default) su3cl3 + Enter" ('"' + $nh + '+\n"|4')   # punctuation commits (the default)
+  # With that setting off, symbols and spaces stay in the composition until Enter.
+  [void][T]::WritePrivateProfileString('Zhuin', 'CommitOnPunct', '0', $ini)
+  Start-Sleep -Seconds 1
+  EdgeClear; [T]::Type('su3cl3?'); [T]::Tap(0x1B); EdgeCase "su3cl3 ? Esc (not committed)" '""|0'
+  EdgeClear; [T]::Type('su3cl3?'); [T]::Tap(0x0D); EdgeCase "su3cl3 ? Enter" ('"' + $nh + '?"|3')
+  EdgeClear; [T]::Type('su3cl3 '); [T]::Tap(0x0D); EdgeCase "su3cl3 Space Enter" ('"' + $nh + ' "|3')
+  EdgeClear; [T]::Type('.'); [T]::Tap(0x0D); EdgeCase ". Enter" '"."|1'
+  EdgeClear; [T]::Type('b12345678'); [T]::Tap(0x08); [T]::Tap(0x0D); EdgeCase "b12345678 Backspace Enter" '"b1234567"|8'
+  # The focus leaves in the middle of a composition: the text stays once, and typing goes on.
+  EdgeClear; [T]::Type('su3cl3'); [void][T]::Focus($wh); [void][T]::Focus($eh)
+  EdgeCase "su3cl3 and the focus leaves" ('"' + $nh + '"|2')
+  [T]::Type('su3cl3'); [T]::Tap(0x0D); EdgeCase "typing goes on" ('"' + $nh + $nh + '"|4')
+  [void][T]::WritePrivateProfileString('Zhuin', 'CommitOnPunct', '1', $ini)
+  Start-Sleep -Seconds 1
   EdgeClear
   [T]::Chord([uint16[]](0x11), 0xBC); EdgeCase "Ctrl+, alone" ('"' + [regex]::Unescape('\uff0c') + '"|1')
   [T]::Chord([uint16[]](0x11), 0xBE); EdgeCase "Ctrl+. alone" ('"' + [regex]::Unescape('\uff0c\u3002') + '"|2')
@@ -368,6 +382,30 @@ if ($edgeOk) {
   [T]::Chord([uint16[]](0x10), 0x20)   # back to half width
   Stop-Process -Id $ep.Id -Force -ErrorAction SilentlyContinue
   Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+}
+
+# Excel (where installed): the first key opens the cell's editor, which ends the composition.
+$xl = try { New-Object -ComObject Excel.Application } catch { $null }
+Write-Host "--- Excel: $(if ($xl) { $xl.Version } else { 'not installed, skipped' })"
+if ($xl) {
+  $xl.Visible = $true; $xl.DisplayAlerts = $false
+  $book = $xl.Workbooks.Add(); $sheet = $book.ActiveSheet
+  $nh = [regex]::Unescape('\u4f60\u597d')
+  $xh = [IntPtr]$xl.Hwnd
+  Check 'Excel in the foreground' ([T]::Focus($xh))
+  for ($i = 0; $i -lt 5 -and -not ([T]::Layout($xh)).EndsWith('0404'); $i++) { [T]::RequestChinese($xh); Start-Sleep -Seconds 1 }
+  Start-Sleep -Seconds 2
+  $sheet.Cells.Item(2, 1).Value2 = 'old'
+  foreach ($row in 1..4) {   # an empty cell, one with content, and two more in the same session
+    $sheet.Cells.Item($row, 1).Select() | Out-Null
+    [T]::Type('su3cl3'); [T]::Tap(0x0D); [T]::Tap(0x0D); Start-Sleep -Milliseconds 500
+    $got = "$($sheet.Cells.Item($row, 1).Value2)"
+    Check "Excel A$row received '$nh' (got '$got')" ($got -eq $nh)
+  }
+  $sheet.Cells.Item(5, 1).Value2 = 'x'; $sheet.Cells.Item(5, 1).Select() | Out-Null
+  [T]::Tap(0x71); [T]::Type('su3cl3'); [T]::Tap(0x0D); [T]::Tap(0x0D); Start-Sleep -Milliseconds 500   # F2
+  Check "Excel F2 appends (got '$($sheet.Cells.Item(5, 1).Value2)')" ("$($sheet.Cells.Item(5, 1).Value2)" -eq "x$nh")
+  $book.Close($false); $xl.Quit()
 }
 
 if ($UpgradeMsi) {

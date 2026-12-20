@@ -185,7 +185,7 @@ fn toneless_mixed_optional_tones_and_prefix_light_tone() {
 }
 
 #[test]
-fn toneless_space_locks_tone1_then_opens_candidates() {
+fn toneless_space_locks_tone1_then_types_a_space() {
     let mut eng = build_engine();
     let mut s = toneless_session();
 
@@ -195,8 +195,11 @@ fn toneless_space_locks_tone1_then_opens_candidates() {
     assert!(!s.is_choosing());
     assert_eq!(s.preedit(), "媽");
 
-    // 2nd Space opens candidate list because trailing syllable is already locked.
+    // 2nd Space types a space because the trailing syllable is already locked; Down opens the list.
     s.handle_key(&mut eng, Key::Char(' '), false);
+    assert!(!s.is_choosing());
+    assert_eq!(s.preedit(), "媽 ");
+    s.handle_key(&mut eng, Key::Down, false);
     assert!(s.is_choosing());
     assert!(s.page_candidates().iter().any(|(_, t)| t == "媽"));
 
@@ -572,4 +575,13 @@ fn toneless_adjacent_key_typo_is_corrected() {
     assert_eq!(type_and_commit(&mut s, &mut e, "ducl"), "你好");
     // Typed correctly, the same words still come out.
     assert_eq!(type_and_commit(&mut s, &mut e, "sucl"), "你好");
+}
+
+#[test]
+fn toneless_lone_punctuation_keys_are_the_marks_themselves() {
+    let mut eng = build_engine();
+    for k in [".", ",", "/", ";", "-"] {
+        let mut s = toneless_session();
+        assert_eq!(type_and_commit(&mut s, &mut eng, k), k);
+    }
 }
