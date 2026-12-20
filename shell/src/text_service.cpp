@@ -430,6 +430,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
     fieldOverride_ = false;
     autoClosed_ = 0;
     lastFieldCtx_ = nullptr;
+    readableCtx_ = nullptr;
     Trace(L"focus %p immersive=%d", static_cast<void*>(focus), Immersive() ? 1 : 0);
     engine_.SetPrivate(restrictedContext_);
     CheckReload(true);
@@ -592,6 +593,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, B
   KeyInfo k;
   wchar_t w = 0;
   *eaten = (wp != VK_SHIFT && Decide(wp, lp, &k, &w) != Act::None) ? TRUE : FALSE;
+  if (!*eaten) EndParagraph(wp);  // most programs send no OnKeyDown for a key not eaten here
   // Programs with their own TSF key handling (WPF, XAML, Start search) only pass on keys that
   // were eaten here, so a lone Shift is watched in the test calls too (OnTestKeyUp).
   shiftAlone_ = (wp == VK_SHIFT && field_ != Field::Secure && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) &&
@@ -632,6 +634,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   if (fresh && act == Act::Engine && field_ != Field::Secure && TextBeforeCaret(ctx, &before)) engine_.SetContext(before);
   switch (act) {
     case Act::None:
+      EndParagraph(wp);
       // A key the IME does not take while associated phrases are shown: close the list.
       if (engine_.Choosing() && !engine_.Composing()) {
         engine_.Reset();
@@ -948,6 +951,14 @@ void TextService::AnchorAtCaret(ITfContext* ctx) {
   });
 }
 
+// Chat programs empty the box on Enter, so the document cannot show that the message ended: without
+// this the next message would be converted as the continuation of the one just sent.
+void TextService::EndParagraph(WPARAM vk) {
+  if (vk != VK_RETURN || engine_.Composing()) return;
+  engine_.ClearHistory();
+  Trace(L"context cleared: Enter passed to the program");
+}
+
 bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
   bool ok = false;
   auto* session = new (std::nothrow) EditSession([&](TfEditCookie ec) -> HRESULT {
@@ -961,10 +972,15 @@ bool TextService::TextBeforeCaret(ITfContext* ctx, std::wstring* out) {
       wchar_t buf[65] = {};
       ULONG n = 0;
       // moved == 0: the caret is at the start, or (IMM32 programs such as the classic Notepad:
-      // TSF sees only the composition) the text cannot be read. Either way keep the context
-      // the engine has from the last commit.
+      // TSF sees only the composition) the text cannot be read. Where text has been read before
+      // it is the start (a message sent with the mouse): nothing before the caret. Otherwise keep
+      // the context the engine has from the last commit.
       if (moved < 0 && SUCCEEDED(r->GetText(ec, 0, buf, 64, &n))) {
         out->assign(buf, n);
+        ok = true;
+        if (n > 0) readableCtx_ = ctx;
+      } else if (moved == 0 && ctx == readableCtx_ && !transitory_) {
+        out->clear();
         ok = true;
       }
     }

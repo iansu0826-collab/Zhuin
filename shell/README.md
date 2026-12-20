@@ -21,7 +21,7 @@
 ### 外殼的實作重點
 
 - **按鍵**：`ITfKeyEventSink` 收按鍵（`OnTestKeyDown` 與 `OnKeyDown` 用同一個 `Decide` 判斷，不會不一致）；Ctrl＋Alt＋R 以 `ITfKeystrokeMgr::PreserveKey` 註冊（按鍵事件收不到 Alt 組合鍵）。
-- **前文與重新轉換**：開始新的一段時以同步讀取的 edit session 取游標前 16 個字（`TextBeforeCaret`）；重新轉換把選取範圍（或游標前的中文字）設為 selection，再在上面開始組字，所以 Enter 取代原文、Esc 放回原文。
+- **前文與重新轉換**：開始新的一段時以同步讀取的 edit session 取游標前最多 64 個字（`TextBeforeCaret`），讀不到時沿用先前送出的字；輸入法沒有用掉的 Enter（送出訊息、換行）會清除前文，曾讀到文字的輸入框變空時（用滑鼠按「傳送」）也視為沒有前文；重新轉換把選取範圍（或游標前的中文字）設為 selection，再在上面開始組字，所以 Enter 取代原文、Esc 放回原文。
 - **欄位**：input scope 為密碼／PIN、或 `GUID_COMPARTMENT_KEYBOARD_DISABLED`、`GUID_COMPARTMENT_EMPTYCONTEXT` 時不組字；`IS_PRIVATE` 時照常打字但不學習。
 - **引擎**：`EngineHost` 以 `LoadLibrary` 載入 `zhuin_ffi.dll`，每個程式共用一份引擎（模型、詞庫、學習），每個執行緒的文字服務各有一個輸入工作階段，所有呼叫以同一把鎖依序執行；文件取得焦點時在背景載入，之後保留到程式結束（學習紀錄每次送出就寫入檔案）。
 - **候選視窗**：Direct2D／DirectWrite 自繪的彈出視窗；另實作 `ITfCandidateListUIElementBehavior`（UI-less）。

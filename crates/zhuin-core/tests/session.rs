@@ -2748,3 +2748,25 @@ fn long_compositions_survive_edits_anywhere() {
         }
     }
 }
+
+/// A message that was sent (Enter passed to the program) is not the text before the next one.
+#[test]
+fn cleared_history_starts_the_next_message_afresh() {
+    let mut e = engine();
+    let mut s = Session::new();
+    typ(&mut s, &mut e, "su3cl3");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "你好");
+
+    // Without a break the sent text is the context of what follows.
+    typ(&mut s, &mut e, "su3");
+    assert!(s.inspect_xray_json(&e).contains("\"context\":\"你好\""), "{}", s.inspect_xray_json(&e));
+    s.reset();
+
+    s.clear_history();
+    typ(&mut s, &mut e, "su3");
+    assert!(s.inspect_xray_json(&e).contains("\"context\":\"\""), "{}", s.inspect_xray_json(&e));
+    let mut fresh = Session::new();
+    typ(&mut fresh, &mut e, "su3");
+    assert_eq!(s.preedit(), fresh.preedit());
+}

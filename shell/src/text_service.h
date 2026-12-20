@@ -117,6 +117,7 @@ class TextService : public ITfTextInputProcessorEx,
   Field CheckField(ITfContext* ctx);
   void RefreshField(ITfContext* ctx);
   bool TextBeforeCaret(ITfContext* ctx, std::wstring* out);  // up to 64 characters; false if unreadable
+  void EndParagraph(WPARAM vk);  // Enter the program gets (send, new line): the next text starts afresh
   bool StartReconversion(ITfContext* ctx);        // Ctrl+Alt+R: the selection (or last word) back into the composition
   void SetChinese(bool on, bool remember);
 
@@ -178,6 +179,7 @@ class TextService : public ITfTextInputProcessorEx,
   // seen through TSF: the caret cannot be placed reliably, so nothing is paired there).
   int autoClosed_ = 0;
   bool transitory_ = false;
+  ITfContext* readableCtx_ = nullptr;  // text before the caret was read here (compared only, not AddRef'd)
   static bool Transitory(ITfContext* ctx);
   bool InsertPair(ITfContext* ctx, wchar_t open);  // "()" with the caret between
   bool StepOver(ITfContext* ctx, wchar_t close);   // the next character is `close`: move past it
