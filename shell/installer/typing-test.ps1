@@ -139,6 +139,12 @@ $movie = [regex]::Unescape('\u96fb\u5f71')         # the lexicon word
 [IO.File]::AppendAllText((Join-Path $userDir 'user_words.tsv'), $shopMovie + "`t" + [regex]::Unescape('\u3109\u3127\u3122\u02cb \u3127\u3125\u02c7') + "`r`n", (New-Object Text.UTF8Encoding $false))
 # The IME's diagnostic log (zhuin-trace.log in each program's temporary folder), shown at the end.
 [void][T]::WritePrivateProfileString('Zhuin', 'Trace', '1', (Join-Path $userDir 'settings.ini'))
+# An ordinary program's IME lets sandboxed programs (Start search) read these two files. Elevated programs
+# do not (0.19.4), and on the CI machine every program is elevated: the same read access is given here.
+foreach ($f in 'settings.ini', 'user_words.tsv') {
+  & icacls (Join-Path $userDir $f) /grant '*S-1-15-2-1:(R)' '*S-1-15-2-2:(R)' | Out-Null
+  Check "sandboxed programs may read $f" ($LASTEXITCODE -eq 0)
+}
 function ShowTrace {
   $logs = @(Get-Item (Join-Path $env:TEMP 'zhuin-trace.log') -ErrorAction SilentlyContinue) +
           @(Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Packages\*\AC\Temp\zhuin-trace.log') -ErrorAction SilentlyContinue)
@@ -377,8 +383,9 @@ if ($edgeOk) {
   [T]::Tap(0x10); Start-Sleep -Milliseconds 300; [T]::Type('ab')
   EdgeCase "( Shift ab" ('"' + [regex]::Unescape('\uff08') + 'ab' + [regex]::Unescape('\uff09') + '"|3')
   [T]::Tap(0x10); Start-Sleep -Milliseconds 300
-  EdgeClear; [T]::Type('(su3'); [T]::Tap(0x0D); EdgeCase "( su3 Enter" ('"' + [regex]::Unescape('\uff08\u4f60\uff09') + '"|2')
-  [T]::Type(')'); EdgeCase "( su3 Enter )" ('"' + [regex]::Unescape('\uff08\u4f60\uff09') + '"|3')
+  # Enter after text inside the pair finishes it (0.16.0): the caret goes after the closing bracket; so does typing ).
+  EdgeClear; [T]::Type('(su3'); [T]::Tap(0x0D); EdgeCase "( su3 Enter" ('"' + [regex]::Unescape('\uff08\u4f60\uff09') + '"|3')
+  EdgeClear; [T]::Type('(su3)'); EdgeCase "( su3 )" ('"' + [regex]::Unescape('\uff08\u4f60\uff09') + '"|3')
   [T]::Chord([uint16[]](0x10), 0x20)   # back to half width
   Stop-Process -Id $ep.Id -Force -ErrorAction SilentlyContinue
   Get-Process msedge -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
@@ -467,6 +474,18 @@ public static class S {
     }, IntPtr.Zero);
     return o;
   }
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+  // The visible candidate window of one process: "L,T WxH" or "". Finds the ones above the desktop's
+  // windows too (Start search), which EnumWindows skips.
+  public static string CandidateOf(uint want) {
+    IntPtr h = IntPtr.Zero;
+    while ((h = FindWindowEx(IntPtr.Zero, h, "ZhuinCandidateWindow", null)) != IntPtr.Zero) {
+      uint pid; GetWindowThreadProcessId(h, out pid);
+      R r;
+      if (pid == want && IsWindowVisible(h) && GetWindowRect(h, out r)) return r.L + "," + r.T + " " + (r.Rt - r.L) + "x" + (r.B - r.T);
+    }
+    return "";
+  }
 }
 "@
 # The symbol menu opened with nothing composed goes under the caret (not the screen corner).
@@ -504,28 +523,39 @@ Start-Sleep -Seconds 1
 $cands = [S]::Candidates()   # desktop programs' windows only: EnumWindows skips immersive ones
 $cands | ForEach-Object { Write-Host "INFO  candidate window: $_" }
 SearchShot '2-candidates'
-# Where the IME showed the list (its log), and whether it is on the screen there: the screenshots
-# before and after Down differ in that rectangle (a list hidden behind the search panel does not).
-$shown = $null
-$searchLog = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Packages\*\AC\Temp\zhuin-trace.log') -ErrorAction SilentlyContinue | Select-Object -First 1
-if ($searchLog) { $shown = Get-Content $searchLog.FullName -Encoding UTF8 | Where-Object { $_ -match "SearchHost\.exe .* shown at" } | Select-Object -Last 1 }
-Write-Host "INFO  search candidate window (IME log): $shown"
-$onScreen = $false
-if ($Out -and $shown -match 'shown at (-?\d+),(-?\d+) (\d+)x(\d+)') {
+# Where the list is (its window; else the IME's log, which elevated programs do not write), and whether
+# it can be read there: in that rectangle the screenshots before and after Down differ (a list hidden
+# behind the search panel does not), and it holds text (a blank box does not).
+function ListInPicture($before, $after, $rect) {
+  if ($rect -notmatch '(-?\d+),(-?\d+) (\d+)x(\d+)') { return $false }
   Add-Type -AssemblyName System.Drawing
   $x0 = [int]$Matches[1]; $y0 = [int]$Matches[2]; $w = [int]$Matches[3]; $h = [int]$Matches[4]
-  $a = New-Object System.Drawing.Bitmap (Join-Path $Out 'search-1-typed.png')
-  $b = New-Object System.Drawing.Bitmap (Join-Path $Out 'search-2-candidates.png')
-  $n = 0; $d = 0
-  for ($y = [Math]::Max(0, $y0); $y -lt [Math]::Min($a.Height, $y0 + $h); $y += 3) {
-    for ($x = [Math]::Max(0, $x0); $x -lt [Math]::Min($a.Width, $x0 + $w); $x += 3) {
-      $n++; if ($a.GetPixel($x, $y).ToArgb() -ne $b.GetPixel($x, $y).ToArgb()) { $d++ }
+  $a = New-Object System.Drawing.Bitmap $before
+  $b = New-Object System.Drawing.Bitmap $after
+  $n = 0; $d = 0; $ink = 0
+  $bottom = [Math]::Min($a.Height, $y0 + $h) - 4; $right = [Math]::Min($a.Width, $x0 + $w) - 4   # not the border
+  $bg = $null
+  for ($y = [Math]::Max(0, $y0) + 4; $y -lt $bottom; $y += 2) {
+    for ($x = [Math]::Max(0, $x0) + 4; $x -lt $right; $x += 2) {
+      $p = $b.GetPixel($x, $y); if ($null -eq $bg) { $bg = $p.GetBrightness() }
+      $n++
+      if ($a.GetPixel($x, $y).ToArgb() -ne $p.ToArgb()) { $d++ }
+      if ([Math]::Abs($p.GetBrightness() - $bg) -gt 0.4) { $ink++ }
     }
   }
   $a.Dispose(); $b.Dispose()
-  Write-Host "INFO  pixels changed where the list is: $d of $n"
-  $onScreen = $n -gt 0 -and $d -gt $n * 0.2
+  Write-Host "INFO  where the list is: $n points, $d changed, $ink of text"
+  return ($n -gt 0) -and ($d -gt $n * 0.2) -and ($ink -gt $n * 0.01)
 }
+$shown = if ($host2proc) { [S]::CandidateOf([uint32]$host2proc.Id) } else { '' }
+Write-Host "INFO  search candidate window: $shown"
+if (-not $shown) {
+  $searchLog = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'Packages\*\AC\Temp\zhuin-trace.log') -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($searchLog) { $shown = Get-Content $searchLog.FullName -Encoding UTF8 | Where-Object { $_ -match "SearchHost\.exe .* shown at" } | Select-Object -Last 1 }
+  Write-Host "INFO  search candidate window (IME log): $shown"
+}
+$onScreen = $false
+if ($Out -and $shown) { $onScreen = ListInPicture (Join-Path $Out 'search-1-typed.png') (Join-Path $Out 'search-2-candidates.png') ($shown -replace '^.*shown at ', '') }
 Check 'a candidate window is shown in Start search (on the screen)' $onScreen
 [T]::Tap(0x1B)   # close the list
 Start-Sleep -Milliseconds 500

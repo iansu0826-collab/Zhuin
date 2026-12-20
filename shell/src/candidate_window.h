@@ -134,7 +134,7 @@ class CandidateWindow {
   std::wstring HeaderText() const;
   bool IsFirstChoice(size_t i) const;    // the best candidate (drawn bold)
   bool Animate() const;                  // animations on (setting and Windows)
-  bool WantBackdrop() const;             // acrylic: setting, Windows 11, not high contrast
+  bool WantBackdrop() const;             // acrylic: setting, Windows 11, not high contrast, Direct2D
   void ApplyBackdrop(HWND w);
   RectF HighlightRect() const;           // the selection, where it is drawn now (animated)
   void StartAnimation();
@@ -145,6 +145,7 @@ class CandidateWindow {
   // GDI fallback (no Direct2D): a plain list.
   void ShowGdi(const RECT& anchor);
   void PaintGdi(HDC dc);
+  void SwitchToGdi();  // Direct2D cannot draw in this program: show the list again with GDI
 
   HWND hwnd_ = nullptr;
   HWND zoom_ = nullptr;
@@ -199,7 +200,10 @@ class CandidateWindow {
   float contentAlpha_ = 1, contentShift_ = 0;  // this frame: fade and horizontal shift of the cells
 
   // Direct2D / DirectWrite
-  bool factoriesFailed_ = false;
+  bool factoriesFailed_ = false;  // no Direct2D in this program: GDI from now on
+  bool softwareTarget_ = false;   // the default (GPU) target failed here: software rendering
+  int lostTargets_ = 0;           // frames in a row that lost their target
+  RECT anchor_ = {};              // of the last Show
   ID2D1Factory* d2d_ = nullptr;
   IDWriteFactory* dwrite_ = nullptr;
   IDWriteTextFormat* textFmt_ = nullptr;

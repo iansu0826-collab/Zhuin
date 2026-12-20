@@ -196,8 +196,8 @@ bool CandidateWindow::EnsureWindow() {
 }
 
 bool CandidateWindow::EnsureFactories() {
-  if (d2d_ && dwrite_) return true;
   if (factoriesFailed_) return false;
+  if (d2d_ && dwrite_) return true;
   using D2DCreate = HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**);
   using DWCreate = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
   static D2DCreate d2create = Proc<D2DCreate>(SystemLib(L"d2d1.dll"), "D2D1CreateFactory");
@@ -282,7 +282,8 @@ bool CandidateWindow::Animate() const {
 }
 
 bool CandidateWindow::WantBackdrop() const {
-  return style_.acrylic && dwmCorners_ && !IsHighContrastOn();
+  // GDI writes no alpha: what it draws on a translucent window cannot be seen.
+  return style_.acrylic && dwmCorners_ && UsingD2D() && !IsHighContrastOn();
 }
 
 float CandidateWindow::MeasureDip(const std::wstring& s, IDWriteTextFormat* fmt) const {
@@ -799,6 +800,7 @@ void CandidateWindow::Show(const RECT& anchor, const CandidateList& list) {
   const int oldSel = selected_, oldPage = page_, oldGrid = gridCols_;
   const std::wstring oldTitle = title_, oldReading = reading_;
   SetContent(list);
+  anchor_ = anchor;
   if (!wasVisible) stickyWidth_ = 0;
   if (!EnsureFactories() || !EnsureFormats()) {
     ShowGdi(anchor);
@@ -992,11 +994,22 @@ void CandidateWindow::PaintWindow() {
     GetClientRect(hwnd_, &rc);
     const D2D1_SIZE_U size = D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom));
     if (!rt_) {
-      const auto props = D2D1::RenderTargetProperties(
-          D2D1_RENDER_TARGET_TYPE_DEFAULT,
-          D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, backdrop_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
-          static_cast<float>(dpi_), static_cast<float>(dpi_));
-      if (FAILED(d2d_->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(hwnd_, size), &rt_))) rt_ = nullptr;
+      const auto create = [&] {
+        const auto props = D2D1::RenderTargetProperties(
+            softwareTarget_ ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, backdrop_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+            static_cast<float>(dpi_), static_cast<float>(dpi_));
+        const HRESULT hr = d2d_->CreateHwndRenderTarget(props, D2D1::HwndRenderTargetProperties(hwnd_, size), &rt_);
+        if (FAILED(hr)) {
+          Trace(L"window: no render target (software=%d hr=%08lx)", softwareTarget_ ? 1 : 0, static_cast<unsigned long>(hr));
+          rt_ = nullptr;
+        }
+        return rt_ != nullptr;
+      };
+      if (!create() && !softwareTarget_) {
+        softwareTarget_ = true;
+        create();
+      }
       rtAlpha_ = backdrop_;
       rtW_ = size.width;
       rtH_ = size.height;
@@ -1012,13 +1025,27 @@ void CandidateWindow::PaintWindow() {
       contentShift_ = pageStart_ > 0 ? pageDir_ * 16.0f * (1 - page) : 0.0f;
       rt_->BeginDraw();
       Draw(rt_, CurrentPalette());
-      if (rt_->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-        ReleaseTarget();
-        InvalidateRect(hwnd_, nullptr, FALSE);  // draw again with a new target
-      }
+      const HRESULT hr = rt_->EndDraw();
       contentAlpha_ = 1;
       contentShift_ = 0;
       drawn = true;
+      if (SUCCEEDED(hr)) {
+        lostTargets_ = 0;
+      } else {
+        Trace(L"window: drawing failed (software=%d hr=%08lx)", softwareTarget_ ? 1 : 0, static_cast<unsigned long>(hr));
+        ReleaseTarget();
+        if (hr != static_cast<HRESULT>(D2DERR_RECREATE_TARGET) || ++lostTargets_ > 3) {
+          drawn = !softwareTarget_;  // software rendering next; after that GDI
+          softwareTarget_ = true;
+          lostTargets_ = 0;
+        }
+        if (drawn) InvalidateRect(hwnd_, nullptr, FALSE);  // draw again with a new target
+      }
+    }
+    if (!drawn) {
+      EndPaint(hwnd_, &ps);
+      SwitchToGdi();
+      return;
     }
   }
   if (!drawn) PaintGdi(dc);
@@ -1033,7 +1060,7 @@ void CandidateWindow::PaintZoom() {
     GetClientRect(zoom_, &rc);
     if (!zoomRt_) {
       const auto props = D2D1::RenderTargetProperties(
-          D2D1_RENDER_TARGET_TYPE_DEFAULT,
+          softwareTarget_ ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_DEFAULT,
           D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, zoomBackdrop_ ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
           static_cast<float>(dpi_), static_cast<float>(dpi_));
       const auto size = D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom));
@@ -1091,7 +1118,21 @@ int CandidateWindow::FooterAt(int xPx, int yPx) const {
 
 // ---- GDI fallback ----
 
+void CandidateWindow::SwitchToGdi() {
+  Trace(L"window: no Direct2D here, GDI from now on");
+  factoriesFailed_ = true;
+  ReleaseTarget();
+  ReleaseZoomTarget();
+  KillTimer(hwnd_, kAnimTimer);
+  openStart_ = hlStart_ = pageStart_ = zoomStart_ = 0;
+  if (zoom_) ShowWindow(zoom_, SW_HIDE);
+  hover_ = -1;
+  hoverPart_ = kNone;
+  ShowGdi(anchor_);  // its rows have other heights: a new size, and the clicks follow it
+}
+
 void CandidateWindow::ShowGdi(const RECT& anchor) {
+  ApplyBackdrop(hwnd_);  // an opaque window
   HDC screen = GetDC(nullptr);
   const int dpi = GetDeviceCaps(screen, LOGPIXELSY);
   ReleaseDC(nullptr, screen);
