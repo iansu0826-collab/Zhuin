@@ -10,8 +10,6 @@
 
 ---
 
-> **0.21.5 為 beta（測試版）**：`main` 分支與本說明中標示「0.21.5 起」的行為屬於 beta，安裝檔在 [0.21.5 beta（Pre-release）](https://github.com/iansu0826-collab/Zhuin/releases/tag/v0.21.5-beta)。下方「安裝」的連結是穩定版 0.21.4。改動見[版本說明](docs/RELEASE_NOTES.md)。
-
 ## 安裝
 
 1. 到 [Releases](https://github.com/iansu0826-collab/Zhuin/releases/latest) 下載最新的 `Zhuin-<版本>.msi`（單一檔案，含三連語言模型與精簡神經網路選字模型，約 185 MB）。
