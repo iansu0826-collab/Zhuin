@@ -10,6 +10,7 @@ pub mod keyboard;
 pub mod lexicon;
 pub mod lm;
 pub mod model;
+pub mod pronoun;
 pub mod rerank;
 pub mod session;
 pub mod t2s;
@@ -36,12 +37,16 @@ pub static BUILTIN_WORDS: &str = include_str!("../data/net_words.tsv");
 /// Readings of dictionary words the trained lexicon lacks (see [`Engine::add_extra_readings`]).
 pub static EXTRA_READINGS: &str = include_str!("../data/extra_readings.tsv");
 
+/// Dictionary readings that are never the default (see [`Engine::demote_readings`]).
+pub static DEMOTED_READINGS: &str = include_str!("../data/demoted_readings.tsv");
+
 /// Load an `Engine` from in-memory `model.bin` bytes (works on native and `wasm32`).
 pub fn load_model_bytes(bytes: Vec<u8>) -> io::Result<Engine> {
     let (lex, lm) = model::open_bytes(bytes)?;
     let mut e = Engine::new(lex, lm);
     e.add_builtin_words(BUILTIN_WORDS);
     e.add_extra_readings(EXTRA_READINGS);
+    e.demote_readings(DEMOTED_READINGS);
     Ok(e)
 }
 
@@ -55,6 +60,7 @@ pub fn load_model(dir: &Path) -> io::Result<Engine> {
         let mut e = Engine::new(lex, lm);
         e.add_builtin_words(BUILTIN_WORDS);
         e.add_extra_readings(EXTRA_READINGS);
+        e.demote_readings(DEMOTED_READINGS);
         return Ok(e);
     }
     let mut lex = Lexicon::new();

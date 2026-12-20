@@ -1,5 +1,5 @@
 //! Accuracy evaluation. Test file format: `reading<TAB>expected text`,
-//! one syllable per expected character.
+//! one syllable per expected character. An optional third column is the text before the cursor.
 
 use crate::bopomofo::{parse_reading, Syllable};
 use crate::engine::Engine;
@@ -9,6 +9,27 @@ use std::io::{self, BufRead};
 pub struct Case {
     pub reading: Vec<Syllable>,
     pub text: String,
+    /// What the document has before the cursor (empty: nothing).
+    pub before: String,
+}
+
+/// Cases for conversion in context from plain ones: clauses of at least `min_len` characters, the
+/// first half as the text before the cursor and the second half to convert.
+pub fn split_cases(cases: Vec<Case>, min_len: usize) -> Vec<Case> {
+    let mut out = Vec::new();
+    for c in cases {
+        let chars: Vec<char> = c.text.chars().collect();
+        if chars.len() < min_len || chars.len() != c.reading.len() {
+            continue;
+        }
+        let at = chars.len() / 2;
+        out.push(Case {
+            reading: c.reading[at..].to_vec(),
+            text: chars[at..].iter().collect(),
+            before: c.before + &chars[..at].iter().collect::<String>(),
+        });
+    }
+    out
 }
 
 pub fn load_cases<R: BufRead>(r: R) -> io::Result<Vec<Case>> {
@@ -20,7 +41,8 @@ pub fn load_cases<R: BufRead>(r: R) -> io::Result<Vec<Case>> {
         }
         let mut it = line.split('\t');
         let (Some(rd), Some(text)) = (it.next(), it.next()) else { continue };
-        cases.push(Case { reading: parse_reading(rd), text: text.trim().to_string() });
+        let before = it.next().unwrap_or("").trim().to_string();
+        cases.push(Case { reading: parse_reading(rd), text: text.trim().to_string(), before });
     }
     Ok(cases)
 }
@@ -37,6 +59,13 @@ pub struct Report {
     /// Number of maximal wrong runs in the 1-best output; each needs at
     /// least one manual candidate selection.
     pub selections: usize,
+    /// 他／她／它 in the expected text, and how many of them came out right.
+    pub pronouns: usize,
+    pub correct_pronouns: usize,
+}
+
+fn is_pronoun(c: char) -> bool {
+    matches!(c, '他' | '她' | '它')
 }
 
 impl Report {
@@ -67,6 +96,10 @@ impl fmt::Display for Report {
             100.0 * ratio(self.topn_sentences, self.sentences)
         )?;
         writeln!(f, "character accuracy       : {:.2}%", 100.0 * self.char_acc())?;
+        if self.pronouns > 0 {
+            let pct = 100.0 * ratio(self.correct_pronouns, self.pronouns);
+            writeln!(f, "他/她/它 correct          : {} / {} ({pct:.2}%)", self.correct_pronouns, self.pronouns)?;
+        }
         write!(f, "selections / 100 chars   : {:.2}", self.selections_per_100_chars())
     }
 }
@@ -92,9 +125,14 @@ pub fn evaluate_shown(engine: &Engine, cases: &[Case], n_best: usize, strip_tone
             case.reading.clone()
         };
         let rerank = engine.rerank.get().filter(|_| input.len() >= 2);
-        let mut cands = engine.convert(&input, n_best.max(1).max(rerank.map_or(0, |r| r.nbest)));
+        let ctx = engine.context_of(&case.before);
+        let limit = n_best.max(1).max(rerank.map_or(0, |r| r.nbest));
+        let mut cands = engine.convert_in_context(&input, limit, &[], false, &ctx);
         if rerank.is_some() {
-            engine.rerank_candidates(&mut cands);
+            engine.rerank_candidates_in_context(&mut cands, ctx.neural());
+        }
+        if let Some(top) = cands.first_mut().filter(|_| input.len() >= 2) {
+            engine.fix_candidate_pronouns(top, ctx.neural(), &[]);
         }
         for c in cands.iter_mut() {
             c.text = shown(&c.text);
@@ -120,6 +158,10 @@ pub fn evaluate_shown(engine: &Engine, cases: &[Case], n_best: usize, strip_tone
         let mut in_run = false;
         let mut ok_chars = 0;
         for (g, o) in gold.iter().zip(&out) {
+            if is_pronoun(*g) {
+                rep.pronouns += 1;
+                rep.correct_pronouns += (*o == Some(*g)) as usize;
+            }
             if *o == Some(*g) {
                 ok_chars += 1;
                 in_run = false;
@@ -175,15 +217,13 @@ pub fn evaluate_toneless_stream(
         }
         let rerank = engine.rerank.get().filter(|_| gold.len() >= 2);
         let limit = rerank.map_or(0, |r| r.nbest.max(8));
-        let mut cands = engine.convert_stream_in_context(
-            &tokens,
-            n_best.max(1).max(limit),
-            &[],
-            false,
-            &crate::engine::Context::bos(),
-        );
+        let ctx = engine.context_of(&case.before);
+        let mut cands = engine.convert_stream_in_context(&tokens, n_best.max(1).max(limit), &[], false, &ctx);
         if rerank.is_some() {
-            engine.rerank_stream_candidates_in_context(&mut cands, "", limit);
+            engine.rerank_stream_candidates_in_context(&mut cands, ctx.neural(), limit);
+        }
+        if let Some(top) = cands.first_mut().filter(|c| c.text.chars().count() >= 2) {
+            engine.fix_stream_pronouns(top, ctx.neural(), &[]);
         }
         for c in cands.iter_mut() {
             c.text = shown(&c.text);
@@ -201,6 +241,10 @@ pub fn evaluate_toneless_stream(
             let mut ok = 0;
             let mut sel = 0;
             for (g, p) in gold.iter().zip(&pred) {
+                if is_pronoun(*g) {
+                    rep.pronouns += 1;
+                    rep.correct_pronouns += (g == p) as usize;
+                }
                 if g == p {
                     ok += 1;
                     in_run = false;

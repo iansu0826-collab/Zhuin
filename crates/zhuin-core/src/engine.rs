@@ -472,6 +472,9 @@ pub const OWN_TONE_PENALTY: f64 = -0.3;
 /// likely: 算式 for ㄙㄨㄢˋ ㄕˋ alone or in 這個算式, but 我算是學生, 這樣算是不錯.
 pub const USER_CONTEXT_MARGIN: f64 = 3.0;
 
+/// Cost (ln) of a dictionary reading that is hardly ever meant, see [`Engine::demote_readings`].
+pub const DEMOTED_READING_PENALTY: f64 = -8.0;
+
 /// A user word seen at least this often in the corpus has a reliable context preference of its
 /// own; one seen less is neutral.
 const USER_SEEN_COUNT: f64 = 20.0;
@@ -515,6 +518,8 @@ pub struct Engine {
     user_added_entries: HashSet<u32>,
     /// Entries of built-in words the trained lexicon lacked (see [`Engine::add_builtin_words`]).
     builtin_entries: HashSet<u32>,
+    /// Entries of readings hardly ever meant, with the reading (see [`Engine::demote_readings`]).
+    demoted_entries: HashMap<u32, Vec<Syllable>>,
     /// Readings of user-only words that were removed or changed in user_words.tsv: the lexicon
     /// keeps their entries, so they are skipped instead.
     hidden_entries: HashSet<u32>,
@@ -590,6 +595,7 @@ impl Engine {
             user_entries: HashSet::new(),
             user_added_entries: HashSet::new(),
             builtin_entries: HashSet::new(),
+            demoted_entries: HashMap::new(),
             hidden_entries: HashSet::new(),
             user_chars: HashMap::new(),
             user_only: HashSet::new(),
@@ -640,14 +646,18 @@ impl Engine {
         after_number: bool,
         ctx: &Context,
     ) -> Option<Candidate> {
-        match self.rerank.get().filter(|_| self.use_rerank) {
+        let mut best = match self.rerank.get().filter(|_| self.use_rerank) {
             Some(r) if input.len() >= 2 => {
                 let mut out = self.convert_in_context(input, r.nbest, pins, after_number, ctx);
                 self.rerank_candidates_in_context_for_input(&mut out, &ctx.neural, Some(input));
                 out.into_iter().next()
             }
             _ => self.convert_in_context(input, 1, pins, after_number, ctx).into_iter().next(),
+        }?;
+        if input.len() >= 2 {
+            self.fix_candidate_pronouns(&mut best, &ctx.neural, pins);
         }
+        Some(best)
     }
 
     /// Decide whether collapsing a suspected duplicate keystroke (`del_syls` instead of
@@ -760,7 +770,8 @@ impl Engine {
         let first = allowed[0].text.clone();
         r.reorder_with_prefix(prefix, &mut allowed);
         // 他／她／它 are told apart by meaning, not by what the model saw most (encyclopedia and
-        // news text, where 它 is common): a change of only those keeps the n-gram choice.
+        // news text, where 它 is common): a change of only those keeps the n-gram choice
+        // (he or she is then decided by who is mentioned before, see `fix_pronouns`).
         let pron = |t: &str| t.chars().map(|c| if c == '她' || c == '它' { '他' } else { c }).collect::<String>();
         if allowed[0].text != first && pron(&allowed[0].text) == pron(&first) {
             if let Some(i) = allowed.iter().position(|c| c.text == first) {
@@ -770,6 +781,66 @@ impl Engine {
         }
         allowed.extend(rest);
         *cands = allowed;
+    }
+
+    /// Whether 他／她 at `(start, end)` of the input may be set from the text before it: not when
+    /// the user chose it, has a word of their own there, or hid the other one.
+    fn pronoun_free(&self, start: usize, end: usize, to: char, pins: &[(usize, usize, String)]) -> bool {
+        !pins.iter().any(|p| p.0 < end && start < p.1)
+            && !self.user_word_texts.contains("他")
+            && !self.user_word_texts.contains("她")
+            && self.lex.word_id(to.encode_utf8(&mut [0; 4])).is_some_and(|id| id > UNK && !self.hidden.contains(&id))
+    }
+
+    /// Set each 他／她 of a conversion (its words as `(start, end, text)`) to the one the text before
+    /// it asks for ([`crate::pronoun::pronoun_after`]); returns whether anything changed.
+    fn fix_pronouns<'a>(
+        &self,
+        before: &str,
+        pins: &[(usize, usize, String)],
+        words: impl Iterator<Item = (usize, usize, &'a mut String)>,
+    ) -> bool {
+        let mut left = before.to_string();
+        let mut words = words.peekable();
+        let mut changed = false;
+        while let Some((start, end, text)) = words.next() {
+            // 他／她 alone, or the one in a word where it is a pronoun (他說, 帶他; not 其他).
+            let at = text.find(['他', '她']).filter(|&i| {
+                let after = &text[i + '他'.len_utf8()..];
+                !after.starts_with('們') && !(after.is_empty() && words.peek().is_some_and(|w| w.2.starts_with('們')))
+            });
+            if let Some(i) = at {
+                if let Some(c) = crate::pronoun::pronoun_after(&format!("{left}{}", &text[..i])) {
+                    let new = format!("{}{c}{}", &text[..i], &text[i + c.len_utf8()..]);
+                    let is_word = || self.lex.exact_word_id(&new).is_some() || crate::pronoun::replaceable(text);
+                    if new != *text && is_word() && self.pronoun_free(start, end, c, pins) {
+                        *text = new;
+                        changed = true;
+                    }
+                }
+                // What was only guessed here must not decide the next one.
+                if !pins.iter().any(|p| p.0 < end && start < p.1) {
+                    left.push_str(&text.replace(['他', '她'], "x"));
+                    continue;
+                }
+            }
+            left.push_str(text);
+        }
+        changed
+    }
+
+    /// [`Engine::fix_pronouns`] for a sentence converted after `before`.
+    pub fn fix_candidate_pronouns(&self, cand: &mut Candidate, before: &str, pins: &[(usize, usize, String)]) {
+        if self.fix_pronouns(before, pins, cand.segments.iter_mut().map(|g| (g.start, g.end, &mut g.text))) {
+            cand.text = cand.segments.iter().map(|g| g.text.as_str()).collect();
+        }
+    }
+
+    /// [`Engine::fix_pronouns`] for a toneless conversion.
+    pub fn fix_stream_pronouns(&self, cand: &mut StreamCandidate, before: &str, pins: &[(usize, usize, String)]) {
+        if self.fix_pronouns(before, pins, cand.segments.iter_mut().map(|g| (g.start, g.end, &mut g.text))) {
+            cand.text = cand.segments.iter().map(|g| g.text.as_str()).collect();
+        }
     }
 
     fn build_nodes(&self, input: &[Syllable], gamma_override: Option<f64>) -> Vec<Node> {
@@ -1458,6 +1529,27 @@ impl Engine {
         added
     }
 
+    /// Make dictionary readings that are hardly ever meant a last resort (`word<TAB>reading`
+    /// lines, e.g. 那裡 ㄋㄚˇ ㄌㄧˇ, where people mean 哪裡): the word stays in the candidate list but
+    /// is not the default for that reading. Its other readings (ㄋㄚˋ ㄌㄧˇ) are unchanged. Call after
+    /// the lexicon is complete (entry ids). Returns the number of readings found.
+    pub fn demote_readings(&mut self, tsv: &str) -> usize {
+        self.demoted_entries.clear();
+        for line in tsv.lines() {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            let Some((word, reading)) = t.split_once('\t') else { continue };
+            let reading = crate::bopomofo::parse_reading(reading.trim());
+            if let Some(eid) = self.lex.exact_word_id(word).and_then(|id| self.lex.find_entry(id, &reading)) {
+                self.demoted_entries.insert(eid, reading);
+            }
+        }
+        self.bump_gen();
+        self.demoted_entries.len()
+    }
+
     /// Score adjustment for lexicon entry `eid` as a user entry: the bonus, and its reading
     /// probability replaced by 0 (a reading the user chose is not a rare reading).
     fn user_adjust(&self, eid: u32, lp_reading: f64) -> f64 {
@@ -1466,6 +1558,11 @@ impl Engine {
             USER_WORD_BONUS - lp_reading.min(0.0)
         } else if self.builtin_entries.contains(&e.source(eid)) {
             BUILTIN_WORD_BONUS - lp_reading.min(0.0)
+        } else if let Some(reading) = self.demoted_entries.get(&e.source(eid)) {
+            // Only the default changes: once the user picked the word for this reading, it counts
+            // like any other.
+            let picked = self.learning && self.use_last_words && self.last_word(reading) == Some(self.lex.word_str(e.word));
+            if picked { 0.0 } else { DEMOTED_READING_PENALTY }
         } else {
             0.0
         }
@@ -3461,7 +3558,7 @@ impl Engine {
         after_number: bool,
         ctx: &Context,
     ) -> Option<StreamCandidate> {
-        match self.rerank.get().filter(|_| self.use_rerank) {
+        let mut best = match self.rerank.get().filter(|_| self.use_rerank) {
             Some(r) if tokens.len() >= 2 => {
                 let limit = r.nbest.max(8);
                 let mut out = self.convert_stream_in_context(tokens, limit, pins, after_number, ctx);
@@ -3471,7 +3568,11 @@ impl Engine {
                 out.into_iter().next()
             }
             _ => self.convert_stream_in_context(tokens, 1, pins, after_number, ctx).into_iter().next(),
+        }?;
+        if best.text.chars().count() >= 2 {
+            self.fix_stream_pronouns(&mut best, &ctx.neural, pins);
         }
+        Some(best)
     }
 
     /// All lexicon words starting at token index `start` across every valid syllable segmentation

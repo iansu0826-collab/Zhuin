@@ -19,7 +19,8 @@ USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
                 [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--join <words file>] [--list-only <rare chars file>] [--primary <char readings file>]
   zhuin count-words --words <file> --corpus <segmented text>...   (occurrences, single or adjacent tokens joined)
-  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone | --toneless-stream] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--typo [--typo-penalty P] [--typo-penalty-invalid P]] [--inject-typos R [--seed N]] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N]] [--verbose]
+  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone | --toneless-stream] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--typo [--typo-penalty P] [--typo-penalty-invalid P]] [--inject-typos R [--seed N]] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N]] [--split-context] [--verbose]
+                (third column of the test file: the text before the cursor; --split-context: convert the second half of each clause of 10+ characters after its first half)
   zhuin eval-mixed --model <dir> [--test <mixed.tsv>] [--zh-test <zh.tsv>...] [--en-words <words.txt> [--en-top N]] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys> [--toneless]   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--toneless] [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
@@ -296,6 +297,9 @@ fn main() -> std::io::Result<()> {
             }
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
             let mut cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
+            if has(rest, "--split-context") {
+                cases = zhuin_core::eval::split_cases(cases, 10);
+            }
             // --typo: adjacent-key typos matched (--typo-penalty, --typo-penalty-invalid: their costs)
             if has(rest, "--typo") {
                 engine.opts.typo = true;
