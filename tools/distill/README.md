@@ -165,6 +165,19 @@ cargo run --release -p zhuin-core --example mrt_dump -- \
 ```
 *(註：若本機安裝的是 `0.14.1` 或使用 `build\model-0.15.0`，將模型路徑替換為含有 `model.bin` 的資料夾即可。)*
 
+### 2b. 聊天用的補充樣本：2–3 字短句與不相關的前文
+
+分片最短 4 字，所以短句（好喔、在嗎）由 `make_mrt_extra.py` 從原始論壇資料取：只取前後都是斷句的完整短句，出現 10 次以上，重複約 √次數 次。**短句要用 `--easy-keep 1`**：同音短句（常用／罕用）都是正解，丟掉簡單句會讓罕用的壓過常用的。不相關的前文取自別篇文章，一半只留一個子句、一半去掉句尾標點，像聊天的上一則訊息。
+
+```bash
+python tools/distill/make_mrt_extra.py --hf-dir data/distill/hf --mrt-dir data/distill/mrt-v3
+# 各再以 --toneless 產生一份 *_toneless.tsv；val 的 --max-groups 為 2000／3000，unrelated 的 val 加 --easy-keep 1
+mrt_dump <模型資料夾> data/distill/mrt-v3/train_short.txt     data/distill/mrt-v3/train_short.tsv     --min-len 2 --easy-keep 1 --max-groups 30000
+mrt_dump <模型資料夾> data/distill/mrt-v3/train_unrelated.txt data/distill/mrt-v3/train_unrelated.tsv --max-groups 40000
+```
+
+`train_mrt.py` 的 `--train`、`--val`、`--train-toneless`、`--val-toneless` 都可以接多個檔案（各檔的組別編號各自從 0 開始，不要自己串接），驗證時另外列出每個檔案的每百字選字次數（`[val files]`），用來確認無前文的 `val_clauses` 沒有退步。
+
 ### 3. 在 RTX 3050 Ti 執行階段二 MRT 微調
 
 ```bash

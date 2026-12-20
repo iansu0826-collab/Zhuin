@@ -26,7 +26,7 @@ import time
 import numpy as np
 
 from build_vocab import load_student_vocab
-from prepare_data import ExcludedSet, leak_key, CLAUSE_SPLIT_RE
+from prepare_data import ExcludedSet, leak_key, CLAUSE_SPLIT_RE, is_cjk
 
 
 def label(path: str) -> str:
@@ -52,15 +52,15 @@ def load_golds(patterns: list[str]) -> tuple[ExcludedSet, dict[str, set[str]]]:
                     parts = line.rstrip("\r\n").split("\t")
                     if len(parts) < 2:
                         continue
-                    txt = parts[-1].strip()
-                    if len(txt) < 3:
-                        continue
-                    excluded.add(txt)
-                    origin[leak_key(txt)].add(name)
-                    for sub in CLAUSE_SPLIT_RE.split(leak_key(txt)):
-                        if len(sub) >= 4:
-                            excluded.add(sub)
-                            origin[sub].add(name)
+                    for txt in (p.strip() for p in parts[1:]):
+                        if len(txt) < 3 or not any(is_cjk(ch) for ch in txt):
+                            continue
+                        excluded.add(txt)
+                        origin[leak_key(txt)].add(name)
+                        for sub in CLAUSE_SPLIT_RE.split(leak_key(txt)):
+                            if len(sub) >= 4:
+                                excluded.add(sub)
+                                origin[sub].add(name)
     return excluded, origin
 
 
@@ -138,7 +138,7 @@ def scan_text(paths: list[str], excluded: ExcludedSet, origin, out: list[Stats])
 
 
 def write_report(path: str, stats: list[Stats], n_golds: int) -> None:
-    lines = ["# 訓練資料洩漏掃描結果", "", f"排除集合：{n_golds:,} 個正規化金句／子句（`data/forum/*.tsv`、`data/regress/*.tsv`）。", ""]
+    lines = ["# 訓練資料洩漏掃描結果", "", f"排除集合：{n_golds:,} 個正規化金句／子句（`data/forum/*.tsv`、`data/regress/*.tsv`、`data/context/*.tsv`）。", ""]
     lines += ["| 資料 | 樣本數 | 含測試句 | 比例 |", "|---|---:|---:|---:|"]
     for st in stats:
         pct = 100.0 * st.leaked / st.samples if st.samples else 0.0
@@ -166,7 +166,7 @@ def main() -> None:
     p.add_argument("--vocab", required=True, help="student vocab.tsv (needed for --shards)")
     p.add_argument("--shards", default=None, help="directory with train/val .bin/.idx shards")
     p.add_argument("--text", nargs="*", default=[], help="plain-text files (one sample per line), globs allowed")
-    p.add_argument("--exclude", nargs="*", default=["data/forum/*.tsv", "data/regress/*.tsv"])
+    p.add_argument("--exclude", nargs="*", default=["data/forum/*.tsv", "data/regress/*.tsv", "data/context/*.tsv"])
     p.add_argument("--report", default="docs/LEAK_SCAN.md")
     a = p.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")

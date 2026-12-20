@@ -67,6 +67,37 @@ class ShardDataset(Dataset):
         return np.array(self.tokens[s : min(e, s + self.max_len)], dtype=np.int64)
 
 
+class LengthBucketSampler:
+    """Endless micro-batches of samples of similar length, each at most `budget` padded tokens.
+
+    Samples are short clauses and long windows; mixing them wastes most of a batch on padding.
+    """
+
+    def __init__(self, ds: ShardDataset, budget: int, seed: int, pool: int = 1 << 16) -> None:
+        offsets = np.fromfile(ds.idx_path, dtype="<u8")
+        self.lengths = np.minimum(np.diff(offsets), ds.max_len).astype(np.int32)
+        self.budget = budget
+        self.seed = seed
+        self.pool = pool
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed)
+        while True:
+            order = rng.permutation(len(self.lengths))
+            for p in range(0, len(order), self.pool):
+                part = order[p : p + self.pool]
+                part = part[np.argsort(self.lengths[part], kind="stable")]
+                widths = (self.lengths[part] + 7) // 8 * 8
+                batches = []
+                end = len(part)
+                while end > 0:  # longest first, so the last sample fixes the padded width
+                    n = min(end, max(1, self.budget // int(widths[end - 1])))
+                    batches.append(part[end - n : end])
+                    end -= n
+                for i in rng.permutation(len(batches)):
+                    yield batches[i].tolist()
+
+
 class PadCollate:
     """Top-level picklable collate_fn for Windows `spawn` DataLoader."""
 
@@ -93,7 +124,11 @@ def load_teacher(model_name: str, device: torch.device, dtype: torch.dtype):
     print(f"[teacher] loading {model_name} ({dtype})...", file=sys.stderr)
     cfg = GPT2Config.from_pretrained(model_name)
     teacher = GPT2LMHeadModel(cfg)
-    weights = huggingface_hub.hf_hub_download(model_name, "pytorch_model.bin")
+    # `model_name` may be a local folder holding config.json + pytorch_model.bin
+    if os.path.isdir(model_name):
+        weights = os.path.join(model_name, "pytorch_model.bin")
+    else:
+        weights = huggingface_hub.hf_hub_download(model_name, "pytorch_model.bin")
     teacher.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True), strict=False)
     teacher.tie_weights()
     teacher = teacher.to(device=device, dtype=dtype).eval()
@@ -218,6 +253,8 @@ def main() -> None:
     p.add_argument("--temperature", type=float, default=2.0, help="Distillation softmax temperature")
     p.add_argument("--max-len", type=int, default=64)
     p.add_argument("--batch-size", type=int, default=16, help="Micro-batch size (16 fits 4GB VRAM with headroom)")
+    p.add_argument("--bucket-tokens", type=int, default=0,
+                   help="Micro-batches of similar-length samples holding at most N padded tokens (0 = --batch-size random samples)")
     p.add_argument("--grad-accum", type=int, default=8, help="Gradient accumulation steps")
     p.add_argument("--steps", type=int, default=15000, help="Optimizer steps")
     p.add_argument("--warmup", type=int, default=500)
@@ -280,14 +317,20 @@ def main() -> None:
     else:
         val_eval_ds = val_ds
     collate = PadCollate(cfg.pad_id)
+    start_step = 0
+    if a.resume and os.path.isfile(os.path.join(a.out, "latest.pt")):
+        start_step = int(torch.load(os.path.join(a.out, "latest.pt"), map_location="cpu", weights_only=False)["step"])
+    batching: dict = (
+        {"batch_sampler": LengthBucketSampler(train_ds, a.bucket_tokens, a.seed + start_step)}
+        if a.bucket_tokens > 0
+        else {"batch_size": a.batch_size, "shuffle": True, "drop_last": True}
+    )
     train_loader = DataLoader(
         train_ds,
-        batch_size=a.batch_size,
-        shuffle=True,
+        **batching,
         num_workers=a.workers,
         pin_memory=(device.type == "cuda"),
         persistent_workers=(a.workers > 0),
-        drop_last=True,
         collate_fn=collate,
     )
     val_loader = DataLoader(

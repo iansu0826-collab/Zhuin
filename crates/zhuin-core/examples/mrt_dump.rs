@@ -4,11 +4,13 @@
 // on leak-free shards), assigns exact Taiwan readings via `model.bin`'s lexicon segmentation, runs
 // Zhuin's n-gram beam search (`convert`), filters out sentences whose gold text is not in top-N
 // (automatically discarding polyphonic reading mismatches), and writes:
-//   group_id<TAB>candidate<TAB>ngram_score<TAB>wrong_runs<TAB>wrong_chars
+//   group_id<TAB>candidate<TAB>ngram_score<TAB>wrong_runs<TAB>wrong_chars<TAB>text before
+// An input line may also be `text before<TAB>clause` (`prepare_data.py --windows`): the candidates are
+// then those the engine gives after that text.
 //
 // Usage:
 //   cargo run --release -p zhuin-core --example mrt_dump -- \
-//     <model-dir> <clauses.txt> <out.tsv> [--nbest 8] [--max-groups 200000] [--easy-keep 0.25] [--threads 4] [--toneless]
+//     <model-dir> <clauses.txt> <out.tsv> [--nbest 8] [--max-groups 200000] [--easy-keep 0.25] [--threads 4] [--min-len 4] [--toneless]
 
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -139,7 +141,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 3 {
         eprintln!(
-            "usage: mrt_dump <model-dir> <clauses.txt> <out.tsv> [--nbest 8] [--max-groups 200000] [--easy-keep 0.25] [--threads 4]"
+            "usage: mrt_dump <model-dir> <clauses.txt> <out.tsv> [--nbest 8] [--max-groups 200000] [--easy-keep 0.25] [--threads 4] [--min-len 4] [--toneless]"
         );
         std::process::exit(2);
     }
@@ -149,6 +151,8 @@ fn main() {
     let nbest: usize = flag(&args, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(8);
     let max_groups: usize = flag(&args, "--max-groups").and_then(|s| s.parse().ok()).unwrap_or(200_000);
     let easy_keep: f64 = flag(&args, "--easy-keep").and_then(|s| s.parse().ok()).unwrap_or(0.25);
+    // 2 for the short utterances of make_mrt_extra.py
+    let min_len: usize = flag(&args, "--min-len").and_then(|s| s.parse().ok()).unwrap_or(4);
     let toneless = args.iter().any(|a| a == "--toneless");
     let threads: usize = flag(&args, "--threads")
         .and_then(|s| s.parse().ok())
@@ -161,14 +165,16 @@ fn main() {
     });
     eprintln!("[mrt_dump] model loaded in {:.2}s; reading clauses...", t0.elapsed().as_secs_f64());
 
-    // Read candidate pure-Han clauses (length 4..=24, matching typical IME preedit clauses)
+    // Read candidate pure-Han clauses (length min_len..=24, matching typical IME preedit clauses)
     let reader = BufReader::new(File::open(in_path).unwrap());
-    let mut clauses: Vec<String> = Vec::new();
+    let mut clauses: Vec<(String, String)> = Vec::new();
     for line in reader.lines().map_while(Result::ok) {
-        let s = line.trim().trim_start_matches('\u{feff}').replace('臺', "台");
+        let line = line.trim_start_matches('\u{feff}').replace('臺', "台");
+        let (before, s) = line.rsplit_once('\t').unwrap_or(("", &line));
+        let s = s.trim().to_string();
         let len = s.chars().count();
-        if (4..=24).contains(&len) && s.chars().all(is_han) {
-            clauses.push(s);
+        if (min_len..=24).contains(&len) && s.chars().all(is_han) {
+            clauses.push((before.to_string(), s));
         }
     }
     eprintln!(
@@ -187,7 +193,7 @@ fn main() {
     let skipped_no_gold = AtomicUsize::new(0);
     let skipped_reading = AtomicUsize::new(0);
 
-    let chunk_results: Vec<Vec<Vec<(String, f64, usize, usize)>>> = std::thread::scope(|scope| {
+    let chunk_results: Vec<Vec<(String, Vec<(String, f64, usize, usize)>)>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(threads);
         for _ in 0..threads {
             let eng = &engine;
@@ -199,7 +205,7 @@ fn main() {
             let sng = &skipped_no_gold;
             let sr = &skipped_reading;
             handles.push(scope.spawn(move || {
-                let mut local: Vec<Vec<(String, f64, usize, usize)>> = Vec::new();
+                let mut local: Vec<(String, Vec<(String, f64, usize, usize)>)> = Vec::new();
                 loop {
                     if max_groups > 0 && kg.load(Ordering::Relaxed) >= max_groups {
                         break;
@@ -209,7 +215,7 @@ fn main() {
                         break;
                     }
                     let end = (start + 256).min(cls.len());
-                    for clause in &cls[start..end] {
+                    for (before, clause) in &cls[start..end] {
                         if max_groups > 0 && kg.load(Ordering::Relaxed) >= max_groups {
                             break;
                         }
@@ -217,15 +223,16 @@ fn main() {
                             sr.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
+                        let ctx = if before.is_empty() { Context::bos() } else { eng.context_of(before) };
                         let raw_cands: Vec<(String, f64)> = if toneless {
                             let sym_str: String = reading.iter().map(|s| s.with_tone(0).to_string()).collect();
                             let tokens = bopomofo_to_stream_tokens(&sym_str);
-                            eng.convert_stream_in_context(&tokens, nbest, &[], false, &Context::bos())
+                            eng.convert_stream_in_context(&tokens, nbest, &[], false, &ctx)
                                 .into_iter()
                                 .map(|c| (c.text, c.score))
                                 .collect()
                         } else {
-                            eng.convert(&reading, nbest)
+                            eng.convert_in_context(&reading, nbest, &[], false, &ctx)
                                 .into_iter()
                                 .map(|c| (c.text, c.score))
                                 .collect()
@@ -271,7 +278,7 @@ fn main() {
                         } else {
                             eg.fetch_add(1, Ordering::Relaxed);
                         }
-                        local.push(rows);
+                        local.push((ctx.neural().to_string(), rows));
                     }
                 }
                 local
@@ -289,9 +296,9 @@ fn main() {
     let mut gid = 0usize;
     let mut total_rows = 0usize;
     for chunk in chunk_results {
-        for rows in chunk {
+        for (before, rows) in chunk {
             for (cand, score, runs, wchars) in rows {
-                writeln!(w, "{gid}\t{cand}\t{score:.4}\t{runs}\t{wchars}").unwrap();
+                writeln!(w, "{gid}\t{cand}\t{score:.4}\t{runs}\t{wchars}\t{before}").unwrap();
                 total_rows += 1;
             }
             gid += 1;

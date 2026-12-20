@@ -39,6 +39,9 @@ CANTONESE_CHARS = set("嘅喺唔咗佢哋咁啲乜嘢搵噃嘞㗎囉咩吖喎")
 SIMPLIFIED_HINT = set("这为发国个时们说来对经现动还进进让给将从与无开问实头应体当点电关机气义认产变")
 
 CLAUSE_SPLIT_RE = re.compile(r"[，。、；：？！「」『』（）《》〈〉【】\s,\.!?;:()\[\]\"'\-\t\r\n]+")
+CLAUSE_TOKEN_RE = re.compile(f"({CLAUSE_SPLIT_RE.pattern})")
+HAN_CLAUSE_RE = re.compile(r"[\u4e00-\u9fff]{4,24}")
+PTT_BODY_RE = re.compile(r"^內文: ?")
 PARA_SPLIT_RE = re.compile(r"[\r\n]+")
 URL_RE = re.compile(r"https?://\S+|www\.\S+")
 
@@ -95,10 +98,10 @@ def load_excluded_texts(paths: list[str]) -> ExcludedSet:
                     if not line or line.startswith("#"):
                         continue
                     parts = line.rstrip("\r\n").split("\t")
-                    if len(parts) >= 2:
-                        # 2-col TSVs are `reading<TAB>text`; 3-col TSVs (e.g. mixed_english.tsv) are `cat<TAB>keys<TAB>expected`.
-                        txt = parts[-1].strip()
-                        if len(txt) >= 3:
+                    # `reading<TAB>text[<TAB>text before the cursor]`, or (mixed_english.tsv)
+                    # `cat<TAB>keys<TAB>expected`: every column after the first with Chinese text.
+                    for txt in (p.strip() for p in parts[1:]):
+                        if len(txt) >= 3 and any(is_cjk(ch) for ch in txt):
                             excluded.add(txt)
                             for sub in CLAUSE_SPLIT_RE.split(leak_key(txt)):
                                 if len(sub) >= 4:
@@ -130,6 +133,39 @@ def looks_clean_zhtw(text: str) -> bool:
     return han >= 4 and (han / len(text)) >= 0.75
 
 
+def context_windows(
+    para: str, excluded: ExcludedSet, max_chars: int, rng: random.Random
+) -> Iterator[tuple[str, tuple[str, str] | None]]:
+    """Cut a paragraph into consecutive multi-clause windows of at most `max_chars` characters,
+    as the engine sees preceding text (no whitespace). Clauses holding an eval sentence are left
+    out, and end the window. Also yields one random `(text before, clause)` pair per window for
+    MRT mining, or None."""
+    cur = ""
+    pairs: list[tuple[str, str]] = []
+
+    def flush() -> Iterator[tuple[str, tuple[str, str] | None]]:
+        if cur and not excluded.contains_leak(cur):
+            yield cur, (rng.choice(pairs) if pairs else None)
+
+    for i, seg in enumerate(CLAUSE_TOKEN_RE.split(para)):
+        if i % 2:  # separator
+            if cur:
+                cur += "".join(seg.split())[:3]
+            continue
+        if not seg:
+            continue
+        bad = len(seg) > max_chars or excluded.contains_leak(seg)
+        if bad or len(cur) + len(seg) > max_chars:
+            yield from flush()
+            cur, pairs = "", []
+        if bad:
+            continue
+        if len(cur) >= 4 and HAN_CLAUSE_RE.fullmatch(seg):
+            pairs.append((cur[-64:], seg))
+        cur += seg
+    yield from flush()
+
+
 def extract_samples(
     raw_texts: Iterator[str],
     tok_to_id: dict[str, int],
@@ -139,6 +175,8 @@ def extract_samples(
     clause_ratio: float,
     keep_tai: bool,
     rng: random.Random,
+    windows: bool = False,
+    pair_sink=None,
 ) -> Iterator[tuple[list[int], bool]]:
     """Yield (token_ids, is_val) after cleaning, splitting, and leak filtering."""
     bos_id = tok_to_id["[BOS]"]
@@ -153,6 +191,9 @@ def extract_samples(
             tid = tok_to_id.get(ch, unk_id)
             if tid == unk_id:
                 unk += 1
+                # The engine collapses runs of unknown characters in preceding text
+                if windows and ids[-1] == unk_id:
+                    continue
             ids.append(tid)
         # Drop segments with too many unknown characters
         if unk > max(1, len(s) // 10):
@@ -171,13 +212,17 @@ def extract_samples(
                 else:
                     continue
 
+            if windows:
+                para = PTT_BODY_RE.sub("", para)
             # Emit either split clauses (matching single-clause IME preedit) or intact multi-clause text
             if rng.random() < clause_ratio:
-                pieces = [c for c in CLAUSE_SPLIT_RE.split(para) if min_len <= len(c) <= max_len - 1]
+                pieces = [(c, None) for c in CLAUSE_SPLIT_RE.split(para) if min_len <= len(c) <= max_len - 1]
+            elif windows:
+                pieces = context_windows(para, excluded, max_len - 1, rng)
             else:
-                pieces = [para[: max_len - 1]] if len(para) >= min_len else []
+                pieces = [(para[: max_len - 1], None)] if len(para) >= min_len else []
 
-            for piece in pieces:
+            for piece, pair in pieces:
                 stats["seen"] += 1
                 if not looks_clean_zhtw(piece):
                     continue
@@ -198,6 +243,8 @@ def extract_samples(
                 stats["kept"] += 1
                 # Deterministic ~1.17% validation split based on hash (3/256)
                 is_val = h[0] < 3
+                if pair is not None and pair_sink is not None and looks_clean_zhtw(pair[0]):
+                    pair_sink(pair, is_val)
                 yield ids, is_val
 
     print(
@@ -215,7 +262,8 @@ def iter_local_files(paths: list[str]) -> Iterator[str]:
                 yield line
 
 
-def iter_hf_preset(preset: str, max_docs_per_src: int) -> Iterator[str]:
+def iter_hf_preset(preset: str, max_docs_per_src: int, hf_dir: str = "", wiki_max_docs: int = 0, part: tuple[int, int] = (0, 1)
+) -> Iterator[str]:
     """Stream Traditional Chinese corpora from Hugging Face datasets."""
     from datasets import load_dataset
 
@@ -241,14 +289,25 @@ def iter_hf_preset(preset: str, max_docs_per_src: int) -> Iterator[str]:
     for repo, cfg, split, fields in sources:
         print(f"[prepare_data] streaming HF dataset: {repo} ({cfg or 'default'})", file=sys.stderr)
         try:
-            ds = load_dataset(repo, cfg, split=split, streaming=True)
+            if hf_dir:  # already downloaded: <hf_dir>/<repo>/[<config>/]*.json|*.parquet
+                root = os.path.join(hf_dir, repo, cfg or "")
+                files = sorted(glob.glob(os.path.join(root, "*.parquet")))
+                kind = "parquet" if files else "json"
+                files = files or sorted(glob.glob(os.path.join(root, "*.json")))
+                if not files:
+                    raise FileNotFoundError(root)
+                ds = load_dataset(kind, data_files={split: files}, split=split, streaming=True)
+            else:
+                ds = load_dataset(repo, cfg, split=split, streaming=True)
         except Exception as exc:
             print(f"[prepare_data] skipping {repo}: {exc}", file=sys.stderr)
             continue
         is_wiki = repo.startswith("wikimedia/")
         for idx, row in enumerate(ds):
-            if idx >= max_docs_per_src:
+            if idx >= (wiki_max_docs if is_wiki and wiki_max_docs else max_docs_per_src):
                 break
+            if idx % part[1] != part[0]:
+                continue
             for key in fields:
                 val = row.get(key)
                 if isinstance(val, str) and val.strip():
@@ -312,6 +371,39 @@ def write_shards(
     )
 
 
+def merge_shards(dirs: list[str], out_dir: str) -> None:
+    os.makedirs(out_dir, exist_ok=True)
+    for split in ("train", "val"):
+        seen: set[int] = set()
+        off = n = total = 0
+        with open(os.path.join(out_dir, f"{split}.bin"), "wb") as fb, open(os.path.join(out_dir, f"{split}.idx"), "wb") as fi:
+            fi.write(np.uint64(0).tobytes())
+            for d in dirs:
+                data = open(os.path.join(d, f"{split}.bin"), "rb").read()
+                idx = np.fromfile(os.path.join(d, f"{split}.idx"), dtype="<u8").tolist()
+                ends: list[int] = []
+                kept: list[bytes] = []
+                for s, e in zip(idx, idx[1:]):
+                    total += 1
+                    piece = data[2 * s : 2 * e]
+                    h = hash(piece)
+                    if h in seen:
+                        continue
+                    seen.add(h)
+                    kept.append(piece)
+                    off += e - s
+                    ends.append(off)
+                fb.write(b"".join(kept))
+                fi.write(np.asarray(ends, dtype="<u8").tobytes())
+                n += len(ends)
+        ctx = [os.path.join(d, f"{split}_ctx.tsv") for d in dirs]
+        if all(os.path.isfile(c) for c in ctx):
+            with open(os.path.join(out_dir, f"{split}_ctx.tsv"), "wb") as f:
+                for c in ctx:
+                    f.write(open(c, "rb").read())
+        print(f"[merge] {split}: {n:,} of {total:,} samples, {off:,} tokens -> {out_dir}", file=sys.stderr)
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description="Build leak-free binary token shards for student distillation.")
     p.add_argument("--vocab", required=True, help="Path to vocab.tsv from build_vocab.py")
@@ -319,18 +411,29 @@ def main() -> None:
     p.add_argument("--text", nargs="*", default=[], help="Local UTF-8 text corpus files")
     p.add_argument("--hf-preset", choices=["none", "ptt_dcard", "wiki", "all"], default="none",
                    help="Optional Hugging Face Traditional Chinese dataset preset")
+    p.add_argument("--hf-dir", default="", help="Read the preset's datasets from this folder instead of downloading")
     p.add_argument("--hf-max-docs", type=int, default=200_000, help="Max documents per HF source")
-    p.add_argument("--exclude", nargs="*", default=["data/forum/*.tsv", "data/regress/*.tsv"],
+    p.add_argument("--exclude", nargs="*", default=["data/forum/*.tsv", "data/regress/*.tsv", "data/context/*.tsv"],
                    help="TSV test files to strictly exclude (no train/test leakage)")
     p.add_argument("--min-len", type=int, default=4)
     p.add_argument("--max-len", type=int, default=64, help="Max token length incl. [BOS] (64 fits 4GB VRAM well)")
     p.add_argument("--clause-ratio", type=float, default=0.75,
                    help="Fraction of paragraphs split into standalone clauses (matching IME preedit)")
     p.add_argument("--max-chars", type=int, default=60_000_000, help="Stop after N train tokens (0 = unlimited)")
+    p.add_argument("--windows", action="store_true",
+                   help="Cut the non-clause paragraphs into consecutive multi-clause windows instead of keeping only "
+                        "their start, and write (text before, clause) pairs to <out>/{train,val}_ctx.tsv")
+    p.add_argument("--wiki-max-docs", type=int, default=0, help="Separate document limit for Wikipedia (0 = --hf-max-docs)")
+    p.add_argument("--part", default="", help="i/n: only every n-th document, to run n processes; join with --merge")
+    p.add_argument("--merge", nargs="*", default=[], help="Join these shard directories into --out (dropping repeated samples)")
     p.add_argument("--keep-tai", action="store_true", help="Do not normalize 臺 -> 台")
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
 
+    if a.merge:
+        merge_shards(a.merge, a.out)
+        return
+    part = tuple(int(x) for x in a.part.split("/")) if a.part else (0, 1)
     if not a.text and a.hf_preset == "none":
         p.error("Provide at least one of --text or --hf-preset")
 
@@ -342,9 +445,13 @@ def main() -> None:
         if a.text:
             yield from iter_local_files(a.text)
         if a.hf_preset != "none":
-            yield from iter_hf_preset(a.hf_preset, a.hf_max_docs)
+            yield from iter_hf_preset(a.hf_preset, a.hf_max_docs, a.hf_dir, a.wiki_max_docs, part)
 
     rng = random.Random(a.seed)
+    os.makedirs(a.out, exist_ok=True)
+    pair_files = None
+    if a.windows:
+        pair_files = [open(os.path.join(a.out, f"{s}_ctx.tsv"), "w", encoding="utf-8", newline="\n") for s in ("train", "val")]
     samples = extract_samples(
         stream_all(),
         tok_to_id=tok_to_id,
@@ -354,8 +461,12 @@ def main() -> None:
         clause_ratio=a.clause_ratio,
         keep_tai=a.keep_tai,
         rng=rng,
+        windows=a.windows,
+        pair_sink=(lambda pr, val: pair_files[val].write(f"{pr[0]}\t{pr[1]}\n")) if pair_files else None,
     )
     write_shards(samples, a.out, max_chars=a.max_chars)
+    for f in pair_files or []:
+        f.close()
 
 
 if __name__ == "__main__":

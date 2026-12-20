@@ -51,6 +51,7 @@ class MrtGroup:
     wchars: list[int]        # [K] wrong character counts
     gold_idx: int            # index of exact gold candidate (runs == 0)
     gold_len: int            # character count of gold sentence
+    start: int = 1           # position of the first candidate token (after [BOS] and the text before)
 
 
 def encode_clause(text: str, tok_to_id: dict[str, int], bos_id: int, unk_id: int, max_len: int) -> list[int]:
@@ -59,6 +60,19 @@ def encode_clause(text: str, tok_to_id: dict[str, int], bos_id: int, unk_id: int
         if len(ids) >= max_len:
             break
         ids.append(tok_to_id.get(ch, unk_id))
+    return ids
+
+
+def encode_before(text: str, tok_to_id: dict[str, int], unk_id: int) -> list[int]:
+    """Preceding text as the engine encodes it: no whitespace, runs of unknown characters collapsed."""
+    ids: list[int] = []
+    for ch in text.replace("臺", "台"):
+        if ch.isspace():
+            continue
+        t = tok_to_id.get(ch, unk_id)
+        if t == unk_id and ids and ids[-1] == unk_id:
+            continue
+        ids.append(t)
     return ids
 
 
@@ -72,16 +86,19 @@ def load_mrt_groups(
     max_groups: int = 0,
 ) -> list[MrtGroup]:
     raw: collections.OrderedDict[str, list[tuple[str, float, int, int]]] = collections.OrderedDict()
+    before: dict[str, str] = {}
     with open(path, encoding="utf-8-sig") as f:
         for line in f:
             line = line.rstrip("\r\n")
             if not line:
                 continue
-            gid, cand, sc_s, runs_s, wc_s = line.split("\t")
+            gid, cand, sc_s, runs_s, wc_s, *ctx = line.split("\t")
+            if ctx and ctx[0]:
+                before[gid] = ctx[0]
             raw.setdefault(gid, []).append((cand, float(sc_s), int(runs_s), int(wc_s)))
 
     groups: list[MrtGroup] = []
-    for rows in raw.values():
+    for gid, rows in raw.items():
         gold_pos = next((i for i, r in enumerate(rows) if r[2] == 0), None)
         if gold_pos is None:
             continue
@@ -92,7 +109,8 @@ def load_mrt_groups(
         g_idx = next(i for i, r in enumerate(sub) if r[2] == 0)
         if len(sub) < 2:
             continue
-        ids = [encode_clause(r[0], tok_to_id, bos_id, unk_id, max_len) for r in sub]
+        pre = encode_before(before.get(gid, ""), tok_to_id, unk_id)
+        ids = [[bos_id] + pre + encode_clause(r[0], tok_to_id, bos_id, unk_id, max_len - len(pre))[1:] for r in sub]
         groups.append(
             MrtGroup(
                 ids=ids,
@@ -101,11 +119,33 @@ def load_mrt_groups(
                 wchars=[r[3] for r in sub],
                 gold_idx=g_idx,
                 gold_len=len(sub[g_idx][0]),
+                start=1 + len(pre),
             )
         )
         if max_groups > 0 and len(groups) >= max_groups:
             break
     return groups
+
+
+def load_mrt_files(paths: list[str], *args) -> tuple[list[MrtGroup], list[tuple[str, int]]]:
+    """Groups of several files (each numbers its groups from 0), and the number of groups per file."""
+    groups: list[MrtGroup] = []
+    sizes: list[tuple[str, int]] = []
+    for path in paths:
+        part = load_mrt_groups(path, *args)
+        groups.extend(part)
+        sizes.append((os.path.splitext(os.path.basename(path))[0], len(part)))
+    return groups, sizes
+
+
+def per_file(groups: list[MrtGroup], sizes: list[tuple[str, int]], picked: list[int]) -> str:
+    """Selections per 100 characters for each validation file."""
+    out, at = [], 0
+    for name, n in sizes:
+        chars = sum(g.gold_len for g in groups[at : at + n])
+        out.append(f"{name} {100.0 * sum(picked[at : at + n]) / max(1, chars):.2f}")
+        at += n
+    return " | ".join(out)
 
 
 def pack_groups(batch: list[MrtGroup], pad_id: int, device: torch.device):
@@ -124,10 +164,11 @@ def pack_groups(batch: list[MrtGroup], pad_id: int, device: torch.device):
     max_l = ((max_l + 7) // 8) * 8
     ids = torch.full((len(flat_ids), max_l), pad_id, dtype=torch.long)
     mask = torch.zeros((len(flat_ids), max_l), dtype=torch.bool)
+    starts = [g.start for g in batch for _ in g.ids]
     for i, seq in enumerate(flat_ids):
         l = len(seq)
         ids[i, :l] = torch.tensor(seq, dtype=torch.long)
-        mask[i, :l] = True
+        mask[i, starts[i] : l] = True  # only candidate characters are scored, not the text before
     return (
         ids.to(device, non_blocking=True),
         mask.to(device, non_blocking=True),
@@ -161,22 +202,20 @@ def compute_mrt_step(
     tok_lp = logp_all.gather(2, targets.unsqueeze(-1)).squeeze(-1)
     seq_lp = (tok_lp * valid.float()).sum(dim=1)  # [N_cands]
 
-    # 1. Minimum Risk Training loss over each group's candidate list
-    mrt_sum = torch.zeros((), device=device, dtype=torch.float32)
-    off = 0
-    for g, k in zip(batch, sizes):
-        s_lm = seq_lp[off : off + k]
-        s_ng = torch.tensor(g.ngram, device=device, dtype=torch.float32)
-        risk = torch.tensor(
-            [r + char_risk * wc for r, wc in zip(g.runs, g.wchars)],
-            device=device,
-            dtype=torch.float32,
-        )
-        comb = (s_ng + w * s_lm) * beta
-        probs = F.softmax(comb, dim=0)
-        mrt_sum = mrt_sum + (probs * risk).sum()
-        off += k
-    mrt_loss = mrt_sum / len(batch)
+    # 1. Minimum Risk Training loss over each group's candidate list ([G, K], short groups padded)
+    kmax = max(sizes)
+    ng = torch.zeros((len(batch), kmax))
+    risk = torch.zeros((len(batch), kmax))
+    present = torch.zeros((len(batch), kmax), dtype=torch.bool)
+    for i, g in enumerate(batch):
+        k = sizes[i]
+        ng[i, :k] = torch.tensor(g.ngram)
+        risk[i, :k] = torch.tensor([r + char_risk * wc for r, wc in zip(g.runs, g.wchars)])
+        present[i, :k] = True
+    present = present.to(device)
+    s_lm = torch.zeros((len(batch), kmax), device=device).masked_scatter(present, seq_lp)
+    comb = ((ng.to(device) + w * s_lm) * beta).masked_fill(~present, float("-inf"))
+    mrt_loss = (F.softmax(comb, dim=1) * risk.to(device)).sum() / len(batch)
 
     # 2. Gold CE regularizer (reuses already-computed token log-probs)
     gold_valid = valid.index_select(0, gold_flat_idx)
@@ -209,8 +248,10 @@ def evaluate_mrt(
     amp_dtype: torch.dtype | None,
     w: float,
     batch_groups: int = 32,
+    picked: list[int] | None = None,
 ) -> tuple[float, float, float]:
-    """Return (selections_per_100_chars, top1_sentence_acc_pct, mean_gold_ce)."""
+    """Return (selections_per_100_chars, top1_sentence_acc_pct, mean_gold_ce). `picked` receives the
+    selections of each group."""
     student.eval()
     sel = 0
     chars = 0
@@ -240,6 +281,8 @@ def evaluate_mrt(
             scores = [g.ngram[j] + w * seq_lp[off + j] for j in range(k)]
             best_j = max(range(k), key=lambda j: scores[j])
             sel += g.runs[best_j]
+            if picked is not None:
+                picked.append(g.runs[best_j])
             chars += g.gold_len
             top1 += int(g.runs[best_j] == 0)
             off += k
@@ -268,10 +311,10 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Stage-2 MRT discriminative fine-tuning for Zhuin ZLM1.")
     p.add_argument("--vocab", required=True, help="vocab.tsv")
     p.add_argument("--init", required=True, help="Stage-1 PyTorch checkpoint (e.g. runs/student-base/best.pt)")
-    p.add_argument("--train", required=True, help="mrt_train.tsv from examples/mrt_dump")
-    p.add_argument("--val", required=True, help="mrt_val.tsv from examples/mrt_dump")
-    p.add_argument("--train-toneless", default="", help="Optional toneless mrt_train_toneless.tsv for joint MRT")
-    p.add_argument("--val-toneless", default="", help="Optional toneless mrt_val_toneless.tsv for joint validation")
+    p.add_argument("--train", required=True, nargs="+", help="mrt_train.tsv file(s) from examples/mrt_dump")
+    p.add_argument("--val", required=True, nargs="+", help="mrt_val.tsv file(s); each is also reported separately")
+    p.add_argument("--train-toneless", nargs="*", default=[], help="Optional toneless mrt_train_toneless.tsv for joint MRT")
+    p.add_argument("--val-toneless", nargs="*", default=[], help="Optional toneless mrt_val_toneless.tsv for joint validation")
     p.add_argument("--toneless-weight", type=float, default=0.5, help="Joint val score weight for toneless sel/100")
     p.add_argument("--max-toned-regress", type=float, default=0.05, help="Guardrail: max allowed toned val sel/100 regression")
     p.add_argument("--out", required=True, help="Output directory for Stage-2 best.pt & best.zlm")
@@ -323,24 +366,27 @@ def main() -> None:
             param.requires_grad_(False)
 
     print(f"[mrt] loading groups from {a.train} & {a.val}...", file=sys.stderr)
-    train_groups = load_mrt_groups(a.train, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
-    val_groups = load_mrt_groups(a.val, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
+    train_groups, _ = load_mrt_files(a.train, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
+    val_groups, val_sizes = load_mrt_files(a.val, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
     val_tl_groups: list[MrtGroup] = []
+    val_tl_sizes: list[tuple[str, int]] = []
     if a.train_toneless:
-        tl_train = load_mrt_groups(a.train_toneless, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
+        tl_train, _ = load_mrt_files(a.train_toneless, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
         print(f"[mrt] + toneless train={len(tl_train):,} groups from {a.train_toneless}", file=sys.stderr)
         train_groups.extend(tl_train)
     if a.val_toneless:
-        val_tl_groups = load_mrt_groups(a.val_toneless, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
+        val_tl_groups, val_tl_sizes = load_mrt_files(a.val_toneless, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
         print(f"[mrt] + toneless val={len(val_tl_groups):,} groups from {a.val_toneless}", file=sys.stderr)
     print(f"[mrt] total train={len(train_groups):,} groups, val={len(val_groups):,} groups on {device}", file=sys.stderr)
 
     ng_sel, ng_top1 = ngram_baseline(val_groups)
-    init_sel, init_top1, init_ce = evaluate_mrt(student, val_groups, cfg.pad_id, device, amp_dtype, a.weight)
+    init_sel, init_top1, init_ce = evaluate_mrt(student, val_groups, cfg.pad_id, device, amp_dtype, a.weight, picked=(picked := []))
+    report = per_file(val_groups, val_sizes, picked)
     init_tl_sel = 0.0
     if val_tl_groups:
         ng_tl_sel, ng_tl_top1 = ngram_baseline(val_tl_groups)
-        init_tl_sel, init_tl_top1, _ = evaluate_mrt(student, val_tl_groups, cfg.pad_id, device, amp_dtype, a.weight)
+        init_tl_sel, init_tl_top1, _ = evaluate_mrt(student, val_tl_groups, cfg.pad_id, device, amp_dtype, a.weight, picked=(picked := []))
+        report += " | " + per_file(val_tl_groups, val_tl_sizes, picked)
         print(
             f"[val baseline] toned: n-gram {ng_sel:.2f} -> init {init_sel:.2f} (top1 {init_top1:.2f}%) | "
             f"toneless: n-gram {ng_tl_sel:.2f} (top1 {ng_tl_top1:.2f}%) -> init {init_tl_sel:.2f} (top1 {init_tl_top1:.2f}%)",
@@ -352,6 +398,8 @@ def main() -> None:
             f"Stage-1 init (w={a.weight}): sel/100={init_sel:.2f} (top1 {init_top1:.2f}%, gold_ce={init_ce:.4f})",
             flush=True,
         )
+
+    print(f"[val files] init: {report}", flush=True)
 
     steps_per_epoch = max(1, len(train_groups) // (a.batch_groups * a.grad_accum))
     total_steps = a.max_steps if a.max_steps > 0 else steps_per_epoch * a.epochs
@@ -375,16 +423,29 @@ def main() -> None:
     best_val_score = (1.0 - a.toneless_weight) * init_sel + a.toneless_weight * init_tl_sel if val_tl_groups else init_sel
     step = 0
     order = list(range(len(train_groups)))
-    random.shuffle(order)
     cursor = 0
     t0 = time.time()
     mrt_acc = kl_acc = ce_acc = 0.0
     log_n = 0
 
+    def arrange() -> None:
+        """Shuffle, then put groups of similar length in the same micro-batch (less padding)."""
+        random.shuffle(order)
+        pool = a.batch_groups * 64
+        batches = []
+        for p in range(0, len(order), pool):
+            part = sorted(order[p : p + pool], key=lambda i: len(train_groups[i].ids[0]))
+            batches += [part[i : i + a.batch_groups] for i in range(0, len(part), a.batch_groups)]
+        random.shuffle(batches)
+        batches.sort(key=lambda b: len(b) < a.batch_groups)  # a short last batch goes to the end
+        order[:] = [i for b in batches for i in b]
+
+    arrange()
+
     def next_microbatch() -> list[MrtGroup]:
         nonlocal cursor
         if cursor + a.batch_groups > len(order):
-            random.shuffle(order)
+            arrange()
             cursor = 0
         idxs = order[cursor : cursor + a.batch_groups]
         cursor += a.batch_groups
@@ -442,10 +503,12 @@ def main() -> None:
             t0 = time.time()
 
         if step % a.eval_every == 0 or step == total_steps:
-            val_sel, val_top1, val_ce = evaluate_mrt(student, val_groups, cfg.pad_id, device, amp_dtype, a.weight)
+            val_sel, val_top1, val_ce = evaluate_mrt(student, val_groups, cfg.pad_id, device, amp_dtype, a.weight, picked=(picked := []))
+            report = per_file(val_groups, val_sizes, picked)
             val_tl_sel = val_tl_top1 = 0.0
             if val_tl_groups:
-                val_tl_sel, val_tl_top1, _ = evaluate_mrt(student, val_tl_groups, cfg.pad_id, device, amp_dtype, a.weight)
+                val_tl_sel, val_tl_top1, _ = evaluate_mrt(student, val_tl_groups, cfg.pad_id, device, amp_dtype, a.weight, picked=(picked := []))
+                report += " | " + per_file(val_tl_groups, val_tl_sizes, picked)
                 val_score = (1.0 - a.toneless_weight) * val_sel + a.toneless_weight * val_tl_sel
                 toned_ok = val_sel <= init_sel + a.max_toned_regress
             else:
@@ -478,6 +541,7 @@ def main() -> None:
                     f"top1 {val_top1:.2f}% | gold_ce {val_ce:.4f}{tag}",
                     flush=True,
                 )
+            print(f"[val files] {report}", flush=True)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ def export_split(
     out_path: str,
     max_clauses: int,
     seed: int,
+    whole_only: bool = False,
 ) -> int:
     tokens = np.memmap(os.path.join(shard_dir, f"{split}.bin"), dtype="<u2", mode="r")
     offsets = np.memmap(os.path.join(shard_dir, f"{split}.idx"), dtype="<u8", mode="r")
@@ -57,6 +58,8 @@ def export_split(
             # Skip position 0 ([BOS])
             ids = tokens[s + 1 : e]
             text = "".join(id_to_tok[int(t)] for t in ids if int(t) > 4 and not id_to_tok[int(t)].startswith("["))
+            if whole_only and not HAN_RUN_RE.fullmatch(text):
+                continue
             for m in HAN_RUN_RE.finditer(text):
                 clause = m.group(0)
                 if clause in seen:
@@ -79,12 +82,14 @@ def main() -> None:
     p.add_argument("--out-val", required=True)
     p.add_argument("--max-train", type=int, default=600_000, help="Clauses to export for train MRT mining")
     p.add_argument("--max-val", type=int, default=15_000, help="Clauses to export for held-out val MRT")
+    p.add_argument("--whole-only", action="store_true",
+                   help="Only samples that are one pure-Han clause (shards built with --windows hold text without spaces)")
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
 
     _, id_to_tok, _ = load_student_vocab(a.vocab)
-    export_split(a.shards, "train", id_to_tok, a.out_train, a.max_train, a.seed)
-    export_split(a.shards, "val", id_to_tok, a.out_val, a.max_val, a.seed + 1)
+    export_split(a.shards, "train", id_to_tok, a.out_train, a.max_train, a.seed, a.whole_only)
+    export_split(a.shards, "val", id_to_tok, a.out_val, a.max_val, a.seed + 1, a.whole_only)
 
 
 if __name__ == "__main__":
