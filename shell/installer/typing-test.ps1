@@ -285,32 +285,41 @@ Check 'the text was committed as usual' ($t5.EndsWith($nh))
 # Brackets and quotes come in pairs in every mode, the caret between them; a closing key typed
 # right before the added partner steps over it. Chinese mode starts in half-width by default.
 Write-Host '--- Brackets and quotes in pairs (Chinese half/full width, English half/full width)'
-function Tail($n) { $t = WpfText; Write-Host "INFO  text: '$t'"; if ($t.Length -ge $n) { $t.Substring($t.Length - $n) } else { $t } }
+# The last characters of the text box. A busy machine shows them late: wait up to 5 s for $want.
+function Tail($n, $want) {
+  $until = (Get-Date).AddSeconds(5)
+  do {
+    $t = WpfText
+    $end = if ($t.Length -ge $n) { $t.Substring($t.Length - $n) } else { $t }
+  } while ($end -ne $want -and (Get-Date) -lt $until)
+  Write-Host "INFO  text: '$t'"
+  $end
+}
 [T]::Tap(0x20)                       # Space in default Chinese half-width: half-width space
-Check 'Chinese half width (default): Space gives ASCII space' ((Tail 1) -eq ' ')
+Check 'Chinese half width (default): Space gives ASCII space' ((Tail 1 ' ') -eq ' ')
 [T]::Type('(')
 [T]::Tap(0x0D)                       # committed: the caret stays between the brackets
-Check 'Chinese half width: ( gives ()' ((Tail 2) -eq '()')
+Check 'Chinese half width: ( gives ()' ((Tail 2 '()') -eq '()')
 [T]::Tap(0x23)                       # End: past )
 [T]::Chord([uint16[]](0x10), 0x20)   # Shift+Space: Chinese, full width
 [T]::Tap(0x20)                       # Space with nothing composed: the full-width space
-Check 'Chinese full width: Space gives U+3000' ((Tail 1) -eq ([regex]::Unescape('\u3000')))
+Check 'Chinese full width: Space gives U+3000' ((Tail 1 ([regex]::Unescape('\u3000'))) -eq ([regex]::Unescape('\u3000')))
 [T]::Type('A')
-Check 'Chinese full width: Shift+A gives full-width A' ((Tail 1) -eq ([regex]::Unescape('\uFF21')))
+Check 'Chinese full width: Shift+A gives full-width A' ((Tail 1 ([regex]::Unescape('\uFF21'))) -eq ([regex]::Unescape('\uFF21')))
 [T]::Chord([uint16[]](0x10), 0x20)   # back to half width
 [T]::Tap(0x0D)
 [T]::Tap(0x10)                       # Shift alone: English
 Start-Sleep -Milliseconds 300
 [T]::Type('(a')
-Check 'English: ( gives () with the caret inside' ((Tail 3) -eq '(a)')
+Check 'English: ( gives () with the caret inside' ((Tail 3 '(a)') -eq '(a)')
 [T]::Type(')"b')
-Check 'English: ) steps over, " gives ""' ((Tail 6) -eq '(a)"b"')
+Check 'English: ) steps over, " gives ""' ((Tail 6 '(a)"b"') -eq '(a)"b"')
 [T]::Type('"[')
-Check 'English: " steps over, [ gives []' ((Tail 8) -eq '(a)"b"[]')
+Check 'English: " steps over, [ gives []' ((Tail 8 '(a)"b"[]') -eq '(a)"b"[]')
 [T]::Tap(0x23)                       # End: past ]
 [T]::Chord([uint16[]](0x10), 0x20)   # Shift+Space: English, full width
 [T]::Type('(')
-Check 'English full width: ( gives a full-width pair' ((Tail 2) -eq ([regex]::Unescape('\uFF08\uFF09')))
+Check 'English full width: ( gives a full-width pair' ((Tail 2 ([regex]::Unescape('\uFF08\uFF09'))) -eq ([regex]::Unescape('\uFF08\uFF09')))
 [T]::Chord([uint16[]](0x10), 0x20)   # back to half width
 [T]::Tap(0x10)                       # back to Chinese
 
@@ -342,7 +351,11 @@ if ($edgeOk) {
   for ($i = 0; $i -lt 5 -and -not ([T]::Layout($eh)).EndsWith('0404'); $i++) { [T]::RequestChinese($eh); Start-Sleep -Seconds 1 }
   function EdgeState { Start-Sleep -Milliseconds 600; (Get-Process -Id $ep.Id).MainWindowTitle.Substring(2) }
   function EdgeClear { [T]::Chord([uint16[]](0x11), 0x41); [T]::Tap(0x2E); Start-Sleep -Milliseconds 300 }
-  function EdgeCase($name, $want) { $got = EdgeState; Write-Host "INFO  edge $name -> $got"; Check "Edge: $name gives $want" ($got -eq $want) }
+  function EdgeCase($name, $want) {
+    $until = (Get-Date).AddSeconds(5)   # as Tail: a busy machine shows the text late
+    do { $got = EdgeState } while ($got -ne $want -and (Get-Date) -lt $until)
+    Write-Host "INFO  edge $name -> $got"; Check "Edge: $name gives $want" ($got -eq $want)
+  }
   $nh = [regex]::Unescape('\u4f60\u597d')   # the sample model's su3cl3
   # Default Chinese mode is half-width: symbol keys join the composition (Enter only commits), while
   # Ctrl+punctuation with nothing composed still inserts full-width Chinese punctuation.
