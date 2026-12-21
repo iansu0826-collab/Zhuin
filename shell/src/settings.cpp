@@ -140,7 +140,7 @@ ZhuinSettings LoadSettings() {
   // "Associations" (not the old "Assoc", saved as 1 by earlier versions): off unless switched on again.
   s.assoc = GetInt(L"Associations", 0, path) != 0;
   s.autoPair = GetInt(L"AutoPair", 1, path) != 0;
-  s.selectToWord = GetInt(L"SelectToWord", 0, path) != 0;
+  s.selectToWord = GetInt(L"SelectToWord", 1, path) != 0;
   s.tai = GetInt(L"Tai", 1, path) != 0;
   s.rerank = GetInt(L"Rerank", 1, path) != 0;
   s.simplified = GetInt(L"Simplified", 0, path) != 0;

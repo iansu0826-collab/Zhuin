@@ -743,7 +743,7 @@ void TourUI::BuildSteps() {
     st.goalCombos = {Combo::Down};
     st.goalKeyLabel = L"組字時按 ↓ 開候選";
     st.practicePlaceholder = L"試打：台灣、台北，或開啟 ㄣ／ㄥ 後打 ㄒㄧㄥ ㄨㄣˊ…";
-    st.practiceHint = L"若開啟「選取組字區的字加入自訂詞彙」，打字未送出前按 Shift+←→ 框選再按 Enter 即可直接建詞。";
+    st.practiceHint = L"「選取組字區的字加入自訂詞彙」開啟時（預設），打字未送出前按 Shift+←→ 框選再按 Enter 即可直接建詞。";
     st.shortcuts = {
         {{L"右鍵"}, L"+", L"候選字加入自訂詞／清紀錄"},
         {{L"Shift", L"←", L"→"}, L" ", L"選取組字區加自訂詞"},
@@ -752,7 +752,7 @@ void TourUI::BuildSteps() {
         header(L"用字與學習習慣"),
         toggle(L"用「台」不用「臺」", L"台灣、台北、舞台一律出「台」；關閉則照辭典寫法出「臺」", &ZhuinSettings::tai),
         toggle(L"根據選字調整候選順序", L"記住你選過的字詞與詞語接續，改選過的詞在其他句子也優先", &ZhuinSettings::learn),
-        toggle(L"選取組字區的字加入自訂詞彙", L"組字時按 Shift+←→ 選取字詞，按 Enter 送出並記住該讀音（預設關閉）",
+        toggle(L"選取組字區的字加入自訂詞彙", L"組字時按 Shift+←→ 選取字詞，按 Enter 送出並記住該讀音（預設開啟）",
                &ZhuinSettings::selectToWord),
         toggle(L"輸出簡體字", L"照常打注音、看繁體候選，送出時自動轉成簡體（工作列右鍵也能切換）",
                &ZhuinSettings::simplified),

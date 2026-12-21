@@ -10,8 +10,10 @@
   <Package Name="Zhuin 注音輸入法" Manufacturer="Zhuin" Version="$(Version)"
            UpgradeCode="6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10" Scope="perMachine" Language="1028">
     <SummaryInformation Description="Zhuin 注音輸入法 (Traditional Chinese Bopomofo IME)" />
-    <!-- The old version is removed after the new one is installed (see RetireOld). -->
-    <MajorUpgrade Schedule="afterInstallFinalize" DowngradeErrorMessage="已安裝較新版本的 Zhuin，無法安裝舊版。" />
+    <!-- The old version is removed after the new one is installed (see RetireOld).
+         A rebuilt release with the same version replaces the earlier build; its FILEVERSION (zhuin.rc)
+         must be higher, or Windows Installer keeps the old files. -->
+    <MajorUpgrade Schedule="afterInstallFinalize" AllowSameVersionUpgrades="yes" DowngradeErrorMessage="已安裝較新版本的 Zhuin，無法安裝舊版。" />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <!-- Installer pages: welcome (what it does), ready, progress, then success or failure. -->

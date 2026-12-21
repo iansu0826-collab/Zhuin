@@ -35,7 +35,7 @@ struct ZhuinSettings {
   bool autoPair = true;                    // an opening bracket adds the closing one, cursor between
   bool tai = true;                         // 台 instead of 臺 (台灣, 舞台)
   bool rerank = true;                      // neural reranking of the preedit (ZLM1 mmap int8, or legacy GPT2 ONNX)
-  bool selectToWord = false;               // Shift+arrows select while composing; Enter adds the selection as a user word
+  bool selectToWord = true;                // Shift+arrows select while composing; Enter adds the selection as a user word
   bool simplified = false;                 // output Simplified Chinese characters
   bool appModes = true;                    // remember Chinese / English per program (terminals start in English)
   // Candidate window
