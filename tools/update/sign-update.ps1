@@ -17,12 +17,14 @@ param(
   [Parameter(Mandatory)] [string] $Msi,
   [string[]] $Note = @(),
   [string] $Out,
-  [string] $KeysFile = (Join-Path $PSScriptRoot '..\..\shell\src\update_keys.h'),
+  [string] $KeysFile,
   [string] $Repo = 'iansu0826-collab/Zhuin',
   [int] $Key,
   [switch] $LocalOnly
 )
 $ErrorActionPreference = 'Stop'
+# (Not a default above: Windows PowerShell with -File has no $PSScriptRoot there.)
+if (-not $KeysFile) { $KeysFile = Join-Path $PSScriptRoot '..\..\shell\src\update_keys.h' }
 $Msi = (Resolve-Path $Msi).Path
 if (-not $Out) { $Out = Split-Path $Msi }
 New-Item -ItemType Directory -Force $Out | Out-Null

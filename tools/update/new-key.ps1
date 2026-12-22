@@ -13,10 +13,12 @@
 #>
 param(
   [Parameter(Mandatory)] [string] $Backup,
-  [string] $KeysFile = (Join-Path $PSScriptRoot '..\..\shell\src\update_keys.h'),
+  [string] $KeysFile,
   [securestring] $Password
 )
 $ErrorActionPreference = 'Stop'
+# (Not a default above: Windows PowerShell with -File has no $PSScriptRoot there.)
+if (-not $KeysFile) { $KeysFile = Join-Path $PSScriptRoot '..\..\shell\src\update_keys.h' }
 $Backup = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Backup)
 $KeysFile = (Resolve-Path $KeysFile).Path
 if (Test-Path $Backup) { throw "$Backup exists already; choose another name." }
