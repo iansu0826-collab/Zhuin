@@ -69,6 +69,8 @@ class StudentConfig:
             "tiny": dict(n_layer=4, d_model=256, n_head=4, d_ff=704),
             "base": dict(n_layer=6, d_model=320, n_head=5, d_ff=896),
             "medium": dict(n_layer=6, d_model=384, n_head=6, d_ff=1024),
+            # ~30 MB int8: the largest size within p95 30 ms / worst key 50 ms on a Ryzen 7 3700X
+            "s30": dict(n_layer=8, d_model=512, n_head=8, d_ff=1408),
         }
         if name not in presets:
             raise ValueError(f"Unknown preset {name!r}; choose from {list(presets)}")

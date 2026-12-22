@@ -52,6 +52,35 @@ class MrtGroup:
     gold_idx: int            # index of exact gold candidate (runs == 0)
     gold_len: int            # character count of gold sentence
     start: int = 1           # position of the first candidate token (after [BOS] and the text before)
+    teacher: list[float] | None = None  # [K] large-LM log P(candidate | text before), when scored
+    tscore: list[float] | None = None   # [K] teacher ranking score: ngram + w_T * teacher
+
+
+# (file name without extension, group id) -> {candidate: large-LM log-prob}, from --teacher-scores
+TEACHER: dict[tuple[str, str], dict[str, float]] = {}
+
+
+def load_teacher_scores(paths: list[str]) -> None:
+    for path in paths:
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                tag, gid, cand, lp = line.rstrip("\r\n").split("\t")
+                TEACHER.setdefault((tag, gid), {})[cand] = float(lp)
+
+
+def tune_teacher_weight(groups: list["MrtGroup"]) -> tuple[float, float, float]:
+    """The w_T in ngram + w_T * teacher with the fewest selections per 100 characters on these
+    (training) groups; returns (w_T, its sel/100, n-gram alone sel/100)."""
+    scored = [g for g in groups if g.teacher is not None]
+    chars = max(1, sum(g.gold_len for g in scored))
+    def sel(w: float) -> float:
+        tot = 0
+        for g in scored:
+            k = max(range(len(g.ids)), key=lambda j: g.ngram[j] + w * g.teacher[j])
+            tot += g.runs[k]
+        return 100.0 * tot / chars
+    best = min((sel(w / 20), w / 20) for w in range(0, 61))
+    return best[1], best[0], sel(0.0)
 
 
 def encode_clause(text: str, tok_to_id: dict[str, int], bos_id: int, unk_id: int, max_len: int) -> list[int]:
@@ -97,6 +126,7 @@ def load_mrt_groups(
                 before[gid] = ctx[0]
             raw.setdefault(gid, []).append((cand, float(sc_s), int(runs_s), int(wc_s)))
 
+    tag = os.path.splitext(os.path.basename(path))[0]
     groups: list[MrtGroup] = []
     for gid, rows in raw.items():
         gold_pos = next((i for i, r in enumerate(rows) if r[2] == 0), None)
@@ -109,6 +139,8 @@ def load_mrt_groups(
         g_idx = next(i for i, r in enumerate(sub) if r[2] == 0)
         if len(sub) < 2:
             continue
+        tmap = TEACHER.get((tag, gid))
+        teacher = [tmap[r[0]] for r in sub] if tmap and all(r[0] in tmap for r in sub) else None
         pre = encode_before(before.get(gid, ""), tok_to_id, unk_id)
         ids = [[bos_id] + pre + encode_clause(r[0], tok_to_id, bos_id, unk_id, max_len - len(pre))[1:] for r in sub]
         groups.append(
@@ -120,6 +152,7 @@ def load_mrt_groups(
                 gold_idx=g_idx,
                 gold_len=len(sub[g_idx][0]),
                 start=1 + len(pre),
+                teacher=teacher,
             )
         )
         if max_groups > 0 and len(groups) >= max_groups:
@@ -189,7 +222,9 @@ def compute_mrt_step(
     char_risk: float,
     kl_anchor: float,
     ce_weight: float,
-) -> tuple[torch.Tensor, float, float, float]:
+    teacher_weight: float = 0.0,
+    teacher_beta: float = 1.0,
+) -> tuple[torch.Tensor, float, float, float, float]:
     ids, mask, sizes, gold_flat_idx = pack_groups(batch, pad_id, device)
 
     with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_dtype is not None):
@@ -235,8 +270,23 @@ def compute_mrt_step(
         kl_tok = (ref_prob * (torch.log(ref_prob.clamp_min(1e-12)) - s_gold_logp)).sum(dim=-1)
         kl_loss = (kl_tok * gold_valid.float()).sum() / n_gold_tok
 
-    total = mrt_loss + kl_anchor * kl_loss + ce_weight * ce_loss
-    return total, mrt_loss.item(), kl_loss.item(), ce_loss.item()
+    # 4. Ranking distillation from a large LM: KL(p_T || q) over each scored group's candidates,
+    #    p_T = softmax(teacher_beta * (ngram + w_T * teacher)), q = this step's MRT distribution.
+    t_loss = torch.zeros((), device=device, dtype=torch.float32)
+    rows = [i for i, g in enumerate(batch) if g.tscore is not None]
+    if teacher_weight > 0.0 and rows:
+        ts = torch.full((len(batch), kmax), float("-inf"))
+        for i in rows:
+            ts[i, : sizes[i]] = torch.tensor(batch[i].tscore)
+        idx = torch.tensor(rows, device=device)
+        p_t = F.softmax(ts.to(device).index_select(0, idx) * teacher_beta, dim=1)
+        log_q = F.log_softmax(comb.index_select(0, idx), dim=1)
+        pres = present.index_select(0, idx)
+        kl = (p_t * (torch.log(p_t.clamp_min(1e-12)) - log_q)).masked_fill(~pres, 0.0).sum(dim=1)
+        t_loss = kl.sum() / len(batch)
+
+    total = mrt_loss + kl_anchor * kl_loss + ce_weight * ce_loss + teacher_weight * t_loss
+    return total, mrt_loss.item(), kl_loss.item(), ce_loss.item(), t_loss.item()
 
 
 @torch.no_grad()
@@ -336,6 +386,10 @@ def main() -> None:
     p.add_argument("--eval-every", type=int, default=300)
     p.add_argument("--log-every", type=int, default=50)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--teacher-scores", nargs="*", default=[],
+                   help="TSV file<TAB>gid<TAB>cand<TAB>logprob from a large LM (scratch breeze_pack.py)")
+    p.add_argument("--teacher-weight", type=float, default=0.0, help="Weight of the ranking-distillation KL")
+    p.add_argument("--teacher-beta", type=float, default=1.0, help="Inverse temperature of the teacher ranking")
     a = p.parse_args()
 
     random.seed(a.seed)
@@ -365,19 +419,34 @@ def main() -> None:
         for param in ref_model.parameters():
             param.requires_grad_(False)
 
+    if a.teacher_scores:
+        load_teacher_scores(a.teacher_scores)
+        print(f"[teacher] {len(TEACHER):,} scored groups from {a.teacher_scores}", file=sys.stderr)
     print(f"[mrt] loading groups from {a.train} & {a.val}...", file=sys.stderr)
     train_groups, _ = load_mrt_files(a.train, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
+    tune_sets = [("toned", list(train_groups))]  # a copy: train_groups grows below
     val_groups, val_sizes = load_mrt_files(a.val, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
     val_tl_groups: list[MrtGroup] = []
     val_tl_sizes: list[tuple[str, int]] = []
     if a.train_toneless:
         tl_train, _ = load_mrt_files(a.train_toneless, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
         print(f"[mrt] + toneless train={len(tl_train):,} groups from {a.train_toneless}", file=sys.stderr)
+        tune_sets.append(("toneless", tl_train))
         train_groups.extend(tl_train)
     if a.val_toneless:
         val_tl_groups, val_tl_sizes = load_mrt_files(a.val_toneless, tok_to_id, cfg.bos_id, cfg.unk_id, cfg.max_seq_len, a.nbest_cap)
         print(f"[mrt] + toneless val={len(val_tl_groups):,} groups from {a.val_toneless}", file=sys.stderr)
     print(f"[mrt] total train={len(train_groups):,} groups, val={len(val_groups):,} groups on {device}", file=sys.stderr)
+    if TEACHER:
+        for name, gs in tune_sets:
+            n = sum(g.teacher is not None for g in gs)
+            if n == 0:
+                continue
+            w_t, s_t, s_ng = tune_teacher_weight(gs)
+            for g in gs:
+                if g.teacher is not None:
+                    g.tscore = [x + w_t * y for x, y in zip(g.ngram, g.teacher)]
+            print(f"[teacher] {name}: {n:,} scored train groups; n-gram {s_ng:.2f} -> n-gram + {w_t:.2f} x teacher {s_t:.2f} sel/100", flush=True)
 
     ng_sel, ng_top1 = ngram_baseline(val_groups)
     init_sel, init_top1, init_ce = evaluate_mrt(student, val_groups, cfg.pad_id, device, amp_dtype, a.weight, picked=(picked := []))
@@ -425,7 +494,7 @@ def main() -> None:
     order = list(range(len(train_groups)))
     cursor = 0
     t0 = time.time()
-    mrt_acc = kl_acc = ce_acc = 0.0
+    mrt_acc = kl_acc = ce_acc = t_acc = 0.0
     log_n = 0
 
     def arrange() -> None:
@@ -458,10 +527,10 @@ def main() -> None:
             pg["lr"] = lr
 
         opt.zero_grad(set_to_none=True)
-        s_mrt = s_kl = s_ce = 0.0
+        s_mrt = s_kl = s_ce = s_t = 0.0
         for _ in range(a.grad_accum):
             mb = next_microbatch()
-            loss, vm, vk, vc = compute_mrt_step(
+            loss, vm, vk, vc, vt = compute_mrt_step(
                 student,
                 ref_model,
                 mb,
@@ -473,8 +542,11 @@ def main() -> None:
                 a.char_risk,
                 a.kl_anchor,
                 a.ce_weight,
+                a.teacher_weight,
+                a.teacher_beta,
             )
             scaler.scale(loss / a.grad_accum).backward()
+            s_t += vt / a.grad_accum
             s_mrt += vm / a.grad_accum
             s_kl += vk / a.grad_accum
             s_ce += vc / a.grad_accum
@@ -488,6 +560,7 @@ def main() -> None:
         mrt_acc += s_mrt
         kl_acc += s_kl
         ce_acc += s_ce
+        t_acc += s_t
         log_n += 1
 
         if step % a.log_every == 0 or step == 1:
@@ -495,10 +568,10 @@ def main() -> None:
             vram = torch.cuda.max_memory_allocated() / 1e6 if device.type == "cuda" else 0.0
             print(
                 f"step {step:5d}/{total_steps} | lr {lr:.2e} | mrt {mrt_acc / log_n:.4f} | "
-                f"kl_ref {kl_acc / log_n:.4f} | ce {ce_acc / log_n:.4f} | {dt:.1f}s | peak VRAM {vram:.0f} MB",
+                f"kl_ref {kl_acc / log_n:.4f} | ce {ce_acc / log_n:.4f} | teacher {t_acc / log_n:.4f} | {dt:.1f}s | peak VRAM {vram:.0f} MB",
                 flush=True,
             )
-            mrt_acc = kl_acc = ce_acc = 0.0
+            mrt_acc = kl_acc = ce_acc = t_acc = 0.0
             log_n = 0
             t0 = time.time()
 

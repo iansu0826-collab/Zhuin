@@ -247,7 +247,7 @@ def main() -> None:
     p.add_argument("--vocab", required=True, help="vocab.tsv from build_vocab.py")
     p.add_argument("--data", required=True, help="Shard directory from prepare_data.py")
     p.add_argument("--out", required=True, help="Run output directory for checkpoints & .zlm")
-    p.add_argument("--preset", choices=["tiny", "base", "medium"], default="base")
+    p.add_argument("--preset", choices=["tiny", "base", "medium", "s30"], default="base")
     p.add_argument("--teacher", default="ckiplab/gpt2-base-chinese")
     p.add_argument("--alpha", type=float, default=0.7, help="KL distillation weight (0.0 = pure CE, no teacher)")
     p.add_argument("--temperature", type=float, default=2.0, help="Distillation softmax temperature")
