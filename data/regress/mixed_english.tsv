@@ -383,3 +383,29 @@ en_code	108vm,6su062j4	108學年度
 en_code	b103 	b103 
 en_code	720p 	720p 
 en_code	100k 	100k 
+
+# --- 15. Numbers before a measure word (their keys are Bopomofo too: 10 = ㄅㄢ); a typed tone stays Chinese ---
+num_measure	10ek4	10個
+num_measure	10ek7	10個
+num_measure	20ek4	20個
+num_measure	80ek4	80個
+num_measure	18ek4	18個
+num_measure	8ek4	8個
+num_measure	10su06	10年
+num_measure	10wu0 	10天
+num_measure	10dj94	10塊
+num_measure	10zp 5j/ 	10分鐘
+num_measure	10ej/ rup 	10公斤
+num_measure	10u4	10億
+num_measure	2.5ek4	2.5個
+num_measure	1.5su06	1.5年
+num_measure	51o 	5杯
+num_measure	35; 	3張
+num_measure	52u03	5點
+num_measure	a9310ek4	買10個
+num_measure	104ek4	半個
+num_measure	104su06	半年
+num_measure	284ru8 	大家
+num_measure	10g4	辦事
+num_measure	7ek4	7個
+num_measure	7wu0 	7天

@@ -2100,6 +2100,17 @@ impl Engine {
     pub fn is_valid_syllable(&self, s: Syllable) -> bool {
         self.valid_syl.contains(&s.toneless().raw())
     }
+    /// Is `s` (with its tone; any tone when it has none) how a measure word or unit starts: 個, 年,
+    /// 公(斤)? Such a syllable right after digits means a number (10個), see `MEASURE_WORDS`.
+    pub fn starts_measure_word(&self, s: Syllable) -> bool {
+        self.lex.lookup(&[s.toneless().raw()]).iter().any(|&id| {
+            let e = self.lex.entry(id);
+            let w = self.lex.word_str(e.word);
+            !e.is_alias()
+                && (s.tone() == 0 || e.reading.first().is_some_and(|r| r.tone() == s.tone()))
+                && MEASURE_WORDS.iter().any(|m| m.starts_with(w))
+        })
+    }
     /// Can `s` (tone ignored) still grow into a valid syllable (initial, or initial + medial)?
     pub fn is_syllable_prefix(&self, s: Syllable) -> bool {
         self.prefix_syl.contains(&s.toneless().raw())

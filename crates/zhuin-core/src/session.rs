@@ -162,6 +162,23 @@ struct Choosing {
     expanded: bool,
     /// Bopomofo of the word being replaced, e.g. "ㄍㄜˋ" (shown above the list).
     reading: String,
+    /// The candidate that reads the digit keys the other way (10個 / 半個), if any.
+    reread: Option<Reread>,
+}
+
+/// The other reading of digit keys and the syllable after them (`10ek4` = 10個 or 半個), offered as
+/// candidate `idx`: choosing it replaces items `start..end` with `items`.
+#[derive(Debug)]
+struct Reread {
+    idx: usize,
+    text: String,
+    start: usize,
+    end: usize,
+    items: Vec<Item>,
+    /// Items right after `end` that are part of the candidate too (they stay as they are).
+    tail: usize,
+    /// To remember: the keys without the tone, and whether they mean the number.
+    pref: Option<(String, bool)>,
 }
 
 /// Rows of the expanded candidate grid.
@@ -989,6 +1006,47 @@ fn is_strong_english_prefix(eng: &Engine, prefix: &str) -> bool {
         || (prefix.len() >= 4 && crate::english::looks_like_english_oov(prefix))
 }
 
+/// A number followed by a measure word, typed in one go and ended by a tone key or Space `end`
+/// (`10ek` + 4 = 10個, `2.5ek` + 4 = 2.5個, `51o` + Space = 5杯): where the syllable starts. The digits
+/// are Bopomofo keys too, so without this `10` would be taken for ㄅㄢ with its tone left out (半個).
+/// After any other syllable the missed tone is likelier (`52l4` = 知道), unless the user chose the
+/// number for these keys before; keys the user chose the Chinese for are left alone.
+fn number_measure_split(eng: &Engine, word: &str, end: char) -> Option<usize> {
+    if is_number_word(word) || word.chars().any(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    let b = word.as_bytes();
+    let run = |from: usize| b[from.min(b.len())..].iter().take_while(|c| c.is_ascii_digit()).count();
+    let mut head = run(0);
+    if head == 0 {
+        return None;
+    }
+    if b.get(head) == Some(&b'.') && run(head + 1) > 0 {
+        head += 1 + run(head + 1);
+    }
+    let pref = eng.mixed_pref(word);
+    if pref == Some(false) || !is_bopomofo_keys(&word[head..]) {
+        return None;
+    }
+    for at in [head, head - 1] {
+        if at < head {
+            // The last digit may be the first key of the syllable (5 + 1o = 5杯).
+            let last = b[at] as char;
+            if at == 0 || !b[at - 1].is_ascii_digit() || is_terminator(last) || last == '7' {
+                break;
+            }
+        }
+        if end == ' ' && word.len() - at < 2 {
+            continue; // a unit: 5g, 4k
+        }
+        let keys = format!("{}{end}", &word[at..]);
+        if real_syllable(eng, &keys) && (pref == Some(true) || eng.starts_measure_word(item_syllable(&keys))) {
+            return Some(at);
+        }
+    }
+    None
+}
+
 /// B1 missed-tone Chinese recovery: when a tone key or Space terminates an active `Item::Eng`
 /// run that is not a known English word and does not split after a strong English prefix, check
 /// whether the whole key sequence (plus `terminator`) spells a high-probability Chinese word/phrase
@@ -1326,6 +1384,11 @@ const SYM_ROWS: usize = 6;
 
 fn is_terminator(c: char) -> bool {
     matches!(c, ' ' | '3' | '4' | '6')
+}
+
+/// What [`Reread`] remembers a choice under: digits and the syllable after them, without its tone.
+fn reread_pref_key(digits: &str, syllable: &str) -> String {
+    format!("{digits}{}", syllable.trim_end_matches(|c| is_terminator(c) || c == '7'))
 }
 
 fn item_syllable(keys: &str) -> Syllable {
@@ -3368,6 +3431,9 @@ impl Session {
             self.to_number(test); // 13, 24, 2.6, 753, 784: digits/decimal + tone that make no valid syllable
             return;
         }
+        if self.opts.numbers && is_terminator(c) && self.seven_before_measure(eng, c) {
+            return;
+        }
         if (is_terminator(c) || (c == '7' && !self.pending.is_empty()))
             && (self.join_reordered(eng, c) || self.join_duplicate(eng, c))
         {
@@ -3381,7 +3447,43 @@ impl Session {
             self.pending = test;
         }
         if is_terminator(c) || (c == '7' && self.pending.len() > 1) {
+            self.number_before_measure(eng);
             self.finalize_pending();
+        }
+    }
+
+    /// `7` before a syllable is the light-tone mark (7a8 = ˙ㄇㄚ), but when the syllable gets a tone of
+    /// its own (`7ek` + 4), or Space and there is no such light-tone syllable (`7wu0` + Space), and it
+    /// is a measure word, the 7 is a number: 7個, 7天.
+    fn seven_before_measure(&mut self, eng: &Engine, c: char) -> bool {
+        let Some(body) = self.pending.strip_prefix('7').filter(|b| !b.is_empty()) else { return false };
+        let keys = format!("{body}{c}");
+        if (c == ' ' && real_syllable(eng, &self.pending)) || !real_syllable(eng, &keys) || !eng.starts_measure_word(item_syllable(&keys)) {
+            return false;
+        }
+        self.pending.clear();
+        self.to_number("7".to_string());
+        self.eng_item = None;
+        self.pending = keys;
+        self.finalize_pending();
+        true
+    }
+
+    /// The pending keys are a finished syllable: when it is a measure word right after a syllable
+    /// typed with digit keys and no tone, those digits are a number (`10` + `ek4` = 10個). Only with
+    /// mixed English off; with it on, see [`number_measure_split`].
+    fn number_before_measure(&mut self, eng: &Engine) {
+        let Some(prev) = self.cursor.checked_sub(1).filter(|_| self.opts.numbers) else { return };
+        let Some(Item::Syl(k)) = self.items.get(prev) else { return };
+        if !is_digits(k) || k.ends_with(|c| is_terminator(c) || c == '7') || self.pins.iter().any(|p| p.start <= prev && prev < p.end) {
+            return;
+        }
+        let pref = eng.mixed_pref(&reread_pref_key(k, &self.pending));
+        if pref != Some(false)
+            && real_syllable(eng, &self.pending)
+            && (pref == Some(true) || eng.starts_measure_word(item_syllable(&self.pending)))
+        {
+            self.items[prev] = Item::Eng(k.clone());
         }
     }
 
@@ -4140,6 +4242,12 @@ impl Session {
                         return Some(true);
                     }
                 }
+                if let Some(Item::Eng(t)) = self.items.get(i).filter(|_| self.opts.numbers).cloned() {
+                    if let Some(at) = number_measure_split(eng, &t, c) {
+                        self.eng_to_chinese(i, &t[..at], vec![format!("{}{c}", &t[at..])], format!("{t}{c}"));
+                        return Some(true);
+                    }
+                }
                 // Chinese typed straight after an English word: its syllable ends with a tone key.
                 // Failing that, the keys of one syllable typed out of order (一ㄋˇ for ㄋㄧˇ),
                 // which is what made them English in the first place.
@@ -4240,6 +4348,9 @@ impl Session {
                                 self.eng_to_chinese(i, &t[..at], parts, format!("{t} "));
                                 return Some(true);
                             }
+                        } else if let Some(at) = self.opts.numbers.then(|| number_measure_split(eng, &t, ' ')).flatten() {
+                            self.split_english(i, &t, at);
+                            return Some(true);
                         } else if !is_number_word(&t) {
                             let split_at = first_tone_split(eng, &t, 2, true);
                             let strong_prefix = split_at.is_some_and(|at| is_strong_english_prefix(eng, &t[..at]));
@@ -5019,10 +5130,110 @@ impl Session {
                 cands.insert(at + j, Cand { text: e.to_string(), len: cur_len, english: false, number_form: false, emoji: true, back: 0 });
             }
         }
+        let reread = self.reread_syllables(eng, run.first + seg.start);
+        self.open_list(cands, run.first + seg.start, reading, reread);
+    }
+
+    /// Show the candidate list, with the other reading of digit keys (if any) put in its place.
+    fn open_list(&mut self, mut cands: Vec<Cand>, first_item: usize, reading: String, mut reread: Option<Reread>) {
         if cands.is_empty() {
             return;
         }
-        self.choosing = Some(Choosing { cands, page: 0, sel: 0, first_item: run.first + seg.start, expanded: false, reading });
+        if let Some(r) = reread.as_mut() {
+            r.idx = r.idx.min(cands.len());
+            let number = matches!(r.items.first(), Some(Item::Eng(_)));
+            let (text, len) = (r.text.clone(), r.end - r.start + r.tail);
+            cands.insert(r.idx, Cand { text, len, english: false, number_form: number, emoji: false, back: first_item.saturating_sub(r.start) });
+        }
+        self.choosing = Some(Choosing { cands, page: 0, sel: 0, first_item, expanded: false, reading, reread });
+    }
+
+    /// `digits` followed by the character `syl` most likely is after a number: 10個.
+    fn number_text(&self, eng: &Engine, digits: &str, syl: Syllable) -> Option<String> {
+        let c = eng.convert_best_in_context(&[syl], &[], true, &crate::engine::Context::bos())?;
+        let head = if self.opts.full_width { to_full_str(digits) } else { digits.to_string() };
+        (!c.segments.iter().any(|s| s.unk)).then(|| format!("{head}{}", c.text))
+    }
+
+    /// The other reading of digit keys next to the word that starts at item `first`: 半個 offers
+    /// 10個, and 10個 offers 半個.
+    fn reread_syllables(&self, eng: &Engine, first: usize) -> Option<Reread> {
+        if !self.opts.numbers {
+            return None;
+        }
+        [Some(first), first.checked_sub(1)].into_iter().flatten().find_map(|start| {
+            let Some(Item::Syl(next)) = self.items.get(start + 1) else { return None };
+            if !real_syllable(eng, next) {
+                return None;
+            }
+            let syl = item_syllable(next);
+            let done = |idx, text, head: Item, pref| Reread {
+                idx,
+                text,
+                start,
+                end: start + 2,
+                items: vec![head, Item::Syl(next.clone())],
+                tail: 0,
+                pref,
+            };
+            match self.items.get(start)? {
+                Item::Syl(k) => {
+                    let digits = k.trim_end_matches(' ');
+                    if !is_digits(digits) {
+                        return None;
+                    }
+                    let untoned = !k.ends_with(|c| is_terminator(c) || c == '7');
+                    // With its tone typed the Chinese is probably meant: further down the list, and
+                    // only before a measure word.
+                    if !untoned && !eng.starts_measure_word(syl) {
+                        return None;
+                    }
+                    let text = self.number_text(eng, digits, syl)?;
+                    let pref = untoned.then(|| (reread_pref_key(digits, next), true));
+                    Some(done(if untoned { 1 } else { 4 }, text, Item::Eng(digits.to_string()), pref))
+                }
+                Item::Eng(d) if is_digits(d) => {
+                    let head = parse_stream(&keys_to_bopomofo(d), 0);
+                    let [head] = head.as_slice() else { return None };
+                    let c = eng.convert(&[*head, syl], 1).into_iter().next()?;
+                    // only a real word (大家 for 28家), not two characters that happen to fit
+                    if c.segments.len() != 1 || c.segments[0].unk {
+                        return None;
+                    }
+                    let pref = (head.tone() == 0).then(|| (reread_pref_key(d, next), false));
+                    Some(done(1, c.text, Item::Syl(d.clone()), pref))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Like [`Session::reread_syllables`] in toneless mode, where leaving the tone out is normal: the
+    /// Chinese stays the default and only the number (one or two digits) is offered.
+    fn reread_symbols(&self, eng: &Engine, run: &StreamRunView, first: usize) -> Option<Reread> {
+        let digit = |i: usize| match self.items.get(i) {
+            Some(Item::Sym(k)) if i >= run.first && is_digits(k) && k.len() == 1 => Some(k.as_str()),
+            _ => None,
+        };
+        let mut start = first;
+        while start > run.first && digit(start - 1).is_some() {
+            start -= 1;
+        }
+        let digits: String = (start..).map_while(digit).collect();
+        let end = start + digits.len();
+        if !self.opts.numbers || !(1..=2).contains(&digits.len()) || end < first {
+            return None;
+        }
+        let word = run.best.iter().find(|s| run.first + s.start <= end && end < run.first + s.end)?;
+        let word_end = run.first + word.end;
+        let keys: String = self.items[end..word_end].iter().filter_map(|it| if let Item::Sym(k) = it { Some(k.as_str()) } else { None }).collect();
+        let syls = parse_stream(&keys_to_bopomofo(&keys), 0);
+        let [syl] = syls.as_slice() else { return None };
+        if !eng.starts_measure_word(*syl) {
+            return None;
+        }
+        let text = self.number_text(eng, &digits, *syl)?;
+        Some(Reread { idx: 1, text, start, end, items: vec![Item::Eng(digits)], tail: word_end - end, pref: None })
     }
 
     /// Open the candidate list for a toneless symbol-stream word covering item `f`.
@@ -5133,10 +5344,8 @@ impl Session {
             }
         }
 
-        if cands.is_empty() {
-            return;
-        }
-        self.choosing = Some(Choosing { cands, page: 0, sel: 0, first_item: run.first + seg.start, expanded: false, reading });
+        let reread = self.reread_symbols(eng, run, run.first + seg.start);
+        self.open_list(cands, run.first + seg.start, reading, reread);
     }
 
     /// Extract pure ASCII digits from a syllable/symbol item (stripping a trailing first-tone Space).
@@ -5243,7 +5452,11 @@ impl Session {
     }
 
     fn select(&mut self, eng: &mut Engine, idx: usize) {
-        let Some(ch) = self.choosing.take() else { return };
+        let Some(mut ch) = self.choosing.take() else { return };
+        if let Some(r) = ch.reread.take_if(|r| r.idx == idx) {
+            self.apply_reread(eng, r);
+            return;
+        }
         let Some(c) = ch.cands.get(idx) else { return };
         if c.english || c.number_form {
             // F1: remember alphabetic short English words and pure numbers chosen from the list.
@@ -5273,6 +5486,27 @@ impl Session {
         self.pins.retain(|p| p.end <= start || end <= p.start);
         self.pins.push(Pin { start, end, text: c.text.clone(), from_reconvert: false });
         self.cursor = end;
+    }
+
+    fn apply_reread(&mut self, eng: &mut Engine, r: Reread) {
+        if let Some((keys, number)) = &r.pref {
+            eng.record_mixed_pref(keys, *number);
+        }
+        // The keys as typed stay in the list.
+        let raw = self.raw_keys.iter().find(|k| k.0 == r.start && k.1 == r.end).cloned();
+        for _ in r.start..r.end {
+            self.items.remove(r.start);
+            self.pins_remove(r.start);
+        }
+        let mut at = r.start;
+        for it in r.items {
+            self.pins_insert(at);
+            self.items.insert(at, it);
+            at += 1;
+        }
+        self.raw_keys.extend(raw.filter(|k| k.1 == at));
+        self.cursor = at + r.tail;
+        self.eng_item = None;
     }
 
     /// Expand the candidate list into a grid, or back (Tab, or the window's expand button).
