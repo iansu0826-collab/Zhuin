@@ -349,10 +349,13 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD f
       lb->Release();
     }
   }
+  if (!restrictedContext_) EngineHost::WarmFileCache();
+  SchedulePreload();  // activated with the caret already in a field: no focus change will come for it
   return S_OK;
 }
 
 STDMETHODIMP TextService::Deactivate() {
+  CancelPreload();
   AbortAndReset();
   HideCandidates();
   if (uiElement_) {
@@ -419,6 +422,7 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
       if (focus && SUCCEEDED(focus->GetTop(&top)) && top) {
         RefreshField(top);
         if (field_ == Field::Secure) engine_.Reset();
+        MaybePreload(top);
         ContinueIn(top);
         top->Release();
       }
@@ -440,8 +444,10 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
         RefreshField(top);
         top->Release();
       }
+      SchedulePreload();
       SyncTouchKeyboard(true);
     } else {
+      CancelPreload();
       if (langBar_) langBar_->Update();
       SyncTouchKeyboard(false);
     }
@@ -760,6 +766,12 @@ void TextService::SetChinese(bool on, bool remember) {
     chinese_ = on;
     if (remember && settings_.appModes && !restrictedContext_) SaveAppMode(exe_, on);
   }
+  if (on) {
+    if (ITfContext* ctx = FocusContext()) {
+      MaybePreload(ctx);
+      ctx->Release();
+    }
+  }
   if (langBar_) langBar_->Update();
   SyncTouchKeyboard(true);
 }
@@ -839,6 +851,48 @@ void TextService::RefreshField(ITfContext* ctx) {
   }
   engine_.SetPrivate(field_ == Field::Private || field_ == Field::Secure || restrictedContext_);
   if (IsChinese() != prevZh && langBar_) langBar_->Update();
+}
+
+// Only where Chinese can be typed now: a loaded engine takes about 27 MB of each program's memory,
+// so programs in English mode, password fields and read-only documents do without.
+void TextService::MaybePreload(ITfContext* ctx) {
+  if (!ctx || !IsChinese() || field_ == Field::Secure) return;
+  TF_STATUS st = {};
+  if (SUCCEEDED(ctx->GetStatus(&st)) && (st.dwDynamicFlags & TF_SD_READONLY) != 0) return;
+  EngineHost::Preload();
+}
+
+namespace {
+thread_local TextService* t_preload = nullptr;  // whose timer runs on this thread
+}
+
+// While a window opens, the focus often passes through a general context before it reaches the
+// field (WPF), which may be a password box: look at it only when the focus has settled. A key
+// typed before that loads the engine at once (EngineHost::Ensure).
+void TextService::SchedulePreload() {
+  CancelPreload();
+  preloadTimer_ = SetTimer(nullptr, 0, 100, PreloadTimer);
+  if (preloadTimer_) t_preload = this;
+}
+
+void TextService::CancelPreload() {
+  if (preloadTimer_) KillTimer(nullptr, preloadTimer_);
+  preloadTimer_ = 0;
+  if (t_preload == this) t_preload = nullptr;
+}
+
+void CALLBACK TextService::PreloadTimer(HWND, UINT, UINT_PTR id, DWORD) {
+  KillTimer(nullptr, id);
+  TextService* self = t_preload;
+  if (!self || self->preloadTimer_ != id) return;
+  self->preloadTimer_ = 0;
+  t_preload = nullptr;
+  if (self->engine_.Composing()) return;  // typed already: loaded
+  if (ITfContext* ctx = self->FocusContext()) {
+    self->RefreshField(ctx);
+    self->MaybePreload(ctx);
+    ctx->Release();
+  }
 }
 
 bool TextService::Transitory(ITfContext* ctx) {
@@ -1391,7 +1445,9 @@ void TextService::UpdateCandidates() {
           Immersive() ? 1 : 0, static_cast<void*>(viewWnd_), anchor_.left, anchor_.top, anchor_.right, anchor_.bottom);
     if (draw) {
       window_.SetOwner(Immersive() ? viewWnd_ : nullptr);
+      const double t0 = TraceMs();
       window_.Show(anchor_, list);
+      Trace(L"candidate window shown in %.1f ms", TraceMs() - t0);
     }
     else window_.Hide();
   } else {

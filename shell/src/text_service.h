@@ -116,6 +116,11 @@ class TextService : public ITfTextInputProcessorEx,
   enum class Field { Normal, Secure, Private, English };
   Field CheckField(ITfContext* ctx);
   void RefreshField(ITfContext* ctx);
+  void MaybePreload(ITfContext* ctx);  // Chinese is likely to be typed here: load the engine in the background
+  void SchedulePreload();              // the same for the focused field, once the focus has settled
+  void CancelPreload();
+  static void CALLBACK PreloadTimer(HWND, UINT, UINT_PTR id, DWORD);
+  UINT_PTR preloadTimer_ = 0;
   bool TextBeforeCaret(ITfContext* ctx, std::wstring* out);  // up to 64 characters; false if unreadable
   void EndParagraph(WPARAM vk);  // Enter the program gets (send, new line): the next text starts afresh
   bool StartReconversion(ITfContext* ctx);        // Ctrl+Alt+R: the selection (or last word) back into the composition

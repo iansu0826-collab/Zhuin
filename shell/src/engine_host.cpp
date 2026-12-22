@@ -1,5 +1,6 @@
 #include "engine_host.h"
 #include "globals.h"
+#include "trace.h"
 
 #include <algorithm>
 #include <atomic>
@@ -274,10 +275,23 @@ std::wstring RegisteredDir() {
 // The folder the running engine came from (under g_call).
 std::wstring g_dir;
 
-// Loads the engine. Runs once, on the preload thread or at the first key: the newest installed
+// Before the engine is published: starts neural reranking (its model loads on its own thread) and
+// converts two syllables, so the pages every conversion needs are in memory before the first key.
+// Nothing is committed, so nothing is learned.
+void WarmEngine(const Api& a, ZhuinEngine* e, const std::wstring& dir) {
+  ZhuinSession* s = a.zhuin_session_new_(e);
+  if (!s) return;
+  if (LoadSettings().rerank && (HasZlmRerank(dir) || !InAppContainer())) a.zhuin_session_set_option_(s, "rerank", 1);
+  for (const char* k = "su3cl3"; *k; ++k) a.zhuin_session_key_(s, static_cast<unsigned char>(*k), 0);
+  a.zhuin_session_reset_(s);
+  a.zhuin_session_free_(s);
+}
+
+// Loads the engine. Runs once, on the loader thread: the newest installed
 // version's engine when its ABI is this DLL's (a program started before an upgrade), else the
 // one next to this DLL.
 void LoadEngine() {
+  const double t0 = TraceMs();
   const std::wstring mine = ModuleDir(), reg = RegisteredDir();
   Api api;
   ZhuinEngine* e = nullptr;
@@ -291,6 +305,9 @@ void LoadEngine() {
     e = OpenFrom(mine, api);
     chosenDir = mine;
   }
+  const double t1 = TraceMs();
+  if (e) WarmEngine(api, e, chosenDir);
+  Trace(L"engine loaded=%d open=%.1f ms warm=%.1f ms", e ? 1 : 0, t1 - t0, TraceMs() - t1);
   std::lock_guard<std::mutex> lock(g_call);
   g = api;
   g_engine = e;
@@ -303,16 +320,19 @@ DWORD WINAPI LoaderThread(LPVOID) {
   return 0;
 }
 
-// Starts loading (once per process). `background`: on a new thread; otherwise here and now.
-void StartLoading(bool background) {
-  std::call_once(g_started, [background] {
-    // The engine lives as long as the process, and the loader thread runs code of this DLL:
-    // never unload it (the engine DLL is never unloaded either).
-    HMODULE self = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                       reinterpret_cast<LPCWSTR>(&LoaderThread), &self);
+// A background thread is going to run code of this DLL: never unload it.
+void PinThisDll() {
+  HMODULE self = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                     reinterpret_cast<LPCWSTR>(&LoaderThread), &self);
+}
+
+// Starts loading (once per process) on a new thread; here and now only if there can be none.
+void StartLoading() {
+  std::call_once(g_started, [] {
+    PinThisDll();  // the engine lives as long as the process (its DLL is never unloaded either)
     g_ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE t = background && g_ready ? CreateThread(nullptr, 0, LoaderThread, nullptr, 0, nullptr) : nullptr;
+    HANDLE t = g_ready ? CreateThread(nullptr, 0, LoaderThread, nullptr, 0, nullptr) : nullptr;
     if (t) {
       CloseHandle(t);
     } else {
@@ -323,10 +343,68 @@ void StartLoading(bool background) {
 }
 
 // Waits up to `ms` for initial engine load to finish. Returns true once loading has completed.
+// After one wait in vain the next calls only look: a program must not hang again at every key.
 bool WaitEngineReady(DWORD ms) {
-  StartLoading(false);
-  if (g_ready && WaitForSingleObject(g_ready, ms) != WAIT_OBJECT_0) return false;
-  return true;
+  static std::atomic<bool> gaveUp{false};
+  StartLoading();
+  if (!g_ready || WaitForSingleObject(g_ready, gaveUp.load() ? 0 : ms) == WAIT_OBJECT_0) return true;
+  if (!gaveUp.exchange(true)) Trace(L"engine not ready after %lu ms", ms);
+  return false;
+}
+
+// ---- After logon: the engine's files into the system's file cache
+
+// Reads [from, to) of a file and throws it away. to = 0: up to the end.
+void ReadThrough(const std::wstring& path, ULONGLONG from, ULONGLONG to) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return;
+  constexpr DWORD kChunk = 1 << 20;
+  std::unique_ptr<BYTE[]> buf(new (std::nothrow) BYTE[kChunk]);
+  LARGE_INTEGER pos;
+  pos.QuadPart = static_cast<LONGLONG>(from);
+  if (buf && SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) {
+    DWORD got = 0;
+    for (ULONGLONG at = from; to == 0 || at < to; at += got)
+      if (!ReadFile(h, buf.get(), kChunk, &got, nullptr) || got == 0) break;
+  }
+  CloseHandle(h);
+}
+
+// Where the lexicon ends in model.bin ("ZHN3", u64 length, lexicon, language model); 0 if unreadable.
+ULONGLONG LexiconEnd(const std::wstring& path) {
+  HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  BYTE head[12] = {};
+  DWORD got = 0;
+  ULONGLONG len = 0;
+  if (ReadFile(h, head, sizeof(head), &got, nullptr) && got == sizeof(head) && memcmp(head, "ZHN3", 4) == 0) {
+    memcpy(&len, head + 4, sizeof(len));
+    len += sizeof(head);
+  }
+  CloseHandle(h);
+  return len;
+}
+
+DWORD WINAPI WarmFilesThread(LPVOID) {
+  std::wstring dir = RegisteredDir(), model;
+  if (dir.empty()) dir = ModuleDir();
+  if (dir.empty() || !ModelExistsIn(dir, &model)) return 0;
+  const double t0 = TraceMs();
+  // What every load reads first, then the language model, which conversions read all over.
+  const std::wstring bin = model + L"\\model.bin";
+  const ULONGLONG lexicon = LexiconEnd(bin);
+  if (lexicon) ReadThrough(bin, 0, lexicon);
+  ReadThrough(dir + L"\\zhuin_ffi.dll", 0, 0);
+  ReadThrough(model + L"\\rerank\\rerank.zlm", 0, 0);
+  ReadThrough(model + L"\\rerank\\vocab.tsv", 0, 0);
+  MEMORYSTATUSEX mem = {};
+  mem.dwLength = sizeof(mem);
+  const bool all = lexicon && GlobalMemoryStatusEx(&mem) && mem.ullAvailPhys >= (2ULL << 30);
+  if (all) ReadThrough(bin, lexicon, 0);
+  Trace(L"file cache warmed all=%d %.0f ms", all ? 1 : 0, TraceMs() - t0);
+  return 0;
 }
 
 // ---- After an upgrade: the new version's engine, without restarting the program
@@ -349,6 +427,7 @@ DWORD WINAPI UpgradeThread(LPVOID p) {
   std::unique_ptr<std::wstring> dir(static_cast<std::wstring*>(p));
   Api api;
   ZhuinEngine* e = OpenFrom(*dir, api);
+  if (e) WarmEngine(api, e, *dir);
   {
     std::lock_guard<std::mutex> lock(g_call);
     if (e) {
@@ -427,7 +506,30 @@ EngineHost::~EngineHost() {
   session_ = nullptr;
 }
 
-void EngineHost::Preload() { StartLoading(true); }
+void EngineHost::Preload() { StartLoading(); }
+
+void EngineHost::WarmFileCache() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // The first program of the session does it; its handle marks it done while that program runs
+    // (usually File Explorer). Doing it again later only reads what is cached already.
+    HANDLE mark = CreateMutexW(nullptr, FALSE, L"Local\\ZhuinModelWarm");
+    if (!mark) return;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+      CloseHandle(mark);
+      return;
+    }
+    PinThisDll();
+    HANDLE t = CreateThread(nullptr, 0, WarmFilesThread, nullptr, CREATE_SUSPENDED, nullptr);
+    if (!t) {
+      CloseHandle(mark);
+      return;
+    }
+    SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+    ResumeThread(t);
+    CloseHandle(t);
+  });
+}
 
 bool EngineHost::Ensure() {
   {
@@ -435,9 +537,11 @@ bool EngineHost::Ensure() {
     if (session_) return true;
     if (tried_) return false;
   }
-  // A key press: wait for the engine (usually loaded quickly), but not forever: until it is
-  // there, keys pass through as on a plain keyboard.
-  if (!WaitEngineReady(2500)) return false;
+  // A key press: wait for the engine (usually loaded since the field got the focus), but not
+  // forever: until it is there, keys pass through as on a plain keyboard.
+  const double t0 = TraceMs();
+  if (!WaitEngineReady(4000)) return false;
+  const double t1 = TraceMs();
   const ZhuinSettings s = LoadSettings();
   std::lock_guard<std::mutex> lock(g_call);
   if (session_) return true;
@@ -448,6 +552,7 @@ bool EngineHost::Ensure() {
   g_hosts.push_back(this);
   g.zhuin_session_set_full_width_(session_, fullWidth_ ? 1 : 0);
   ApplySettingsLocked(s);
+  Trace(L"session ready: waited %.1f ms for the engine, session %.1f ms", t1 - t0, TraceMs() - t1);
   return true;
 }
 
