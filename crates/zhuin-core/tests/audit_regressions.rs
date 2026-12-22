@@ -3,7 +3,7 @@ use std::io::{BufReader, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use zhuin_core::bopomofo::parse_reading;
-use zhuin_core::lm::{Backing, Lm};
+use zhuin_core::lm::{Backing, Lm, LmBuilder, Prune};
 use zhuin_core::session::Options;
 use zhuin_core::zlm::ZlmScorer;
 use zhuin_core::{emoji, model, train, Engine, Key, Lexicon, Session};
@@ -515,4 +515,73 @@ fn extra_reading_makes_short_keys_chinese() {
     // The original reading keeps working.
     typ(&mut s, &mut e, "su3");
     assert_eq!(s.preedit(), "你");
+}
+
+/// 欸 counted nearly always as ㄞ, and 按 (ㄢˋ, typed with the key next to the one for ㄟ) far
+/// more common, as in the trained model.
+fn exact_or_typo_engine() -> Engine {
+    let mut lex = Lexicon::new();
+    for (word, reading, count) in [
+        ("欸", "ㄞ", 5500.0),
+        ("欸", "ㄟˋ", 1.0),
+        ("按", "ㄢˋ", 50_000.0),
+        ("愛", "ㄞˋ", 90_000.0),
+        ("讚", "ㄗㄢˋ", 20_000.0),
+        ("在", "ㄗㄞˋ", 9_000_000.0),
+        ("對", "ㄉㄨㄟˋ", 400_000.0),
+        ("對岸", "ㄉㄨㄟˋ ㄢˋ", 40_000.0),
+        ("你", "ㄋㄧˇ", 500_000.0),
+        ("好", "ㄏㄠˇ", 500_000.0),
+    ] {
+        lex.add(word, parse_reading(reading), count);
+    }
+    lex.finalize();
+    // The word-frequency prior is what short inputs weigh more (its mass comes from the corpus).
+    let mut prior = lex.word_totals().to_vec();
+    prior.resize(lex.num_words(), 0.0);
+    let mut lm = LmBuilder::new();
+    let id = |w: &str| lex.exact_word_id(w).unwrap();
+    lm.add_clause(&[id("你"), id("好")]);
+    lm.set_prior(prior, 1e6);
+    let lm = lm.build(&lex, Prune::default());
+    let mut e = Engine::new(lex, lm);
+    e.opts.typo = true;
+    e
+}
+
+/// With adjacent-key typos on, a correctly typed syllable keeps its own character even when a
+/// far more common one is one key away (ㄗㄢˋ 讚 became 在); a syllable that does not exist as
+/// typed is still corrected.
+#[test]
+fn typed_syllable_wins_over_a_common_neighbour() {
+    let mut e = exact_or_typo_engine();
+    let mut s = Session::new();
+    for (keys, want) in [("y04", "讚"), ("y94", "在"), ("04", "按"), ("94", "愛"), ("du3cl3", "你好")] {
+        s.reset();
+        typ(&mut s, &mut e, keys);
+        assert_eq!(s.preedit(), want, "{keys}");
+    }
+}
+
+/// A reading that is there but hardly ever counted (欸 ㄟˋ) is raised to a fixed share, once, and
+/// its syllable is no longer taken for a typo of a neighbour, whose words stay on offer.
+#[test]
+fn extra_reading_raises_a_rare_one() {
+    let mut e = exact_or_typo_engine();
+    let share = |e: &Engine| {
+        let id = e.lex.exact_word_id("欸").unwrap();
+        e.lex.entry(e.lex.find_entry(id, &parse_reading("ㄟˋ")).unwrap()).lp_reading.exp()
+    };
+    assert!(share(&e) < 0.001);
+    assert_eq!(e.add_extra_readings("欸\tㄟˋ\n"), 1);
+    assert!((share(&e) - zhuin_core::engine::RARE_READING_SHARE).abs() < 1e-6, "{}", share(&e));
+    assert_eq!(e.add_extra_readings("欸\tㄟˋ\n"), 0, "raised only once");
+    let mut s = Session::new();
+    for (keys, want) in [("o4", "欸"), ("2jo4o4", "對欸"), ("o4o4", "欸欸"), ("04", "按"), ("2jo404", "對岸")] {
+        s.reset();
+        typ(&mut s, &mut e, keys);
+        assert_eq!(s.preedit(), want, "{keys}");
+    }
+    let typed = parse_reading("ㄟˋ");
+    assert!(e.word_candidates(&typed, 0, &e.context_of("")).iter().any(|c| c.1 == "按"));
 }

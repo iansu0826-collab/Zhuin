@@ -29,7 +29,9 @@ pub struct Options {
     /// Adjacent-key typos: one symbol of a syllable typed with a neighbouring key of the same kind
     /// (ㄎ for ㄋ: d is next to s) also matches, once per word, at a cost.
     pub typo: bool,
-    /// Cost (ln) of a typo when the typed syllable is a real one (ㄌㄧˇ: maybe meant).
+    /// Cost (ln) of a typo when the typed syllable is a real one (ㄌㄧˇ: maybe meant); for a
+    /// single character in an input of at most `short_len` syllables `1 + prior_gamma_short` times
+    /// as much.
     pub typo_penalty: f64,
     /// Cost (ln) of a typo when the typed syllable does not exist (ㄎㄧˇ: surely a typo).
     pub typo_penalty_invalid: f64,
@@ -132,6 +134,9 @@ const MAX_TYPO_KEYS: usize = 512;
 /// characters); into no syllable it only competes with raw Bopomofo, so any cost below that works.
 pub const TYPO_PENALTY: f64 = -9.0;
 pub const TYPO_PENALTY_INVALID: f64 = -2.0;
+/// Cost (ln) of a typo of a syllable listed as typed on purpose (欸 ㄟˋ, see
+/// [`Engine::add_extra_readings`]): the correction stays in the candidate list, never the default.
+const DELIBERATE_TYPO_PENALTY: f64 = -30.0;
 /// Cost (ln) of correcting a toneless syllable that cannot exist as typed by one neighbouring key.
 /// Higher than [`TYPO_PENALTY_INVALID`]: without tones many more segmentations compete, and any
 /// cheaper correction measurably hurts clean typing (Dcard toneless stream: 3.79 selections per
@@ -575,6 +580,10 @@ pub const USER_CONTEXT_MARGIN: f64 = 3.0;
 
 /// Cost (ln) of a dictionary reading that is hardly ever meant, see [`Engine::demote_readings`].
 pub const DEMOTED_READING_PENALTY: f64 = -8.0;
+/// Share of a word's uses given to a reading the lexicon has but hardly ever counted, when
+/// [`Engine::add_extra_readings`] lists it: enough for a typed ㄟˋ to be 欸, while 欸 typed ㄞ keeps
+/// nearly all of its weight (at a half it lost sentence-final 欸 to 唉 on the Dcard set).
+pub const RARE_READING_SHARE: f64 = 0.1;
 
 /// A user word seen at least this often in the corpus has a reliable context preference of its
 /// own; one seen less is neutral.
@@ -621,6 +630,10 @@ pub struct Engine {
     builtin_entries: HashSet<u32>,
     /// Entries of readings hardly ever meant, with the reading (see [`Engine::demote_readings`]).
     demoted_entries: HashMap<u32, Vec<Syllable>>,
+    /// Syllables (with tone) of the rare readings raised by [`Engine::add_extra_readings`]: people
+    /// type them on purpose, so they are not taken for typos (ㄎㄜˇ ㄟˋ is 可欸, not 可愛; see
+    /// [`DELIBERATE_TYPO_PENALTY`]).
+    deliberate_syl: HashSet<u16>,
     /// Readings of user-only words that were removed or changed in user_words.tsv: the lexicon
     /// keeps their entries, so they are skipped instead.
     hidden_entries: HashSet<u32>,
@@ -697,6 +710,7 @@ impl Engine {
             user_added_entries: HashSet::new(),
             builtin_entries: HashSet::new(),
             demoted_entries: HashMap::new(),
+            deliberate_syl: HashSet::new(),
             hidden_entries: HashSet::new(),
             user_chars: HashMap::new(),
             user_only: HashSet::new(),
@@ -1451,12 +1465,18 @@ impl Engine {
         let mut out = Vec::new();
         let max = self.lex.max_len().min(input.len().saturating_sub(s));
         let cap = if self.opts.typo { MAX_TYPO_KEYS } else { MAX_FUZZY_KEYS };
+        // Short inputs weigh how common a word is 1 + prior_gamma_short times (see `build_nodes`);
+        // for a single character a typo of a real syllable costs as much more there. Otherwise a
+        // very common character one key away replaces what was typed correctly: ㄟˋ 欸 became 按,
+        // ㄗㄢˋ 讚 became 在. A longer word that fits is evidence of its own and costs the same.
+        let lone_typo = if input.len() <= self.opts.short_len { self.opts.typo_penalty * self.opts.prior_gamma_short } else { 0.0 };
         // Toneless spellings of the span so far, with their cost (fuzzy sounds, a typo) and
         // whether a typo was used.
         let mut keys: Vec<(Vec<u16>, f64, bool, bool)> = vec![(Vec::new(), 0.0, false, false)];
         for len in 1..=max {
             let typed = input[s + len - 1];
             let real = self.is_valid_syllable(typed);
+            let deliberate = self.deliberate_syl.contains(&typed.raw());
             let mut alts: Vec<(Syllable, f64, bool)> = self
                 .fuzzy_alts(typed)
                 .into_iter()
@@ -1464,7 +1484,11 @@ impl Engine {
                 .map(|(i, a)| (a, if i > 0 { FUZZY_PENALTY } else { 0.0 }, false))
                 .collect();
             if self.opts.typo {
-                let cost = if real { self.opts.typo_penalty } else { self.opts.typo_penalty_invalid };
+                let cost = match real {
+                    true if deliberate => DELIBERATE_TYPO_PENALTY,
+                    true => self.opts.typo_penalty,
+                    false => self.opts.typo_penalty_invalid,
+                };
                 alts.extend(self.typo_alts(typed).into_iter().map(|a| (a, cost, true)));
             }
             let mut next = Vec::with_capacity(keys.len() * alts.len());
@@ -1493,7 +1517,7 @@ impl Engine {
                         continue;
                     }
                     let e = self.lex.entry(eid);
-                    let mut penalty = *cost;
+                    let mut penalty = if len == 1 && *real_typo && !deliberate { cost + lone_typo } else { *cost };
                     let ok = (0..len).all(|j| match self.tone_match_at(input, s, e, j, len) {
                         Some(p) => {
                             penalty += p;
@@ -1582,9 +1606,11 @@ impl Engine {
     }
 
     /// Add readings that the trained lexicon lacks for words it has (`word<TAB>reading` lines,
-    /// e.g. 妮 ㄋㄧ, which the dictionary only lists as ㄋㄧˊ). Each becomes another reading of the
-    /// existing word, as likely as its other readings together; unlike [`Engine::add_builtin_words`]
-    /// it gets no word bonus and no rerank protection. Returns the number of readings added.
+    /// e.g. 妮 ㄋㄧ, which the dictionary only lists as ㄋㄧˊ), or has as a hardly ever used one
+    /// (欸 ㄟˋ, which the corpus counts nearly all gave to ㄞ). A missing one becomes another reading
+    /// of the existing word, as likely as its other readings together; a rare one is raised to
+    /// [`RARE_READING_SHARE`] (one already likelier is left alone); unlike [`Engine::add_builtin_words`]
+    /// it gets no word bonus and no rerank protection. Returns the number of readings added or raised.
     pub fn add_extra_readings(&mut self, tsv: &str) -> usize {
         let mut added = 0;
         for line in tsv.lines() {
@@ -1600,11 +1626,23 @@ impl Engine {
             let Some(id) = self.lex.exact_word_id(word).filter(|&id| id > UNK && self.lex.has_entries(id)) else {
                 continue;
             };
-            if self.lex.find_entry(id, &reading).is_some() {
+            let total = self.lex.word_totals().get(id as usize).copied().unwrap_or(0.0);
+            // `add` adds to the count of a reading that is there.
+            let missing = match self.lex.find_entry(id, &reading) {
+                Some(eid) => {
+                    let count = self.lex.entry(eid).count;
+                    if count < total * RARE_READING_SHARE {
+                        self.deliberate_syl.extend(reading.iter().map(|s| s.raw()));
+                    }
+                    (total - count) * RARE_READING_SHARE / (1.0 - RARE_READING_SHARE) - count
+                }
+                None if total > 0.0 => total,
+                None => 1.0,
+            };
+            if missing <= total * 1e-6 {
                 continue;
             }
-            let total = self.lex.word_totals().get(id as usize).copied().unwrap_or(0.0);
-            self.lex.add(word, reading.clone(), if total > 0.0 { total } else { 1.0 });
+            self.lex.add(word, reading.clone(), missing);
             for s in &reading {
                 let t = s.toneless();
                 self.valid_syl.insert(t.raw());
