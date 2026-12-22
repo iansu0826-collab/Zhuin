@@ -18,6 +18,10 @@
            wait between the text box having the focus (with Zhuin active) and the first key; 0: at once
 .PARAMETER Label
            text shown with the results, e.g. the version
+.PARAMETER Dll
+           a zhuin_tip.dll that is not installed (64-bit, full path; zhuin_ffi.dll next to it, and model\ next
+           to it or one folder up): only the test program uses it, nothing is registered. An installed Zhuin
+           is still needed for its entry in the keyboard list.
 .PARAMETER Csv
            file the results are added to (one row per trial)
 .EXAMPLE
@@ -29,9 +33,11 @@ param(
   [ValidateRange(1, 100)] [int] $Trials = 5,
   [ValidateRange(0, 60000)] [int] $DelayMs = 500,
   [string] $Label = '',
+  [string] $Dll = '',
   [string] $Csv = ''
 )
 $ErrorActionPreference = 'Stop'
+if ($Dll -and -not (Test-Path -LiteralPath $Dll)) { throw "No such file: $Dll" }
 if ($PSVersionTable.PSEdition -eq 'Core') { throw 'Run this with Windows PowerShell 5.1 (powershell.exe): it compiles a small WPF program.' }
 $fail = 0
 function Check($name, $ok) { if ($ok) { Write-Host "PASS  $name" } else { Write-Host "FAIL  $name"; $script:fail++ } }
@@ -108,6 +114,22 @@ static class Program {
   static Window window;
   static TextBox box;
   static bool activated, started;
+
+  // The class object of another zhuin_tip.dll, found before the registered one, in this process only.
+  delegate int GetClassObject(ref Guid clsid, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object factory);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibrary(string path);
+  [DllImport("kernel32.dll", CharSet = CharSet.Ansi)] static extern IntPtr GetProcAddress(IntPtr h, string name);
+  [DllImport("ole32.dll")] static extern int CoRegisterClassObject(ref Guid clsid, [MarshalAs(UnmanagedType.IUnknown)] object factory, uint context, uint flags, out uint cookie);
+  static void UseDll(string path) {
+    IntPtr h = LoadLibrary(path);
+    if (h == IntPtr.Zero) throw new Exception("cannot load " + path + ": " + Marshal.GetLastWin32Error());
+    var get = (GetClassObject)Marshal.GetDelegateForFunctionPointer(GetProcAddress(h, "DllGetClassObject"), typeof(GetClassObject));
+    Guid clsid = new Guid("6365A6CA-0250-43D3-9E36-62347A588B14"), iid = new Guid("00000001-0000-0000-C000-000000000046");
+    object factory;
+    uint cookie;
+    Marshal.ThrowExceptionForHR(get(ref clsid, ref iid, out factory));
+    Marshal.ThrowExceptionForHR(CoRegisterClassObject(ref clsid, factory, 1, 1, out cookie));  // INPROC_SERVER, MULTIPLEUSE
+  }
 
   static void Put(string k, object v) { result.Append(k).Append('=').Append(Convert.ToString(v, CultureInfo.InvariantCulture)).Append("\r\n"); }
   static string Ms(long ticks) { return (ticks * 1000.0 / Stopwatch.Frequency).ToString("0.0", CultureInfo.InvariantCulture); }
@@ -223,6 +245,7 @@ static class Program {
   [STAThread] static void Main(string[] args) {
     file = args[0];
     delay = int.Parse(args[1], CultureInfo.InvariantCulture);
+    if (args.Length > 2) UseDll(args[2]);
     Tsf.Activate();  // before the text box exists: as in a program started with Zhuin as the input method
     box = new TextBox { FontSize = 24 };
     TextCompositionManager.AddPreviewTextInputStartHandler(box, delegate(object s, TextCompositionEventArgs e) { Add("start", e.TextComposition.CompositionText); });
@@ -277,7 +300,9 @@ try {
   }
   for ($n = 1; $n -le $Trials; $n++) {
     $out = Join-Path $dir "trial-$n.txt"
-    $si = New-Object System.Diagnostics.ProcessStartInfo $exe, "`"$out`" $DelayMs"
+    $arguments = '"{0}" {1}' -f $out, $DelayMs
+    if ($Dll) { $arguments += ' "{0}"' -f $Dll }
+    $si = New-Object System.Diagnostics.ProcessStartInfo $exe, $arguments
     $si.UseShellExecute = $false
     $p = [System.Diagnostics.Process]::Start($si)
     if (-not $p.WaitForExit($DelayMs + 45000)) { $p.Kill(); $p.WaitForExit() }   # the one started here, no other
@@ -307,6 +332,7 @@ try {
       "engine loaded before the first key: $(if ($row.EngineLoadedBefore) { 'yes' } else { 'no' }); " +
       "private memory $($r.mbBefore) -> $($r.mbAfter) MB; text $($r.text)") `
       ($r.key1 -eq 'composed' -and $r.key2 -eq 'composed' -and $r.key3 -eq 'composed')
+    if ($Dll -and $r.tip -ne $Dll) { Check "trial ${n}: the given DLL was used" $false }
     if ($r.key1 -eq 'lost') { Write-Host 'INFO  the first key was lost' }
     if ($r.key1 -eq 'raw') { Write-Host 'INFO  the first key came through as a Latin letter' }
     Write-Host "INFO  $($r.tip)"

@@ -356,6 +356,7 @@ STDMETHODIMP TextService::ActivateEx(ITfThreadMgr* ptim, TfClientId tid, DWORD f
 
 STDMETHODIMP TextService::Deactivate() {
   CancelPreload();
+  CancelResume();
   AbortAndReset();
   HideCandidates();
   if (uiElement_) {
@@ -393,6 +394,12 @@ STDMETHODIMP TextService::Deactivate() {
   }
   SafeRelease(threadMgr_);
   clientId_ = TF_CLIENTID_NULL;
+  return S_OK;
+}
+
+STDMETHODIMP TextService::OnSetThreadFocus() {
+  // In a window that has just opened this can come after the first keys (see OnCompositionTerminated).
+  threadFocusTick_ = GetTickCount64();
   return S_OK;
 }
 
@@ -442,9 +449,11 @@ STDMETHODIMP TextService::OnSetFocus(ITfDocumentMgr* focus, ITfDocumentMgr* prev
       ITfContext* top = nullptr;
       if (SUCCEEDED(focus->GetTop(&top)) && top) {
         RefreshField(top);
+        PreloadFocused(top);
         top->Release();
+      } else {
+        SchedulePreload();
       }
-      SchedulePreload();
       SyncTouchKeyboard(true);
     } else {
       CancelPreload();
@@ -789,6 +798,7 @@ void TextService::ToggleSimplified() {
 }
 
 TextService::Field TextService::CheckField(ITfContext* ctx) {
+  fieldKnown_ = false;
   if (!ctx) return field_;
   if (CompartmentOn(ctx, kCompartmentKeyboardDisabled) || CompartmentOn(ctx, kCompartmentEmptyContext)) return Field::Secure;
   ITfReadOnlyProperty* prop = nullptr;
@@ -838,6 +848,7 @@ TextService::Field TextService::CheckField(ITfContext* ctx) {
     session->Release();
   }
   prop->Release();
+  fieldKnown_ = ran;
   return ran ? found : field_;
 }
 
@@ -863,30 +874,61 @@ void TextService::MaybePreload(ITfContext* ctx) {
 }
 
 namespace {
-thread_local TextService* t_preload = nullptr;  // whose timer runs on this thread
+thread_local TextService* t_timers = nullptr;  // whose timers run on this thread
 }
 
 // While a window opens, the focus often passes through a general context before it reaches the
-// field (WPF), which may be a password box: look at it only when the focus has settled. A key
-// typed before that loads the engine at once (EngineHost::Ensure).
+// field (WPF), which may be a password box. That context is a transitory one, a text field of the
+// program is not: preload at once in a field whose kind is known, else when the focus has settled.
+// A key typed before that loads the engine at once (EngineHost::Ensure).
+void TextService::PreloadFocused(ITfContext* ctx) {
+  if (fieldKnown_ && !Transitory(ctx)) {
+    CancelPreload();
+    MaybePreload(ctx);
+  } else {
+    SchedulePreload();
+  }
+}
+
 void TextService::SchedulePreload() {
   CancelPreload();
-  preloadTimer_ = SetTimer(nullptr, 0, 100, PreloadTimer);
-  if (preloadTimer_) t_preload = this;
+  preloadTimer_ = SetTimer(nullptr, 0, 100, OnTimer);
+  t_timers = this;
 }
 
 void TextService::CancelPreload() {
   if (preloadTimer_) KillTimer(nullptr, preloadTimer_);
   preloadTimer_ = 0;
-  if (t_preload == this) t_preload = nullptr;
+  if (t_timers == this && !resumeTimer_) t_timers = nullptr;
 }
 
-void CALLBACK TextService::PreloadTimer(HWND, UINT, UINT_PTR id, DWORD) {
+void TextService::ScheduleResume() {
+  CancelResume();
+  resumeTimer_ = SetTimer(nullptr, 0, 10, OnTimer);
+  t_timers = this;
+}
+
+void TextService::CancelResume() {
+  if (resumeTimer_) KillTimer(nullptr, resumeTimer_);
+  resumeTimer_ = 0;
+  if (t_timers == this && !preloadTimer_) t_timers = nullptr;
+}
+
+void CALLBACK TextService::OnTimer(HWND, UINT, UINT_PTR id, DWORD) {
   KillTimer(nullptr, id);
-  TextService* self = t_preload;
-  if (!self || self->preloadTimer_ != id) return;
-  self->preloadTimer_ = 0;
-  t_preload = nullptr;
+  TextService* self = t_timers;
+  if (!self) return;
+  if (id == self->resumeTimer_) {
+    self->CancelResume();
+    if (self->composition_) return;  // the next key has put it back already
+    if (ITfContext* ctx = self->FocusContext()) {
+      self->ContinueIn(ctx);
+      ctx->Release();
+    }
+    return;
+  }
+  if (id != self->preloadTimer_) return;
+  self->CancelPreload();
   if (self->engine_.Composing()) return;  // typed already: loaded
   if (ITfContext* ctx = self->FocusContext()) {
     self->RefreshField(ctx);
@@ -1563,14 +1605,18 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ec, ITfCompositio
   // The application ended our composition (e.g. the user clicked elsewhere).
   const bool current = composition_ && (!comp || SameObject(comp, composition_));
   const bool entering = current && EnteringEdit();
-  Trace(L"terminated current=%d composing=%d keys=%u entering=%d", current ? 1 : 0, engine_.Composing() ? 1 : 0, compKeys_,
-        entering ? 1 : 0);
+  // WPF focuses the same field again when its thread gets the focus, which ends the composition.
+  // In a new window that comes up to 0.2 s after the field can be typed in: go on with the text
+  // there, or the first syllable would be cut in two.
+  const bool refocused = current && !entering && engine_.Composing() && GetTickCount64() - threadFocusTick_ < 50;
+  Trace(L"terminated current=%d composing=%d keys=%u entering=%d refocused=%d", current ? 1 : 0,
+        engine_.Composing() ? 1 : 0, compKeys_, entering ? 1 : 0, refocused ? 1 : 0);
   ITfComposition* ended = comp ? comp : composition_;
   ITfRange* range = nullptr;
   if (ended && SUCCEEDED(ended->GetRange(&range)) && range) {
     ITfContext* ctx = nullptr;
     range->GetContext(&ctx);
-    if (entering) range->SetText(ec, 0, L"", 0);  // typed again in the cell's editor
+    if (entering || refocused) range->SetText(ec, 0, L"", 0);  // typed again: in the cell's editor, or here
     ClearUnderline(ec, ctx, range);
     SafeRelease(ctx);
     range->Release();
@@ -1580,6 +1626,10 @@ STDMETHODIMP TextService::OnCompositionTerminated(TfEditCookie ec, ITfCompositio
   SafeRelease(composition_);
   SafeRelease(composingCtx_);
   HideCandidates();
+  if (refocused) {
+    ScheduleResume();  // no composition can be started while the focus is being set
+    return S_OK;
+  }
   if (entering) {
     carried_ = true;
     if (ITfContext* ctx = FocusContext()) {

@@ -54,7 +54,7 @@ class TextService : public ITfTextInputProcessorEx,
   STDMETHODIMP OnPopContext(ITfContext*) override { return S_OK; }
 
   // ITfThreadFocusSink
-  STDMETHODIMP OnSetThreadFocus() override { return S_OK; }
+  STDMETHODIMP OnSetThreadFocus() override;
   STDMETHODIMP OnKillThreadFocus() override;
 
   // ITfKeyEventSink
@@ -118,8 +118,11 @@ class TextService : public ITfTextInputProcessorEx,
   void RefreshField(ITfContext* ctx);
   void MaybePreload(ITfContext* ctx);  // Chinese is likely to be typed here: load the engine in the background
   void SchedulePreload();              // the same for the focused field, once the focus has settled
+  void PreloadFocused(ITfContext* ctx);  // on a focus change: at once in a real field, else SchedulePreload
   void CancelPreload();
-  static void CALLBACK PreloadTimer(HWND, UINT, UINT_PTR id, DWORD);
+  void ScheduleResume();               // the text goes back into the document (OnCompositionTerminated)
+  void CancelResume();
+  static void CALLBACK OnTimer(HWND, UINT, UINT_PTR id, DWORD);
   UINT_PTR preloadTimer_ = 0;
   bool TextBeforeCaret(ITfContext* ctx, std::wstring* out);  // up to 64 characters; false if unreadable
   void EndParagraph(WPARAM vk);  // Enter the program gets (send, new line): the next text starts afresh
@@ -173,6 +176,9 @@ class TextService : public ITfTextInputProcessorEx,
   CandidateUIElement* uiElement_ = nullptr;
   CandidateList shownList_;                  // what the candidate window shows (for UI element Show)
   Field field_ = Field::Normal;
+  UINT_PTR resumeTimer_ = 0;
+  bool fieldKnown_ = false;            // the last CheckField could read the field's kind
+  ULONGLONG threadFocusTick_ = 0;      // when this thread last got the focus
   bool fieldOverride_ = false;  // user manually tapped Shift to type Chinese inside a Field::English input
   std::wstring exe_;                         // this program, for the per-program Chinese / English
   bool chinese_ = true;
