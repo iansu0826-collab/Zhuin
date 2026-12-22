@@ -71,6 +71,31 @@ MSI 會安裝到 `C:\Program Files\Zhuin\<版本>\`（x64、x86、model 三個�
 
 **升級不用關程式**：輸入法 DLL 與模型會被所有開著的程式載入，所以每個版本裝在自己的資料夾（`Program Files\Zhuin\<版本>`）：升級時不覆蓋使用中的檔案，不會出現「檔案使用中，請關閉程式」的提示，也不會要求重新開機。裝完後**新開的程式立即使用新版**。安裝畫面按「完成」時，`zhuin_settings.exe /after-install` 用 Windows 重新啟動管理員（Restart Manager）找出還在使用舊版的程式：有視窗、且向 Windows 註冊了自動重新啟動的一般程式（例如 Office、多數瀏覽器）詢問後請它們正常關閉再自動重開（`RmShutdownOnlyRegistered`，不強制關閉，未存檔的文件程式會先詢問），其他程式列出名稱請自行重開。**檔案總管（桌面、工作列、開始功能表）與 Windows 自己的元件一律不關閉**（0.12.0 會關閉檔案總管，部分電腦因此黑畫面到登出為止），下次登入後使用新版；萬一桌面消失，會自動重新啟動檔案總管。`/after-install ... /dry-run <檔案>` 只寫出判斷結果，CI 的升級測試用它確認不會動到檔案總管與安裝程式。舊版被佔用的檔案在下次重新開機時自動刪除。解除安裝（開始功能表或設定程式）也一樣不需要關閉程式。
 
+### 線上更新（0.23.0 起）
+
+`zhuin_update.exe` 是唯一會連網的程式；設定程式只啟動它，並讀它寫下的狀態。
+
+- **更新資訊**：Release 的兩個附件 `zhuin-update.txt`（`version` 四段版本、`file`、`size`、`sha256`、`key`、`note`）與 `zhuin-update.sig`（ECDSA P-256 對整個文字檔的簽章）。公鑰編在 `src/update_keys.h`。沒有這兩個附件時視為沒有更新。
+- **兩個工作排程**（`\Zhuin`，安裝與升級時登記，解除安裝時移除）：`Update check` 以登入的使用者執行，登入時與每 6 小時各一次，關閉或未到期就直接結束；`Update install` 以 SYSTEM 執行，沒有觸發條件，一般使用者只能啟動、不能修改。
+- **靜默安裝**：SYSTEM 工作不讀任何使用者能寫的檔案；先檢查 `HKLM\Software\Zhuin\Update\AllowSilent`（管理員同意），再自行下載到 `Program Files\Zhuin\update`、驗證，並鎖住檔案直到 `msiexec /qn` 結束。同一版失敗三次就改為請使用者安裝。記錄在同一資料夾的 `install.log`。
+- **設定**在 `%APPDATA%\Zhuin\update.ini`，不放進 `settings.ini`：升級後仍在執行的舊版觸控鍵盤會整份重寫 `settings.ini`，洗掉它不認得的鍵。
+
+**金鑰（只做一次）**：
+
+```powershell
+.\tools\update\new-key.ps1 -Backup "$HOME\Documents\zhuin-update-key-1.pfx"
+```
+
+私鑰放進你的 Windows 憑證庫（不可匯出），並以你輸入的密碼加密備份；公鑰寫進 `update_keys.h`，要提交。備份請另存一份到別的地方：私鑰與備份都遺失時，已安裝的使用者只能手動更新。`update_keys.h` 沒有金鑰時 `build-release.ps1` 會停止。
+
+**每次發佈後**（Release 已有 MSI），簽署你下載並測試過的那個 MSI；同版本重新上傳 MSI 後也要再做一次：
+
+```powershell
+.\tools\update\sign-update.ps1 -Msi .\Zhuin-0.23.0.msi -Note '第一項重點', '第二項重點'
+```
+
+它會核對 MSI 內外的版本、確認與 Release 上的檔案相同，再要求你輸入版本號才上傳。預設使用最舊的可用金鑰，因為已安裝的版本只認得當時編入的金鑰。
+
 ### 不用 MSI（開發用）
 `scripts\install.ps1` / `uninstall.ps1`（以 regsvr32 直接註冊）。
 

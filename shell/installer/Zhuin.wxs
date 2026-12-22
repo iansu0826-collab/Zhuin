@@ -103,6 +103,8 @@
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
     <!-- Files of the old version still in use are deleted at the next restart: no restart prompt. -->
     <Property Id="REBOOT" Value="ReallySuppress" />
+    <!-- Set to 1 by the silent update (zhuin_update.exe /service-install, running as SYSTEM). -->
+    <Property Id="ZHUIN_SILENT_UPDATE" Secure="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Zhuin">
@@ -136,6 +138,9 @@
       </Component>
       <Component Id="KeyboardExe">
         <File Id="KeyboardExeFile" Source="$(DistDir)\x64\zhuin_keyboard.exe" />
+      </Component>
+      <Component Id="UpdateExe">
+        <File Id="UpdateExeFile" Source="$(DistDir)\x64\zhuin_update.exe" />
       </Component>
     </ComponentGroup>
 
@@ -245,6 +250,13 @@
                   ExeCommand="/enable" />
     <CustomAction Id="DisableForUser" FileRef="SettingsExeFile" Execute="deferred" Impersonate="yes" Return="ignore"
                   ExeCommand="/disable" />
+    <!-- The scheduled tasks for updates. They do nothing until the user chooses updates in the settings
+         (the default is off). Registered again by every version, as the program's folder changes; the
+         last step, so that nothing after it can fail and leave them pointing at a removed version. -->
+    <CustomAction Id="RegisterTasks" FileRef="UpdateExeFile" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="/register-tasks" />
+    <CustomAction Id="UnregisterTasks" FileRef="UpdateExeFile" Execute="deferred" Impersonate="no" Return="ignore"
+                  ExeCommand="/unregister-tasks" />
     <!-- From the last page (see ZhuinUI). -->
     <CustomAction Id="AfterInstall" FileRef="SettingsExeFile" Return="asyncNoWait"
                   ExeCommand="/after-install &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot;" />
@@ -252,15 +264,18 @@
                   ExeCommand="/after-install &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot; /welcome" />
 
     <InstallExecuteSequence>
-      <Custom Action="EnableForUser" After="InstallFinalize" Condition="NOT REMOVE" />
+      <!-- A silent update runs as SYSTEM, whose keyboard list is nobody's; the user's already has Zhuin. -->
+      <Custom Action="EnableForUser" After="InstallFinalize" Condition="NOT REMOVE AND NOT ZHUIN_SILENT_UPDATE" />
       <Custom Action="RollbackRegTip64" After="InstallFiles" Condition="NOT REMOVE" />
       <Custom Action="RegTip64" After="RollbackRegTip64" Condition="NOT REMOVE" />
       <Custom Action="RollbackRegTip86" After="RegTip64" Condition="NOT REMOVE" />
       <Custom Action="RegTip86" After="RollbackRegTip86" Condition="NOT REMOVE" />
       <Custom Action="RetireOld" After="RegTip86" Condition="NOT REMOVE" />
+      <Custom Action="RegisterTasks" Before="InstallFinalize" Condition="NOT REMOVE" />
       <!-- Not during an upgrade: the new version registers it again, and the IME stays in the keyboard list. -->
       <Custom Action="RollbackDisableForUser" Before="DisableForUser" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="DisableForUser" Before="UnregTip64" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="UnregisterTasks" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="UnregTip64" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="UnregTip86" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>

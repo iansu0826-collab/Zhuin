@@ -24,6 +24,13 @@ jobs:
         run: |
           cmake -S shell -B build/x64 -A x64
           cmake --build build/x64 --config Release
+          cmake --build build/x64 --config Release --target zhuin_update_test
+      - name: Online updates (rules, then downloads from a server on this computer)
+        run: |
+          build/x64/Release/zhuin_update_tests.exe
+          if ($LASTEXITCODE -ne 0) { throw 'update_tests failed' }
+          python shell/tests/update_e2e.py build/x64/Release/zhuin_update_test.exe
+          if ($LASTEXITCODE -ne 0) { throw 'update_e2e failed' }
       - name: Candidate window preview images
         continue-on-error: true
         shell: pwsh
@@ -42,6 +49,7 @@ jobs:
           Copy-Item build/x64/Release/zhuin_tip.dll dist/x64/
           Copy-Item build/x64/Release/zhuin_settings.exe dist/x64/
           Copy-Item build/x64/Release/zhuin_keyboard.exe dist/x64/
+          Copy-Item build/x64/Release/zhuin_update.exe dist/x64/
           Copy-Item target/x86_64-pc-windows-msvc/release/zhuin_ffi.dll dist/x64/
           Copy-Item build/x86/Release/zhuin_tip.dll dist/x86/
           Copy-Item target/i686-pc-windows-msvc/release/zhuin_ffi.dll dist/x86/
@@ -73,6 +81,9 @@ jobs:
       - name: MSI install / upgrade while in use / smoke test / uninstall
         shell: pwsh
         run: ./shell/installer/smoke-test.ps1 -Msi dist/Zhuin-sample-model.msi -UpgradeMsi build/Zhuin-sample-model-next.msi
+      - name: Silent update through the scheduled tasks (test server and key)
+        shell: pwsh
+        run: ./shell/installer/update-test.ps1 -Dist dist -TestExe build/x64/Release/zhuin_update_test.exe -Model build/samplemodel
       - name: Installer pages with the full user interface (screenshots to the windows-build branch)
         continue-on-error: true   # still publish the screenshots when a page check fails
         shell: powershell         # Windows PowerShell: Add-Type with the .NET Framework references
@@ -94,6 +105,11 @@ jobs:
             $deps = dumpbin /dependents $f | Select-String '\.dll' | ForEach-Object { $_.Line.Trim() }
             $deps
             if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$f depends on the VC++ runtime" }
+          }
+          # Only the updater may go online (it must be found by the same test, or the test sees nothing).
+          foreach ($f in (Get-ChildItem dist/x64, dist/x86 -Include *.dll, *.exe -Recurse)) {
+            $net = (dumpbin /imports $f.FullName | Out-String) -match '(?i)winhttp|wininet|ws2_32|urlmon'
+            if ($net -ne ($f.Name -eq 'zhuin_update.exe')) { throw "$($f.FullName): network functions: $net" }
           }
       - uses: actions/upload-artifact@v4
         with:

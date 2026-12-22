@@ -237,6 +237,19 @@ void SettingsUI::SetAboutInfo(std::wstring version, std::wstring model, std::wst
   Layout();
 }
 
+void SettingsUI::SetUpdate(const UpdatePrefs& prefs, const UpdateView& view) {
+  upd_ = prefs;
+  updView_ = view;
+  choiceItem_ = -1;  // the slider comes and goes with the choices above it
+  BuildPages();
+  Layout();
+  ClampScroll();
+}
+
+bool SettingsUI::UpdateAvailable(Version4* v) const {
+  return ParseVersion(updView_.user.latest, v) && updView_.installed < *v;
+}
+
 void SettingsUI::SetWords(std::vector<UserWord> words) {
   words_ = std::move(words);
   BuildPages();
@@ -485,6 +498,106 @@ void SettingsUI::EditColors(COLORREF* bg, COLORREF* text) const {
     *bg = RGB(253, 253, 253);
     *text = RGB(27, 27, 27);
   }
+}
+
+namespace {
+std::wstring LocalTime(long long unix) {
+  const unsigned long long t = static_cast<unsigned long long>(unix + 11'644'473'600LL) * 10'000'000ULL;
+  const FILETIME ft = {static_cast<DWORD>(t), static_cast<DWORD>(t >> 32)};
+  SYSTEMTIME utc, st;
+  if (!FileTimeToSystemTime(&ft, &utc) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &st)) return L"";
+  wchar_t buf[64];
+  swprintf_s(buf, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+  return buf;
+}
+constexpr int kUpdateDays[] = {1, 7, 14, 30};
+}  // namespace
+
+std::vector<SettingsUI::Item> SettingsUI::UpdateItems() {
+  std::vector<Item> items;
+  auto add = [&](Kind k, std::wstring title, std::wstring desc) -> Item& {
+    Item it{k};
+    it.title = std::move(title);
+    it.desc = std::move(desc);
+    items.push_back(std::move(it));
+    return items.back();
+  };
+  auto button = [&](std::wstring title, std::wstring desc, std::wstring label, Action a) {
+    Item& it = add(Kind::Button, std::move(title), std::move(desc));
+    it.button = std::move(label);
+    it.action = a;
+  };
+  const UpdateState& u = updView_.user;
+  Version4 latest;
+  const bool available = UpdateAvailable(&latest);
+  const bool ready = u.phase == L"ready";
+
+  // What is going on, in one or two lines.
+  std::wstring now;
+  if (updView_.busy) {
+    const UpdateState& w = u.phase == L"installing" && updView_.silent.phase == L"downloading" ? updView_.silent : u;
+    if (w.phase == L"downloading") now = L"正在下載新版本… " + std::to_wstring(w.percent) + L"%";
+    else if (w.phase == L"installing") now = L"正在安裝新版本…";
+    else now = L"正在檢查更新…";
+  } else if (updView_.restart) {
+    now = L"已在背景更新到這個版本；重新開機後，所有程式都會套用";
+  } else if (!u.error.empty()) {
+    now = UpdateErrorText(u.error);
+  } else if (available) {
+    now = L"有新版本 " + latest.Shown();
+  } else if (u.lastCheck > 0) {
+    now = L"已是最新版本";
+  } else {
+    now = L"還沒有檢查過更新";
+  }
+  if (u.lastCheck > 0) now += L"\n上次檢查：" + LocalTime(u.lastCheck);
+  add(Kind::Info, L"目前版本 " + updView_.installed.Shown(), now);
+  button(L"檢查更新", L"現在連線到 GitHub 看有沒有新版本", updView_.busy ? L"處理中…" : L"立即檢查", Action::CheckUpdate);
+  if (available) {
+    button(ready ? L"安裝 " + latest.Shown() : L"更新到 " + latest.Shown(),
+           ready ? L"已下載並驗證；設定與學習紀錄都會保留，不需要關閉其他程式" : L"約 200 MB；設定與學習紀錄都會保留，不需要關閉其他程式",
+           updView_.busy ? L"處理中…" : ready ? L"安裝" : L"下載並安裝", Action::InstallUpdate);
+    button(L"版本說明", L"在瀏覽器開啟這個版本的網頁", L"開啟", Action::UpdateNotes);
+    if (!u.notes.empty()) add(Kind::Info, L"這一版的重點", u.notes);
+  }
+
+  add(Kind::Header, L"自動更新", L"");
+  {
+    Item& it = add(Kind::Choice, L"更新方式", L"選了才會連線到網路");
+    it.options = {L"不要自動更新", L"自動檢查更新", L"自動檢查並下載", L"自動檢查、下載並靜默安裝"};
+    it.get = [this](const ZhuinSettings&) { return upd_.mode; };
+    it.set = [this](ZhuinSettings&, int i) { upd_.mode = i; };
+  }
+  if (upd_.mode != kUpdateOff) {
+    Item& it = add(Kind::Choice, L"檢查頻率", L"失敗時隔天再試");
+    it.options = {L"每天", L"每週", L"每兩週", L"每月", L"自訂"};
+    it.get = [this](const ZhuinSettings&) {
+      for (int i = 0; !upd_.custom && i < 4; ++i)
+        if (kUpdateDays[i] == upd_.days) return i;
+      return 4;
+    };
+    it.set = [this](ZhuinSettings&, int i) {
+      upd_.custom = i == 4;
+      if (i < 4) upd_.days = kUpdateDays[i];
+    };
+    if (it.get(s_) == 4) {
+      Item& days = add(Kind::Slider, L"自訂天數", L"每隔幾天檢查一次");
+      days.min = 1, days.max = 90, days.step = 1;
+      days.unit = L" 天";
+      days.get = [this](const ZhuinSettings&) { return upd_.days; };
+      days.set = [this](ZhuinSettings&, int v) { upd_.days = v; };
+    }
+  }
+  static const wchar_t* const kAbout[] = {
+      L"不會連線到網路。需要時可以按上面的「立即檢查」。",
+      L"有新版本時顯示通知，由你決定要不要下載。",
+      L"在背景下載並驗證，完成後通知你安裝。使用計量付費網路時不會下載。",
+      L"在背景下載並安裝，不顯示視窗，也不關閉任何程式。安裝後新開的程式會使用新版，重新開機後全部套用。使用計量付費網路或電池時會延後。"};
+  add(Kind::Info, L"這個選項的作用", kAbout[std::clamp(upd_.mode, 0, 3)]);
+  add(Kind::Info, L"隱私與安全",
+      L"只有更新程式會連線到 github.com；輸入法本身不連網。不會傳送你輸入的內容、使用紀錄或任何識別碼，但和瀏覽網頁一樣，GitHub 會看到你的 IP 位址。\n"
+      L"只接受以 Zhuin 專屬金鑰簽署的更新，而且不會安裝較舊的版本。");
+  return items;
 }
 
 void SettingsUI::BuildPages() {
@@ -782,6 +895,8 @@ void SettingsUI::BuildPages() {
   }
   pages_.push_back({L"\xE897", L"說明", std::move(help)});
 
+  pages_.push_back({L"\xE895", L"軟體更新", UpdateItems()});
+
   pages_.push_back({L"\xE946", L"關於",
                     {info(L"Zhuin 注音輸入法", version_.empty() ? L"版本資訊無法取得" : version_),
                      info(L"語言模型", model_.empty() ? L"找不到 model.bin" : model_),
@@ -810,6 +925,7 @@ void SettingsUI::BuildPages() {
       {L"詞彙與學習", L"自訂詞彙、學習紀錄、快捷文字與備份"},
       {L"快速上手", L"五個步驟開始使用 Zhuin"},
       {L"說明", L"邊打邊找，容許不完整或打錯的說法"},
+      {L"軟體更新", L"檢查新版本，選擇要不要自動更新與多久檢查一次"},
       {L"關於", L"版本、授權與資料來源、語言模型與解除安裝"},
   };
   for (PageDef& pg : pages_)

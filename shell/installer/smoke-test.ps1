@@ -22,7 +22,7 @@ function InstalledDir {
 $dest = InstalledDir
 Write-Host "INFO  installed in $dest"
 Check 'installed in a version folder under Program Files\Zhuin' ($dest -like "$root\*")
-foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe', 'x64\zhuin_keyboard.exe',
+foreach ($f in 'x64\zhuin_tip.dll', 'x64\zhuin_ffi.dll', 'x64\zhuin_settings.exe', 'x64\zhuin_keyboard.exe', 'x64\zhuin_update.exe',
                'x86\zhuin_tip.dll', 'x86\zhuin_ffi.dll', 'model\model.bin',
                'licenses\LICENSE.txt', 'licenses\THIRD_PARTY_NOTICES.txt',
                'licenses\emoji_LICENSE.txt', 'licenses\english_LICENSE.txt', 'licenses\opencc_LICENSE.txt') {
@@ -43,6 +43,29 @@ function UserTips { (Get-WinUserLanguageList | ForEach-Object { $_.InputMethodTi
 $tipId = "0404:$clsid$profile"
 Write-Host "INFO  user keyboard list after install: $(UserTips)"
 Write-Host "INFO  Zhuin in the user's keyboard list: $((UserTips) -match [regex]::Escape($tipId))"
+
+Write-Host '--- update tasks'
+function CheckTasks($dir) {
+  $check = Get-ScheduledTask -TaskPath '\Zhuin\' -TaskName 'Update check' -ErrorAction SilentlyContinue
+  $install = Get-ScheduledTask -TaskPath '\Zhuin\' -TaskName 'Update install' -ErrorAction SilentlyContinue
+  Check 'both update tasks registered' ($check -and $install)
+  if (-not ($check -and $install)) { return }
+  $exe = "`"$dir\x64\zhuin_update.exe`""
+  Check "the tasks start this version's program" ($check.Actions[0].Execute -eq $exe -and $install.Actions[0].Execute -eq $exe)
+  Check 'the check runs as the signed-in user, not elevated' ($check.Principal.GroupId -and -not $check.Principal.UserId -and $check.Principal.RunLevel -eq 'Limited')
+  Check 'the installation runs as SYSTEM, only on demand' ($install.Principal.UserId -in 'SYSTEM', 'S-1-5-18' -and -not $install.Triggers)
+  $service = New-Object -ComObject Schedule.Service
+  $service.Connect()
+  $sddl = $service.GetFolder('\Zhuin').GetTask('Update install').GetSecurityDescriptor(4)
+  $acl = New-Object System.Security.AccessControl.RawSecurityDescriptor $sddl
+  # Ordinary users may read and start it: no write, delete or permission bits.
+  $bad = @($acl.DiscretionaryAcl | Where-Object { $_.SecurityIdentifier.Value -notin 'S-1-5-32-544', 'S-1-5-18' -and ($_.AccessMask -band 0x500D0116) })
+  Check "ordinary users cannot change the SYSTEM task ($sddl)" ($bad.Count -eq 0)
+}
+CheckTasks $dest
+Check 'silent installation is not allowed by default' (-not (Test-Path 'HKLM:\SOFTWARE\Zhuin\Update'))
+$p = Start-Process "$dest\x64\zhuin_update.exe" -ArgumentList '/service-install' -Wait -PassThru
+Check 'only SYSTEM may run the silent installation' ($p.ExitCode -eq 1)
 
 Write-Host '--- security: install folder permissions'
 # Only administrators / SYSTEM / TrustedInstaller may change the program files (every program loads
@@ -76,6 +99,8 @@ Remove-Item $t -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$t\victim", "$t\Zhuin\1.0.0", "$t\Zhuin\0.9.0", "$t\NotZhuin\old" | Out-Null
 'keep me' | Set-Content "$t\victim\canary.txt"
 'old' | Set-Content "$t\Zhuin\0.9.0\old.dll"
+New-Item -ItemType Directory -Force "$t\Zhuin\update" | Out-Null
+'msi' | Set-Content "$t\Zhuin\update\Zhuin.msi"
 'new' | Set-Content "$t\Zhuin\1.0.0\new.dll"
 'x' | Set-Content "$t\NotZhuin\old\x.txt"
 New-Item -ItemType Junction -Path "$t\Zhuin\link" -Target "$t\victim" | Out-Null
@@ -84,6 +109,7 @@ Check '/retire refuses a version folder outside the Zhuin folder' ((Retire "$t\Z
 Check '/retire refuses system folders' ((Retire "$env:WINDIR\." "$env:WINDIR\System32\.") -ne 0)
 $code = Retire "$t\Zhuin\." "$t\Zhuin\1.0.0\."
 Check "/retire clears the old version ($code)" ($code -eq 0 -and -not (Test-Path "$t\Zhuin\0.9.0\old.dll") -and (Test-Path "$t\Zhuin\1.0.0\new.dll"))
+Check '/retire keeps the folder of silent updates' (Test-Path "$t\Zhuin\update\Zhuin.msi")
 Check '/retire removes a link without following it' ((Test-Path "$t\victim\canary.txt") -and -not (Test-Path "$t\Zhuin\link"))
 
 Write-Host '--- engine DLL via P/Invoke (separate process, so the DLL is released before uninstall)'
@@ -116,6 +142,7 @@ Start-Sleep -Seconds 600
   Check 'old engine DLL moved away although in use' (-not (Test-Path "$old\x64\zhuin_ffi.dll"))
   Check 'old model moved away although in use' (-not (Test-Path "$old\model\model.bin"))
   Write-Host "INFO  left in the old folder until restart: $((Get-ChildItem $old -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object Name) -join ', ')"
+  CheckTasks $dest
   Check 'old version no longer registered' ((Get-ItemProperty "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid\InprocServer32").'(default)' -like "$dest\*")
   $engineOut = & pwsh -NoProfile -File (Join-Path $PSScriptRoot 'engine-check.ps1') -Dest $dest -UserFile (Join-Path $env:RUNNER_TEMP 'zhuin-user2.tsv') 2>&1
   $engineOut | ForEach-Object { Write-Host $_ }
@@ -140,6 +167,8 @@ $p = Start-Process msiexec.exe -ArgumentList '/x', "`"$msi`"", '/qn', '/norestar
 Check "msiexec /x exit code ($($p.ExitCode))" ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)
 Check 'COM server unregistered' (-not (Test-Path "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid"))
 Check 'TSF profile removed' (-not (Test-Path $tip))
+Check 'update tasks removed' (-not (Get-ScheduledTask -TaskPath '\Zhuin\' -ErrorAction SilentlyContinue))
+Check 'agreement to silent updates removed' (-not (Test-Path 'HKLM:\SOFTWARE\Zhuin\Update') -and -not (Test-Path "$root\update"))
 Check 'install folder removed or emptied' (-not (Test-Path "$dest\x64\zhuin_tip.dll"))
 Write-Host "INFO  Zhuin in the user's keyboard list after uninstall: $((UserTips) -match [regex]::Escape($tipId))"
 

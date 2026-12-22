@@ -26,6 +26,7 @@
 #include "tour_ui.h"
 #include "xray_window.h"
 #include "keyboard_ipc.h"
+#include "update_core.h"
 
 HINSTANCE g_hInst = nullptr;  // used by the candidate window code (preview)
 
@@ -222,6 +223,9 @@ int RetireOldVersions(std::wstring installDir, std::wstring keepDir) {
   do {
     const std::wstring name = fd.cFileName;
     if (name == L"." || name == L".." || lower(name) == keepName) continue;
+    // Program Files\Zhuin\update: the installer running right now may come from there, and it holds
+    // the state of silent updates. A plain folder of that name is kept (removed when uninstalling).
+    if (lower(name) == L"update" && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
     const std::wstring p = installDir + L"\\" + name;
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {  // a link: remove it, do not follow it
       if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(p.c_str());
@@ -824,7 +828,124 @@ void LaunchKeyboardExe(const wchar_t* arg) {
   }
 }
 
+// ---- Software updates: zhuin_update.exe goes online, this program only starts it and shows what it
+// wrote down.
+
+constexpr UINT_PTR kUpdateTimer = 8;
+constexpr UINT kMsgAskUpdates = WM_APP + 2;
+UpdatePrefs g_savedUpdate;  // as in update.ini
+bool g_choosing = false;    // a drop-down list is open: the page under it must stay as it is
+
+UINT MsgSettingsPage() {  // from a second start with /page update
+  static const UINT m = RegisterWindowMessageW(L"ZhuinSettingsPage");
+  return m;
+}
+
+void RefreshUpdate() {
+  SettingsUI::UpdateView v;
+  v.installed = InstalledVersion4();
+  v.user = LoadUpdateState(UserStatePath());
+  v.silent = LoadUpdateState(SilentStatePath());
+  v.busy = UpdateBusy();
+  v.restart = RestartPending(v.silent, UnixNow(), GetTickCount64());
+  g_ui->SetUpdate(g_ui->Update(), v);
+}
+
+// True when something the update page shows has changed since the last call.
+bool UpdateChanged() {
+  static unsigned long long user = 0, silent = 0;
+  static bool busy = false;
+  const unsigned long long u = FileStamp(UserStatePath()), s = FileStamp(SilentStatePath());
+  const bool b = UpdateBusy();
+  const bool changed = u != user || s != silent || b != busy;
+  user = u, silent = s, busy = b;
+  return changed;
+}
+
+// Starts zhuin_update.exe; with `elevate`, asks for an administrator and waits for the result.
+bool RunUpdater(HWND hwnd, const wchar_t* args, bool elevate) {
+  const std::wstring exe = ProgramDir() + L"\\zhuin_update.exe";
+  SHELLEXECUTEINFOW x = {sizeof(x)};
+  x.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | (elevate ? SEE_MASK_FLAG_NO_UI : 0);
+  x.hwnd = hwnd;
+  x.lpVerb = elevate ? L"runas" : L"open";
+  x.lpFile = exe.c_str();
+  x.lpParameters = args;
+  x.nShow = SW_SHOWNORMAL;
+  if (!ShellExecuteExW(&x)) return false;
+  DWORD code = 0;
+  if (elevate && x.hProcess) {
+    WaitForSingleObject(x.hProcess, 30000);
+    GetExitCodeProcess(x.hProcess, &code);
+  }
+  if (x.hProcess) CloseHandle(x.hProcess);
+  return code == 0;
+}
+
+// Saves the choice on the update page. Silent installation needs an administrator's agreement once.
+void SaveUpdate(HWND hwnd) {
+  UpdatePrefs& p = g_ui->Update();
+  if (p.mode == g_savedUpdate.mode && p.days == g_savedUpdate.days && p.custom == g_savedUpdate.custom && p.asked == g_savedUpdate.asked) return;
+  if (p.mode == kUpdateSilent && !SilentAllowed()) {
+    const bool agreed =
+        MessageBoxW(hwnd,
+                    L"靜默安裝會在背景以系統權限更新 Zhuin，不再逐次詢問。\n只會安裝以 Zhuin 專屬金鑰簽署的新版本。\n\n"
+                    L"需要系統管理員同意一次。要繼續嗎？",
+                    L"Zhuin 軟體更新", MB_ICONQUESTION | MB_OKCANCEL) == IDOK &&
+        RunUpdater(hwnd, L"/allow-silent on", true) && SilentAllowed();
+    if (!agreed) {
+      p.mode = kUpdateDownload;
+      MessageBoxW(hwnd, L"沒有管理員同意，已改為「自動檢查並下載」。", L"Zhuin 軟體更新", MB_ICONINFORMATION);
+    }
+  }
+  p.asked = true;  // chosen here: no need to ask
+  if (SaveUpdatePrefs(p)) g_savedUpdate = p;
+  else MessageBoxW(hwnd, L"無法寫入更新設定。", L"Zhuin", MB_ICONERROR);
+  RefreshUpdate();
+}
+
+// The one-time question, for installed copies only. Returns true for "其他選項".
+bool AskAboutUpdates(HWND hwnd) {
+  UpdatePrefs p = LoadUpdatePrefs();
+  if (p.asked || ProtectedUpdateDir().empty()) return false;
+  using Fn = HRESULT(WINAPI*)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+  HMODULE m = GetModuleHandleW(L"comctl32.dll");
+  auto dialog = m ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(m, "TaskDialogIndirect"))) : nullptr;
+  if (!dialog) return false;
+  enum { kWeekly = 101, kNo, kMore };
+  const TASKDIALOG_BUTTON buttons[] = {
+      {kWeekly, L"每週自動檢查\n有新版本時通知我，由我決定要不要安裝"},
+      {kNo, L"不要\n不連線到網路；之後可以在「設定 > 軟體更新」手動檢查"},
+      {kMore, L"其他選項…\n自動下載、靜默安裝，或改變檢查頻率"},
+  };
+  TASKDIALOGCONFIG c = {sizeof(c)};
+  c.hwndParent = hwnd;
+  c.hInstance = g_hInst;
+  c.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW;
+  c.pszWindowTitle = L"Zhuin 軟體更新";
+  c.pszMainIcon = TD_INFORMATION_ICON;
+  c.pszMainInstruction = L"要讓 Zhuin 自動檢查更新嗎？";
+  c.pszContent = L"檢查時只會連線到 GitHub，不會傳送你輸入的內容或任何識別碼。輸入法本身不連網。";
+  c.cButtons = 3;
+  c.pButtons = buttons;
+  c.nDefaultButton = kWeekly;
+  int pick = 0;
+  if (FAILED(dialog(&c, &pick, nullptr, nullptr))) return false;
+  if (pick == kWeekly) p.mode = kUpdateCheck, p.days = 7, p.custom = false;
+  p.asked = true;
+  SaveUpdatePrefs(p);
+  g_savedUpdate = p;
+  if (g_ui) {
+    g_ui->Update() = p;
+    RefreshUpdate();
+  }
+  return pick == kMore;
+}
+
+void GoUpdatePage() { g_ui->SetPage(g_ui->PageNamed(L"軟體更新")); }
+
 void Save(HWND hwnd) {
+  SaveUpdate(hwnd);
   if (!SaveSettings(g_ui->Settings())) MessageBoxW(hwnd, L"無法寫入設定檔。", L"Zhuin", MB_ICONERROR);
   ShareWithSandboxedApps(g_ui->Settings().appWords);
   ApplyTheme(hwnd);
@@ -905,7 +1026,9 @@ void ShowChoice(HWND hwnd) {
   const SettingsUI::Rect r = g_ui->ChoiceRect();
   POINT pt = {Px(r.left), Px(r.bottom) + 2};
   ClientToScreen(hwnd, &pt);
+  g_choosing = true;
   const int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, hwnd, nullptr);
+  g_choosing = false;
   DestroyMenu(menu);
   if (cmd > 0) {
     g_ui->SetChoice(cmd - 1);
@@ -962,6 +1085,8 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
         g_ui->Settings().resetPicks = old.resetPicks;  // counters, not preferences
         g_ui->Settings().resetSentences = old.resetSentences;
         g_ui->Settings().reloadLearning = old.reloadLearning;
+        g_ui->Update() = UpdatePrefs{};  // offline again
+        g_ui->Update().asked = true;
         g_ui->SetPage(g_ui->Page());
         Save(hwnd);
       }
@@ -1091,6 +1216,15 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
         LaunchKeyboardExe(L"/toggle");
       }
       break;
+    case A::CheckUpdate:
+    case A::InstallUpdate:
+      if (!UpdateBusy() && !RunUpdater(hwnd, a == A::CheckUpdate ? L"/check-now" : L"/install", false))
+        MessageBoxW(hwnd, L"無法啟動更新程式（zhuin_update.exe）。請重新安裝 Zhuin。", L"Zhuin", MB_ICONERROR);
+      break;
+    case A::UpdateNotes:
+      if (Version4 v; g_ui->UpdateAvailable(&v))
+        ShellExecuteW(hwnd, L"open", (std::wstring(kUpdateRepo) + L"/releases/tag/v" + v.ProductText()).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+      break;
     case A::ResetKeyboardPos:
       g_ui->Settings().keyboardX = -1;
       g_ui->Settings().keyboardY = -1;
@@ -1153,7 +1287,16 @@ void MakeOpaqueChild(HWND child) {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  if (msg == MsgSettingsPage()) {
+    GoUpdatePage();
+    Redraw(hwnd);
+    return 0;
+  }
   switch (msg) {
+    case kMsgAskUpdates:
+      if (AskAboutUpdates(hwnd)) GoUpdatePage();
+      Redraw(hwnd);
+      return 0;
     case WM_CREATE: {
       g_dpi = WindowDpi(hwnd);
       ApplyTheme(hwnd);
@@ -1171,6 +1314,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       SendMessageW(g_editReading, EM_LIMITTEXT, 120, 0);
       UpdateEditFont();
       ReloadWordsAndStats();
+      SetTimer(hwnd, kUpdateTimer, 700, nullptr);
       return 0;
     }
     case WM_CTLCOLOREDIT: {
@@ -1263,6 +1407,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (wp == kAnimTimer) {
         InvalidateRect(hwnd, nullptr, FALSE);
         if (!g_ui->Animating()) KillTimer(hwnd, kAnimTimer);
+        return 0;
+      }
+      if (wp == kUpdateTimer) {
+        if (!g_choosing && !g_ui->Dragging() && UpdateChanged()) {
+          RefreshUpdate();
+          Redraw(hwnd);
+        }
         return 0;
       }
       break;
@@ -1988,6 +2139,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     Uninstall(nullptr);
     return 0;
   }
+  const bool updatePage = hasFlag(L"/page");  // /page update, from a notification
+  if (updatePage) {
+    if (HWND existing = FindWindowW(L"ZhuinSettings", nullptr)) {
+      if (IsIconic(existing)) ShowWindow(existing, SW_RESTORE);
+      SetForegroundWindow(existing);
+      PostMessageW(existing, MsgSettingsPage(), 0, 0);
+      return 0;
+    }
+  }
   g_hInst = inst;
   OleGuard ole;  // file dialogs, RichEdit native TSF & TSF profile APIs
 
@@ -2013,12 +2173,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     g_d2d->Release();
     return RunXRayWindow(inst, show);
   }
+  bool openUpdates = updatePage;
   // First install (/welcome) or re-launched tour (/tour): show the interactive onboarding wizard.
   if (welcome || tour) {
     bool openSettings = false;
     if (RunTourWindow(inst, show, &openSettings) && !openSettings) {
-      g_d2d->Release();
-      return 0;
+      if (!AskAboutUpdates(nullptr)) {
+        g_d2d->Release();
+        return 0;
+      }
+      openUpdates = openSettings = true;  // "其他選項": the settings window, on that page
     }
     if (openSettings) {
       if (HWND existing = FindWindowW(L"ZhuinSettings", nullptr)) {
@@ -2041,6 +2205,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   }
   ui.SetAboutInfo(InstalledVersion(), ModelInfo(), UserDataDir());
   g_ui = &ui;
+  g_savedUpdate = ui.Update() = LoadUpdatePrefs();
+  RefreshUpdate();
+  if (openUpdates) GoUpdatePage();
 
   WNDCLASSEXW wc = {};
   wc.cbSize = sizeof(wc);
@@ -2066,6 +2233,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   }
   ShowWindow(hwnd, show);
   UpdateWindow(hwnd);
+  PostMessageW(hwnd, kMsgAskUpdates, 0, 0);
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {

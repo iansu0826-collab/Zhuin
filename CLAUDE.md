@@ -70,4 +70,5 @@ cmake -S shell -B build/x64 -A x64; cmake --build build/x64 --config Release
 - **新增開關**：`session::Options`（或 `engine::Options`）→ `zhuin-ffi/src/lib.rs` 以名稱設定選項的 `match` → `shell/include/zhuin.h` 註解 → `shell/src/engine_host.cpp` → `settings.h`／`settings.cpp`（`settings.ini` 鍵）→ `settings_ui.cpp`（有些也在 `tour_ui.cpp`）。可拿 `numbers_first` 全域搜尋當範本。核心的預設值與外殼的預設值可以不同。
 - **C ABI**：不相容的改動要把 `zhuin.h` 的 `ZHUIN_ABI_VERSION` 與 `zhuin-ffi` 的 `zhuin_abi_version()` 一起加一；版本不符外殼會拒絕載入引擎。同一引擎及其 session 的所有呼叫必須由呼叫端序列化。
 - DLL 會被載入任意程式（含 32 位元與沙盒程式）：CRT 靜態連結、不連網，並注意記憶體與每鍵延遲（見 `docs/RESOURCES.md`）。
-- **版本號**：`shell/src/zhuin.rc` 與 `docs/RELEASE_NOTES.md`（最上面新增一節）；MSI 版本由 `-Version` 傳入，升級必須變大。使用者看得到的行為寫在 `README.md`，外殼實作、安裝程式與限制寫在 `shell/README.md`。
+- **線上更新**：只有 `zhuin_update.exe`（`shell/src/update_app.cpp`、`update_net.cpp`）可以連網，CI 會檢查其他檔案沒有匯入網路 DLL；不需網路的規則（簽章、版本、到期、工作排程）在 `update_core.cpp`，與設定程式共用。使用者沒有同意就不能有任何連線。設定存在獨立的 `update.ini`，不要併入 `settings.ini`。改動後跑 `build/x64/Release/zhuin_update_tests.exe`，以及 `python shell/tests/update_e2e.py build/x64/Release/zhuin_update_test.exe`（目標 `zhuin_update_test` 要另外建置，它可用環境變數換掉伺服器與公鑰，不可隨附安裝）。真正安裝的測試 `shell/installer/update-test.ps1`、`smoke-test.ps1` 會改動系統，只在 CI 執行。
+- **版本號**：`shell/src/zhuin.rc`（四段；更新程式比較這個，同版重建要加大第四段）與 `docs/RELEASE_NOTES.md`（最上面新增一節）；MSI 版本由 `-Version` 傳入，升級必須變大。使用者看得到的行為寫在 `README.md`，外殼實作、安裝程式與限制寫在 `shell/README.md`。

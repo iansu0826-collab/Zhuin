@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include "settings.h"
+#include "update_core.h"
 
 struct ID2D1RenderTarget;
 struct IDWriteFactory;
@@ -43,6 +44,9 @@ class SettingsUI {
     PickColor,     // open the colour dialog: PickColorCurrent, then SetPickedColor
     ToggleTouchKeyboard,
     ResetKeyboardPos,
+    CheckUpdate,    // software update page: zhuin_update.exe does the work
+    InstallUpdate,
+    UpdateNotes,    // open the release's web page
   };
   struct Rect {
     float left = 0, top = 0, right = 0, bottom = 0;
@@ -56,6 +60,17 @@ class SettingsUI {
   ZhuinSettings& Settings() { return s_; }
   void SetSize(float wDip, float hDip);
   void SetAboutInfo(std::wstring version, std::wstring model, std::wstring userDir);
+  // Software update page: the user's choice (saved apart from the other settings) and what
+  // zhuin_update.exe is doing or found.
+  struct UpdateView {
+    Version4 installed;
+    UpdateState user, silent;
+    bool busy = false;     // zhuin_update.exe is running for this user
+    bool restart = false;  // installed silently, some programs still use the version before
+  };
+  UpdatePrefs& Update() { return upd_; }
+  void SetUpdate(const UpdatePrefs& prefs, const UpdateView& view);
+  bool UpdateAvailable(Version4* v) const;  // newer than what is installed
   void SetWords(std::vector<UserWord> words);
   void SetLearningStats(size_t picks, size_t sentences);
   void SetWordsAndStats(std::vector<UserWord> words, size_t picks, size_t sentences);
@@ -142,6 +157,7 @@ class SettingsUI {
   void ReleaseFormats();
   void BuildPages();
   void RebuildHelpPage();
+  std::vector<Item> UpdateItems();
   void EnsureSystemTheme() const;
   void Layout();
   Palette Colors() const;
@@ -168,6 +184,8 @@ class SettingsUI {
   COLORREF EffectiveAccent() const;    // CLR_INVALID: the Windows / palette accent
 
   ZhuinSettings s_;
+  UpdatePrefs upd_;
+  UpdateView updView_;
   std::vector<PageDef> pages_;
   int page_ = 0;
   float w_ = 960, h_ = 680, scroll_ = 0;

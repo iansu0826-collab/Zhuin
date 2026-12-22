@@ -220,6 +220,52 @@ int wmain(int argc, wchar_t** argv) {
       failed += ok ? 0 : 1;
     }
   }
+  // The software update page in its states.
+  {
+    SettingsUI::UpdateView idle;
+    ParseVersion(std::string("0.23.0.0"), &idle.installed);
+    SettingsUI::UpdateView current = idle, found = idle, loading = idle, restart = idle, failed_ = idle;
+    current.user.lastCheck = 1'798'000'000;
+    found.user = current.user;
+    found.user.latest = L"0.23.1.0";
+    found.user.notes = L"「10個」不再變成「半個」\n修正候選字視窗的位置";
+    loading = found;
+    loading.busy = true;
+    loading.user.phase = L"downloading";
+    loading.user.percent = 42;
+    restart.user = current.user;
+    restart.restart = true;
+    failed_.user = current.user;
+    failed_.user.error = L"net";
+    struct Shot {
+      const wchar_t* name;
+      int theme;
+      float textScale;
+      UpdatePrefs prefs;
+      SettingsUI::UpdateView view;
+    };
+    const Shot updateShots[] = {{L"off", 1, 1.0f, {}, idle},
+                          {L"off-dark", 2, 1.0f, {}, idle},
+                          {L"found", 1, 1.0f, {kUpdateCheck, 7, false, true}, found},
+                          {L"loading-dark", 2, 1.0f, {kUpdateDownload, 14, false, true}, loading},
+                          {L"silent-custom", 1, 1.0f, {kUpdateSilent, 45, true, true}, restart},
+                          {L"error-text150", 1, 1.5f, {kUpdateCheck, 1, false, true}, failed_}};
+    for (const Shot& shot : updateShots) {
+      SettingsUI ui;
+      if (!ui.Init()) break;
+      ui.SetAnimate(false);
+      ui.Settings() = ZhuinSettings{};
+      ui.Settings().theme = shot.theme;
+      ui.SetTextScale(shot.textScale);
+      ui.SetUpdate(shot.prefs, shot.view);
+      ui.SetSize(960, 860);
+      ui.SetPage(ui.PageNamed(L"軟體更新"));
+      const std::wstring path = dir + L"\\update-" + shot.name + L".png";
+      const bool ok = SettingsPng(path, ui, 960, 860);
+      wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
+      failed += ok ? 0 : 1;
+    }
+  }
   // Settings window palettes and accents (fixed palettes draw opaque, without Mica).
   struct PaletteShot {
     const wchar_t* name;
