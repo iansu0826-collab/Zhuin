@@ -306,3 +306,16 @@ joint-v2 原始指令沒有記錄（run 資料夾無 log、shell 歷史也沒有
 | `train_mrt.py`（2 epochs、22,968 步，各檔分開列入） | `runs/student-mrt-joint-v4`：最佳在第 12,600 步 | — |
 
 驗證集（每百字選字次數；joint-v3 → joint-v4）：有聲調無前文 1.33 → 1.21、有前文 1.17 → 0.87；免聲調無前文 2.20 → 2.04、有前文 1.80 → 1.34。整體驗證分數含 short／unrelated，不能與 joint-v3 當時的分數直接比較。
+
+## joint-s30（30 MB）重訓（桌機 RX 6600，2026-12-22）
+
+資料與 joint-v4 完全相同（`shards-v3`、`mrt-v3`，洩漏掃描 0），只換模型大小（`--preset s30`：8 層、512 維）。
+
+| 步驟 | 輸出 |
+|---|---|
+| `train_distill.py --preset s30`（30,000 步） | `runs/student-s30-base`：val_ppl **51.01**（10 MB 為 59.0） |
+| `train_mrt.py`（同 joint-v4 參數） | `runs/student-s30-mrt`：最佳在第 11,400 步，驗證集有聲調 1.12、免聲調 1.91、平均 1.51（joint-v4 為 1.18／2.01／1.60） |
+
+對照：`runs/student-s30-mrt-breeze` 另加 Breeze-7B（官方權重，本機 fp16 評分，不執行遠端程式碼）對 81,003 組訓練候選的排序分數做 KL 項；驗證集 1.12／1.89／1.50，但驗收集上有前文的表現較差，沒有採用。Breeze 只當老師評分，不隨輸入法發佈。
+
+模型檔：`runs/student-s30-mrt/best.zlm`（29,727,808 bytes，SHA-256 `eb863bcc7d8d268ca3bb1c4701055aaaffb4fd18e0a108e8f31a2db8e485db7d`）＋ `vocab.tsv`。
