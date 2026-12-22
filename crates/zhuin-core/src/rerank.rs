@@ -56,6 +56,10 @@ const REFINE_MARGIN: f64 = 1.0;
 /// Candidates whose n-gram score is further (ln) below the first one's are not rescored: the
 /// neural score hardly ever makes up for more.
 pub const MAX_LOSS: f64 = 8.0;
+/// What a candidate loses (ln) for each 嗎／嘛／麼 of the first one it has another of these for:
+/// they sound the same and stand in the same places, and the neural score is wrong as often as
+/// right where it prefers another by little (docs/NBEST_PLAN.md, 7).
+const PARTICLE_PENALTY: f64 = 1.5;
 const CACHE_MAX: usize = 4096;
 
 pub struct Rerank {
@@ -136,6 +140,15 @@ fn edits_from_first(cands: &[Candidate]) -> Vec<Vec<Edit>> {
         .collect()
 }
 
+/// How many 嗎／嘛／麼 of `top` are another of the three in `text`.
+fn particle_swaps(top: &str, text: &str) -> usize {
+    let particle = |c: char| matches!(c, '嗎' | '嘛' | '麼');
+    if top.chars().count() != text.chars().count() {
+        return 0;
+    }
+    top.chars().zip(text.chars()).filter(|&(a, b)| a != b && particle(a) && particle(b)).count()
+}
+
 /// The `n` candidates to rescore, best first: the first one, then in search order those that bring
 /// an edit not seen yet (the n-best list is mostly the same few edits combined in every way),
 /// then the best of the others if there is room.
@@ -188,7 +201,9 @@ impl Rerank {
         if cands.len() < 2 || limit < 2 {
             return;
         }
-        let total = |c: &Candidate, lp: f64| c.score + self.weight * lp;
+        // N-gram scores as they count against the neural ones.
+        let base: Vec<f64> =
+            cands.iter().map(|c| c.score - PARTICLE_PENALTY * particle_swaps(&cands[0].text, &c.text) as f64).collect();
         let mut lp: Vec<Option<f64>> = vec![None; cands.len()];
         let least = cands[0].score - MAX_LOSS;
         let pool = cands.iter().take(self.search_size(limit)).take_while(|c| c.score >= least).count();
@@ -197,14 +212,14 @@ impl Rerank {
         if !self.score_into(prefix, cands, &first, self.max_steps, &mut lp) {
             return;
         }
-        let more = self.pick_refine(cands, &edits, &first, &lp);
+        let more = self.pick_refine(&base, &edits, &first, &lp);
         if !more.is_empty() {
             self.score_into(prefix, cands, &more, self.max_steps / 4, &mut lp);
         }
         // The rescored ones by total (stable), then the others in search order.
         let mut order: Vec<usize> = (0..cands.len()).collect();
         order.sort_by(|&a, &b| match (lp[a], lp[b]) {
-            (Some(x), Some(y)) => total(&cands[b], y).total_cmp(&total(&cands[a], x)),
+            (Some(x), Some(y)) => (base[b] + self.weight * y).total_cmp(&(base[a] + self.weight * x)),
             (x, y) => y.is_some().cmp(&x.is_some()),
         });
         let sorted: Vec<Candidate> = order.iter().map(|&i| cands[i].clone()).collect();
@@ -250,7 +265,7 @@ impl Rerank {
     /// The second round: what each edit did to the neural score in the first one gives an estimate
     /// for the candidates not rescored yet (most of them combine edits already seen). The up to
     /// `refine` best estimates that could still win.
-    fn pick_refine(&self, cands: &[Candidate], edits: &[Vec<Edit>], first: &[usize], lp: &[Option<f64>]) -> Vec<usize> {
+    fn pick_refine(&self, scores: &[f64], edits: &[Vec<Edit>], first: &[usize], lp: &[Option<f64>]) -> Vec<usize> {
         let Some(base) = lp[0].filter(|_| self.refine > 0) else { return Vec::new() };
         let mut gain: HashMap<&Edit, f64> = HashMap::new();
         for &i in first {
@@ -262,12 +277,12 @@ impl Rerank {
                 gain.insert(e, each);
             }
         }
-        let best = first.iter().filter_map(|&i| lp[i].map(|v| cands[i].score + self.weight * v)).fold(f64::MIN, f64::max);
+        let best = first.iter().filter_map(|&i| lp[i].map(|v| scores[i] + self.weight * v)).fold(f64::MIN, f64::max);
         let mut est: Vec<(f64, usize)> = (0..edits.len())
             .filter(|&i| lp[i].is_none())
             .filter_map(|i| {
                 let g: f64 = edits[i].iter().map(|e| gain.get(e).copied()).sum::<Option<f64>>()?;
-                Some((cands[i].score + self.weight * (base + g), i))
+                Some((scores[i] + self.weight * (base + g), i))
             })
             .filter(|&(t, _)| t > best - REFINE_MARGIN)
             .collect();
@@ -450,6 +465,24 @@ mod tests {
         assert_eq!(c[0].text, "乙的丁己", "not rescored in the first round, estimated best");
         assert!(!asked.lock().unwrap().contains(&"他的丁己".to_string()), "cannot win: not rescored");
         assert_eq!(c.len(), 6);
+    }
+
+    #[test]
+    fn question_particles_change_only_for_a_clear_gain() {
+        assert_eq!(particle_swaps("你要喝嗎這樣嘛", "你要喝嘛這樣麼"), 2);
+        assert_eq!(particle_swaps("你要嗎", "你要媽"), 0);
+        assert_eq!(particle_swaps("他好嗎", "他好的嘛"), 0);
+        // The neural score speaks for the second one by 4 (0.4 × 10) in each case.
+        let first = |list: &[(&str, f64)]| {
+            let mut c = cands(list);
+            Rerank::new(Box::new(Likes("嘛乙", Default::default()))).reorder(&mut c);
+            c[0].text.clone()
+        };
+        assert_eq!(first(&[("喝嗎", 0.0), ("喝嘛", -3.0)]), "喝嗎", "by 1.0");
+        assert_eq!(first(&[("喝嗎", 0.0), ("喝嘛", -2.0)]), "喝嘛", "by 2.0");
+        assert_eq!(first(&[("喝甲", 0.0), ("喝乙", -3.0)]), "喝乙", "any other character by 1.0");
+        // Together with another edit the particle still has to be worth it on its own.
+        assert_eq!(first(&[("甲喝嗎", 0.0), ("乙喝嗎", -1.0), ("乙喝嘛", -4.0)]), "乙喝嗎");
     }
 
     #[test]
