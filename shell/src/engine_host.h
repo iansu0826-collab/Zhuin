@@ -21,6 +21,9 @@ class EngineHost {
 
   bool Ensure();          // session (and, the first time in the process, the engine) on first use
   static void Preload();  // starts loading the engine in the background, so the first key is quick
+  // Once per logon session: reads the engine's files into the system's file cache in the
+  // background, so that the first load after a restart does not wait for the disk.
+  static void WarmFileCache();
   // After an upgrade: opens the new version's engine in the background, and switches the
   // process to it when nothing is being composed (call at a focus change). See engine_host.cpp.
   static void CheckUpgrade();

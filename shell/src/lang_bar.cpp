@@ -1,5 +1,6 @@
 #include "lang_bar.h"
 #include "candidate_window.h"
+#include "trace.h"
 #include <olectl.h>  // CONNECT_E_*
 #include <algorithm>
 #include <cmath>
@@ -156,6 +157,26 @@ HICON MakeIcon(const wchar_t* ch, bool chinese, bool fullWidth, bool simplified)
 
 BSTR Bstr(const wchar_t* s) { return SysAllocString(s); }
 
+// Where to open the menu for a click at `pt` (physical pixels). A program that is not per-monitor
+// DPI aware has scaled coordinates: there the cursor position, which Windows gives in the same
+// ones. Kept inside the work area, so the taskbar covers none of the menu.
+POINT MenuPoint(POINT pt) {
+  using GetContext = HANDLE(WINAPI*)();
+  using GetAwareness = int(WINAPI*)(HANDLE);
+  HMODULE user = GetModuleHandleW(L"user32.dll");  // Windows 10 1607 and later
+  auto context = user ? reinterpret_cast<GetContext>(reinterpret_cast<void*>(GetProcAddress(user, "GetThreadDpiAwarenessContext"))) : nullptr;
+  auto awareness = user ? reinterpret_cast<GetAwareness>(reinterpret_cast<void*>(GetProcAddress(user, "GetAwarenessFromDpiAwarenessContext"))) : nullptr;
+  POINT cursor;
+  if (context && awareness && awareness(context()) < 2 && GetCursorPos(&cursor)) pt = cursor;  // 2: per monitor
+  MONITORINFO mi = {};
+  mi.cbSize = sizeof(mi);
+  if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi)) {
+    pt.x = std::clamp(pt.x, mi.rcWork.left, std::max(mi.rcWork.left, mi.rcWork.right));
+    pt.y = std::clamp(pt.y, mi.rcWork.top, std::max(mi.rcWork.top, mi.rcWork.bottom));
+  }
+  return pt;
+}
+
 }  // namespace
 
 LangBarButton::LangBarButton(ModeController* owner) : owner_(owner) { InterlockedIncrement(&g_dllRefCount); }
@@ -180,7 +201,10 @@ HWND LangBarButton::EnsureMenuOwner() {
   return menuOwner_;
 }
 
-void LangBarButton::Detach() { owner_ = nullptr; }
+void LangBarButton::Detach() {
+  owner_ = nullptr;
+  if (menuOpen_) EndMenu();  // its entries have nothing to act on any more
+}
 
 void LangBarButton::Update() {
   if (sink_) sink_->OnUpdate(TF_LBI_ICON | TF_LBI_TEXT | TF_LBI_TOOLTIP);
@@ -243,6 +267,7 @@ STDMETHODIMP LangBarButton::GetIcon(HICON* phIcon) {
 }
 
 STDMETHODIMP LangBarButton::OnClick(TfLBIClick click, POINT pt, const RECT*) {
+  Trace(L"tray click=%d at %ld,%ld owner=%d", static_cast<int>(click), pt.x, pt.y, owner_ ? 1 : 0);
   if (!owner_) return S_OK;
   if (click == TF_LBI_CLK_LEFT) {
     owner_->ToggleChinese();
@@ -253,7 +278,7 @@ STDMETHODIMP LangBarButton::OnClick(TfLBIClick click, POINT pt, const RECT*) {
 }
 
 void LangBarButton::ShowContextMenu(POINT pt) {
-  if (!owner_) return;
+  if (!owner_ || menuOpen_) return;
   HMENU menu = CreatePopupMenu();
   if (!menu) return;
   for (const Entry& m : Entries(owner_)) {
@@ -263,17 +288,36 @@ void LangBarButton::ShowContextMenu(POINT pt) {
     }
     AppendMenuW(menu, MF_STRING | (m.checked ? MF_CHECKED : 0), m.id, m.text.c_str());
   }
-  HWND owner = EnsureMenuOwner();
-  if (!owner) {
-    DestroyMenu(menu);
-    return;
+  pt = MenuPoint(pt);
+  // The menu runs a message loop: the text service may be deactivated (Detach) and drop its
+  // reference meanwhile, so keep this object and its window until the menu has closed.
+  AddRef();
+  menuOpen_ = true;
+  // Owned by the window being typed in, as other input methods do: the program keeps the focus,
+  // and the menu is not behind Start search. Without one (or if the menu fails there), by a hidden
+  // window of our own, which must be in the foreground or the menu stays when the user clicks elsewhere.
+  UINT cmd = 0;
+  HWND focus = GetFocus();
+  if (focus && GetWindowThreadProcessId(focus, nullptr) != GetCurrentThreadId()) focus = nullptr;
+  for (const bool own : {false, true}) {
+    HWND owner = own ? EnsureMenuOwner() : focus;
+    if (!owner || !owner_) continue;
+    const BOOL fg = own ? SetForegroundWindow(owner) : TRUE;
+    const double t0 = TraceMs();
+    SetLastError(0);
+    cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x,
+                                             pt.y, owner, nullptr));
+    const DWORD err = GetLastError();
+    const double ms = TraceMs() - t0;
+    Trace(L"tray menu own=%d foreground=%d cmd=%u error=%lu open=%.0f ms at %ld,%ld", own ? 1 : 0, fg ? 1 : 0, cmd, err, ms,
+          pt.x, pt.y);
+    if (own) PostMessageW(owner, WM_NULL, 0, 0);
+    if (cmd || !err || ms > 100) break;  // chosen, or closed by the user: it was shown
   }
-  SetForegroundWindow(owner);  // so the menu closes when the user clicks elsewhere
-  UINT cmd = static_cast<UINT>(TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
-                                                pt.x, pt.y, owner, nullptr));
-  PostMessageW(owner, WM_NULL, 0, 0);
+  menuOpen_ = false;
   DestroyMenu(menu);
-  if (cmd) OnMenuSelect(cmd);
+  if (cmd) OnMenuSelect(cmd);  // does nothing after Detach
+  Release();
 }
 
 STDMETHODIMP LangBarButton::InitMenu(ITfMenu* menu) {

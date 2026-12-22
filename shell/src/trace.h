@@ -43,6 +43,14 @@ inline bool TraceAllowedInProcess() {
   return allowed;
 }
 
+// Milliseconds with a fraction, for durations in the log (GetTickCount steps by about 16 ms).
+inline double TraceMs() {
+  LARGE_INTEGER now, freq;
+  QueryPerformanceCounter(&now);
+  QueryPerformanceFrequency(&freq);
+  return 1000.0 * static_cast<double>(now.QuadPart) / static_cast<double>(freq.QuadPart);
+}
+
 inline void Trace(const wchar_t* fmt, ...) {
   if (!TraceOn().load(std::memory_order_relaxed) || !TraceAllowedInProcess()) return;
   wchar_t msg[600];

@@ -60,4 +60,5 @@ class LangBarButton : public ITfLangBarItemButton, public ITfSource {
   ModeController* owner_;
   ITfLangBarItemSink* sink_ = nullptr;
   HWND menuOwner_ = nullptr;
+  bool menuOpen_ = false;
 };
