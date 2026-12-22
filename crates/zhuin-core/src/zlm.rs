@@ -28,6 +28,217 @@ use memmap2::Mmap;
 
 use crate::rerank::Rescore;
 
+/// Time and step counters for profiling (`--features zlm-profile`); compiled out otherwise.
+#[cfg(feature = "zlm-profile")]
+pub mod prof {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    /// calls, candidates, prefill steps, candidate steps, lm_head rows, total ns, prefill ns,
+    /// candidate-step ns, lm_head ns, attention ns, batched depth levels, matrix-product ns
+    pub static C: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+    pub const NAMES: [&str; 12] = [
+        "calls", "cands", "prefill_steps", "cand_steps", "lm_heads", "total_ns", "prefill_ns", "cand_ns", "lm_head_ns", "attn_ns",
+        "levels", "matmul_ns",
+    ];
+    pub fn add(i: usize, v: u64) {
+        C[i].fetch_add(v, Relaxed);
+    }
+    pub fn take() -> [u64; 12] {
+        std::array::from_fn(|i| C[i].swap(0, Relaxed))
+    }
+}
+macro_rules! prof_time {
+    ($i:expr, $e:expr) => {{
+        #[cfg(feature = "zlm-profile")]
+        let t0 = std::time::Instant::now();
+        let r = $e;
+        #[cfg(feature = "zlm-profile")]
+        prof::add($i, t0.elapsed().as_nanos() as u64);
+        r
+    }};
+}
+macro_rules! prof_add {
+    ($i:expr, $v:expr) => {
+        #[cfg(feature = "zlm-profile")]
+        prof::add($i, $v as u64);
+    };
+}
+
+/// Small fixed thread pool for splitting one matrix-vector product's rows across cores.
+///
+/// Every row is computed by the same kernel with the same quantized input whichever thread runs
+/// it, so results are bit-identical to the single-threaded path. Workers spin briefly between
+/// jobs (a keystroke issues hundreds back to back) and then sleep on a condition variable, so an
+/// idle input method costs no CPU. The pool is joined when the scorer is dropped.
+#[cfg(not(target_arch = "wasm32"))]
+mod pool {
+    use std::cell::UnsafeCell;
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::{Duration, Instant};
+
+    type Job = *const (dyn Fn(usize) + Sync + 'static);
+
+    struct Shared {
+        gen: AtomicU64,
+        done: AtomicUsize,
+        stop: AtomicBool,
+        sleepers: AtomicUsize,
+        job: UnsafeCell<Option<Job>>,
+        lock: Mutex<()>,
+        cv: Condvar,
+    }
+    // SAFETY: `job` is written only by the dispatcher before `gen` is bumped (SeqCst) and read by
+    // workers only after they observe the new `gen`; the dispatcher waits for every worker to
+    // finish before writing it again.
+    unsafe impl Sync for Shared {}
+    unsafe impl Send for Shared {}
+
+    /// How long an idle worker spins before sleeping.
+    const SPIN: Duration = Duration::from_micros(300);
+
+    pub struct Pool {
+        shared: Arc<Shared>,
+        workers: Vec<JoinHandle<()>>,
+        dispatch: Mutex<()>,
+    }
+
+    impl Pool {
+        /// `threads` counts the calling thread; `None` when fewer than 2 or threads cannot start.
+        pub fn new(threads: usize) -> Option<Pool> {
+            if threads < 2 {
+                return None;
+            }
+            let shared = Arc::new(Shared {
+                gen: AtomicU64::new(0),
+                done: AtomicUsize::new(0),
+                stop: AtomicBool::new(false),
+                sleepers: AtomicUsize::new(0),
+                job: UnsafeCell::new(None),
+                lock: Mutex::new(()),
+                cv: Condvar::new(),
+            });
+            let mut pool = Pool { shared: shared.clone(), workers: Vec::new(), dispatch: Mutex::new(()) };
+            for idx in 1..threads {
+                let sh = shared.clone();
+                let h = std::thread::Builder::new()
+                    .name(format!("zhuin-zlm-{idx}"))
+                    .stack_size(64 * 1024)
+                    .spawn(move || worker(sh, idx));
+                match h {
+                    Ok(h) => pool.workers.push(h),
+                    Err(_) => return None, // `pool` drops here and joins the started workers
+                }
+            }
+            Some(pool)
+        }
+
+        /// Number of tasks a job is split into (workers + the calling thread).
+        pub fn threads(&self) -> usize {
+            self.workers.len() + 1
+        }
+
+        /// Runs `f(0..threads())` with `f(0)` on the calling thread; returns when all are done.
+        pub fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+            let _guard = self.dispatch.lock().unwrap_or_else(|e| e.into_inner());
+            let sh = &*self.shared;
+            // SAFETY: lifetime erased only for the duration of this call, which waits below until
+            // every worker has finished calling it.
+            let job: Job = unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), Job>(f) };
+            unsafe { *sh.job.get() = Some(job) };
+            sh.done.store(0, SeqCst);
+            sh.gen.fetch_add(1, SeqCst);
+            if sh.sleepers.load(SeqCst) > 0 {
+                let _l = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
+                sh.cv.notify_all();
+            }
+            f(0);
+            let n = self.workers.len();
+            while sh.done.load(Acquire) < n {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    fn worker(sh: Arc<Shared>, idx: usize) {
+        let mut seen = 0u64;
+        loop {
+            let start = Instant::now();
+            let mut spins = 0u32;
+            loop {
+                if sh.stop.load(Acquire) {
+                    return;
+                }
+                let g = sh.gen.load(Acquire);
+                if g != seen {
+                    seen = g;
+                    break;
+                }
+                spins = spins.wrapping_add(1);
+                if !spins.is_multiple_of(64) || start.elapsed() < SPIN {
+                    std::hint::spin_loop();
+                    continue;
+                }
+                let mut l = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
+                sh.sleepers.fetch_add(1, SeqCst);
+                while sh.gen.load(SeqCst) == seen && !sh.stop.load(SeqCst) {
+                    l = sh.cv.wait(l).unwrap_or_else(|e| e.into_inner());
+                }
+                sh.sleepers.fetch_sub(1, SeqCst);
+                drop(l);
+                spins = 0;
+            }
+            // SAFETY: see `Shared`.
+            if let Some(job) = unsafe { *sh.job.get() } {
+                let f = unsafe { &*job };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(idx)));
+            }
+            sh.done.fetch_add(1, Release);
+        }
+    }
+
+    impl Drop for Pool {
+        fn drop(&mut self) {
+            self.shared.stop.store(true, SeqCst);
+            {
+                let _l = self.shared.lock.lock().unwrap_or_else(|e| e.into_inner());
+                self.shared.cv.notify_all();
+            }
+            for h in self.workers.drain(..) {
+                let _ = h.join();
+            }
+        }
+    }
+}
+
+/// Raw output pointer handed to pool tasks, each of which writes a disjoint row range.
+#[derive(Clone, Copy)]
+struct OutPtr(*mut f32);
+unsafe impl Send for OutPtr {}
+unsafe impl Sync for OutPtr {}
+impl OutPtr {
+    #[inline]
+    fn ptr(self) -> *mut f32 {
+        self.0
+    }
+}
+
+/// Threads for the scorer: `ZHUIN_ZLM_THREADS` if set, otherwise half the logical processors
+/// (about the physical cores), at most 4: on an 8-core Ryzen 3700X, 8 threads were no faster
+/// than 4 (its L3 is split between two 4-core halves).
+#[cfg(not(target_arch = "wasm32"))]
+fn zlm_threads() -> usize {
+    if let Some(n) = std::env::var("ZHUIN_ZLM_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 64);
+    }
+    let lp = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    (lp / 2).clamp(1, 4)
+}
+
+/// Matrix-vector products smaller than this many multiply-adds stay on one thread.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+const PAR_MIN_MACS: usize = 96 * 1024;
+
 enum ZlmData {
     Owned(Vec<u8>),
     #[cfg(not(target_arch = "wasm32"))]
@@ -134,6 +345,28 @@ struct Scratch {
     // Quantized activation scratch for AVX2 i8×i8 matvec.
     xq_abs: Vec<u8>,
     xq_sign: Vec<i8>,
+    /// Batched scoring: K, V (`[slot * n_layer * d_model]`) and final normalized hidden state
+    /// (`[slot * d_model]`) of candidate-tree nodes that are not on the cached path.
+    bk: Vec<f32>,
+    bv: Vec<f32>,
+    bh: Vec<f32>,
+    /// Per slot: logits `[slot * vocab]` and log-sum-exp, valid where `blm` is true.
+    blog: Vec<f32>,
+    blse: Vec<f64>,
+    blm: Vec<bool>,
+    free_slots: Vec<usize>,
+    n_slots: usize,
+    /// The previous call's candidate tree (internal nodes only, root first), all of whose nodes
+    /// hold their K, V and hidden state in a slot. Valid for the stem `[BOS, prefix...]` in
+    /// `tree_key`, so a later call with the same stem reuses every node it shares.
+    tree: Vec<TreeNode>,
+    tree_key: Vec<u16>,
+}
+
+struct TreeNode {
+    tok: u16,
+    slot: usize,
+    children: Vec<usize>,
 }
 
 impl Scratch {
@@ -160,6 +393,16 @@ impl Scratch {
             logits: vec![0.0; cfg.vocab_size],
             xq_abs: vec![0; max_in],
             xq_sign: vec![0; max_in],
+            bk: Vec::new(),
+            bv: Vec::new(),
+            bh: Vec::new(),
+            blog: Vec::new(),
+            blse: Vec::new(),
+            blm: Vec::new(),
+            free_slots: Vec::new(),
+            n_slots: 0,
+            tree: Vec::new(),
+            tree_key: Vec::new(),
         }
     }
 
@@ -177,6 +420,34 @@ impl Scratch {
     fn clear_cache(&mut self) {
         self.cached_ids.clear();
         self.cached_step_lp.clear();
+        self.clear_tree();
+    }
+
+    fn clear_tree(&mut self) {
+        for i in 0..self.tree.len() {
+            let sl = self.tree[i].slot;
+            self.free_slots.push(sl);
+        }
+        self.tree.clear();
+        self.tree_key.clear();
+    }
+
+    /// A free batch slot, growing the slot buffers when none is left.
+    fn alloc_slot(&mut self, cfg: &ZlmConfig) -> usize {
+        if let Some(sl) = self.free_slots.pop() {
+            self.blm[sl] = false;
+            return sl;
+        }
+        let sl = self.n_slots;
+        self.n_slots += 1;
+        let (d, ls) = (cfg.d_model, cfg.n_layer * cfg.d_model);
+        self.bk.resize(self.n_slots * ls, 0.0);
+        self.bv.resize(self.n_slots * ls, 0.0);
+        self.bh.resize(self.n_slots * d, 0.0);
+        self.blog.resize(self.n_slots * cfg.vocab_size, 0.0);
+        self.blse.push(0.0);
+        self.blm.push(false);
+        sl
     }
 }
 
@@ -195,6 +466,9 @@ pub struct ZlmScorer {
     /// Use fast AVX2 `int8 × int8` dynamic activation quantization when available.
     pub fast_int8: bool,
     scratch: Mutex<Scratch>,
+    /// Worker threads for large matrix-vector products, started on first use.
+    #[cfg(not(target_arch = "wasm32"))]
+    pool: std::sync::OnceLock<Option<pool::Pool>>,
 }
 
 const ZLM_MAX_VOCAB: usize = 65535;
@@ -422,6 +696,8 @@ impl ZlmScorer {
             id_to_char,
             fast_int8,
             scratch,
+            #[cfg(not(target_arch = "wasm32"))]
+            pool: std::sync::OnceLock::new(),
         })
     }
 
@@ -555,7 +831,22 @@ impl ZlmScorer {
         let bodies: Vec<Vec<u16>> = texts.iter().map(|t| self.encode_body(t, body_cap)).collect();
         let slices: Vec<&[u16]> = bodies.iter().map(Vec::as_slice).collect();
         let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        self.score_batch_with_prefix_locked(prefix_slice, &slices, &mut s)
+        prof_add!(0, 1);
+        prof_add!(1, slices.len());
+        prof_time!(5, self.score_batch_with_prefix_locked(prefix_slice, &slices, &mut s))
+    }
+
+    /// [`Self::score_texts_with_prefix`] through the depth-first scorer (tests only).
+    #[cfg(test)]
+    fn score_texts_with_prefix_dfs(&self, prefix: &str, texts: &[&str]) -> Vec<f64> {
+        let prefix_all = self.encode_prefix(prefix);
+        let cap = self.stable_prefix_cap();
+        let prefix_slice = if prefix_all.len() > cap { &prefix_all[prefix_all.len() - cap..] } else { &prefix_all[..] };
+        let body_cap = self.cfg.max_seq_len.saturating_sub(1 + prefix_slice.len());
+        let bodies: Vec<Vec<u16>> = texts.iter().map(|t| self.encode_body(t, body_cap)).collect();
+        let slices: Vec<&[u16]> = bodies.iter().map(Vec::as_slice).collect();
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        self.score_batch_dfs_locked(prefix_slice, &slices, &mut s)
     }
 
     /// Predict the top-`top_k` most likely next Han characters `(char, log_prob)` directly after
@@ -584,7 +875,7 @@ impl ZlmScorer {
         let d = self.cfg.d_model;
         let h_off = pos * d;
         s.xn.copy_from_slice(&s.norm_h[h_off..h_off + d]);
-        self.qlinear(&self.tok_emb, &s.xn, &mut s.logits, &mut s.xq_abs, &mut s.xq_sign);
+        self.qlinear_multi(&mut [(&self.tok_emb, &mut s.logits[..])], &s.xn, &mut s.xq_abs, &mut s.xq_sign);
 
         let mut max_v = f32::NEG_INFINITY;
         for &v in &s.logits {
@@ -627,7 +918,8 @@ impl ZlmScorer {
                 s.cached_ids.truncate(pos);
                 s.cached_step_lp.truncate(pos.saturating_sub(1));
                 debug_assert_eq!(s.cached_ids.len(), pos);
-                self.forward_step(tok, pos, s);
+                prof_add!(2, 1);
+                prof_time!(6, self.forward_step(tok, pos, s));
                 s.cached_ids.push(tok);
                 if pos > 0 {
                     // Sentinel: `lm_head` was intentionally skipped for this prefix position.
@@ -642,7 +934,10 @@ impl ZlmScorer {
         self.score_batch_with_prefix_locked(&[], &bodies, s)
     }
 
-    fn score_batch_with_prefix_locked(&self, prefix: &[u16], bodies: &[&[u16]], s: &mut Scratch) -> Vec<f64> {
+    /// The original one-node-at-a-time depth-first scorer, kept to check that the batched scorer
+    /// gives bit-identical scores and cache states.
+    #[cfg(test)]
+    fn score_batch_dfs_locked(&self, prefix: &[u16], bodies: &[&[u16]], s: &mut Scratch) -> Vec<f64> {
         let mut out = vec![0.0f64; bodies.len()];
         let max_body = bodies.iter().map(|q| q.len()).max().unwrap_or(0);
         if max_body == 0 {
@@ -703,7 +998,8 @@ impl ZlmScorer {
                 s.cached_ids.truncate(pos);
                 s.cached_step_lp.truncate(pos.saturating_sub(1));
                 debug_assert_eq!(s.cached_ids.len(), pos);
-                model.forward_step(tok, pos, s);
+                prof_add!(3, 1);
+                prof_time!(7, model.forward_step(tok, pos, s));
                 s.cached_ids.push(tok);
                 if pos > 0 {
                     s.cached_step_lp.push(incoming_lp);
@@ -730,20 +1026,23 @@ impl ZlmScorer {
             let h_off = pos * d;
             // Copy `norm_h[pos]` to `s.xn` so `qlinear` has a clean immutable slice.
             s.xn.copy_from_slice(&s.norm_h[h_off..h_off + d]);
-            model.qlinear(&model.tok_emb, &s.xn, &mut s.logits, &mut s.xq_abs, &mut s.xq_sign);
+            prof_add!(4, 1);
+            let lse = prof_time!(8, {
+                model.qlinear_multi(&mut [(&model.tok_emb, &mut s.logits[..])], &s.xn, &mut s.xq_abs, &mut s.xq_sign);
 
-            // Log-sum-exp over vocab
-            let mut max_v = f32::NEG_INFINITY;
-            for &v in &s.logits {
-                if v > max_v {
-                    max_v = v;
+                // Log-sum-exp over vocab
+                let mut max_v = f32::NEG_INFINITY;
+                for &v in &s.logits {
+                    if v > max_v {
+                        max_v = v;
+                    }
                 }
-            }
-            let mut sum_exp = 0.0f64;
-            for &v in &s.logits {
-                sum_exp += ((v - max_v) as f64).exp();
-            }
-            let lse = max_v as f64 + sum_exp.ln();
+                let mut sum_exp = 0.0f64;
+                for &v in &s.logits {
+                    sum_exp += ((v - max_v) as f64).exp();
+                }
+                max_v as f64 + sum_exp.ln()
+            });
 
             // Collect (tok, child, step_lp) before recursing (so `s.logits` can be reused by children).
             let cached_next = s.cached_ids.get(pos + 1).copied();
@@ -777,6 +1076,530 @@ impl ZlmScorer {
         out
     }
 
+    /// Scores every candidate body after `prefix`, computing the candidate prefix tree one depth
+    /// at a time: all nodes at a depth go through each weight matrix together, so the weights are
+    /// read once per depth instead of once per node. Each node's arithmetic is exactly that of
+    /// [`Self::forward_step`] (same per-vector quantization, row kernel, attention order and
+    /// log-sum-exp order), so scores are bit-identical to the depth-first scorer. Afterwards the
+    /// path of the first candidate is left in the cross-call cache.
+    fn score_batch_with_prefix_locked(&self, prefix: &[u16], bodies: &[&[u16]], s: &mut Scratch) -> Vec<f64> {
+        let mut out = vec![0.0f64; bodies.len()];
+        let max_body = bodies.iter().map(|q| q.len()).max().unwrap_or(0);
+        if max_body == 0 {
+            return out;
+        }
+        let max_len = 1 + prefix.len() + max_body;
+        s.ensure_cap(max_len, &self.cfg);
+        self.prefill_stem_locked(prefix, false, s);
+
+        // Prefix tree: node 0 is the root (last prefix token, or BOS) at `root_pos`; a parent's
+        // index is always below its children's.
+        let root_pos = prefix.len();
+        let root_tok = if prefix.is_empty() { self.cfg.bos_id } else { prefix[prefix.len() - 1] };
+        let mut tok = vec![root_tok];
+        let mut parent = vec![usize::MAX];
+        let mut depth = vec![0usize];
+        let mut children: Vec<Vec<usize>> = vec![Vec::new()];
+        let mut ends: Vec<Vec<usize>> = vec![Vec::new()];
+        for (si, body) in bodies.iter().enumerate() {
+            if body.is_empty() {
+                continue;
+            }
+            let mut cur = 0usize;
+            for &t in *body {
+                if let Some(&c) = children[cur].iter().find(|&&c| tok[c] == t) {
+                    cur = c;
+                } else {
+                    let c = tok.len();
+                    tok.push(t);
+                    parent.push(cur);
+                    depth.push(depth[cur] + 1);
+                    children.push(Vec::new());
+                    ends.push(Vec::new());
+                    children[cur].push(c);
+                    cur = c;
+                }
+            }
+            ends[cur].push(si);
+        }
+        let n = tok.len();
+        let d = self.cfg.d_model;
+        let layer_stride = self.cfg.n_layer * d;
+
+        // Nodes on the cached single path (`s.cached_ids`), whose K/V sit in `s.kv_*`.
+        let mut on_cache = vec![false; n];
+        {
+            let mut u = 0usize;
+            loop {
+                let pos = root_pos + depth[u];
+                if !(pos < s.cached_ids.len() && s.cached_ids[pos] == tok[u]) {
+                    break;
+                }
+                on_cache[u] = true;
+                match children[u].iter().find(|&&c| pos + 1 < s.cached_ids.len() && s.cached_ids[pos + 1] == tok[c]) {
+                    Some(&c) => u = c,
+                    None => break,
+                }
+            }
+        }
+
+        // Nodes of the previous call's tree (same stem) this tree shares.
+        let same_stem = s.tree_key.len() == root_pos + 1
+            && s.tree_key[0] == self.cfg.bos_id
+            && s.tree_key[1..] == *prefix;
+        if !same_stem {
+            s.clear_tree();
+            s.tree_key.push(self.cfg.bos_id);
+            s.tree_key.extend_from_slice(prefix);
+        }
+        let mut old = vec![usize::MAX; n];
+        if !s.tree.is_empty() && s.tree[0].tok == root_tok {
+            old[0] = 0;
+            for u in 1..n {
+                let o = old[parent[u]];
+                if o != usize::MAX {
+                    if let Some(&c) = s.tree[o].children.iter().find(|&&c| s.tree[c].tok == tok[u]) {
+                        old[u] = c;
+                    }
+                }
+            }
+        }
+
+        // Every internal node gets a slot holding its K, V, hidden state (and logits once known):
+        // the previous tree's slot, a copy of the cached path, or a fresh Transformer step.
+        let mut slot = vec![usize::MAX; n];
+        let mut fwd_needed = vec![false; n];
+        let mut reused = vec![false; s.tree.len()];
+        for u in 0..n {
+            if children[u].is_empty() {
+                continue;
+            }
+            if old[u] != usize::MAX {
+                slot[u] = s.tree[old[u]].slot;
+                reused[old[u]] = true;
+                continue;
+            }
+            let sl = s.alloc_slot(&self.cfg);
+            slot[u] = sl;
+            if on_cache[u] {
+                let pos = root_pos + depth[u];
+                let (src, dst) = (pos * layer_stride, sl * layer_stride);
+                s.bk[dst..dst + layer_stride].copy_from_slice(&s.kv_k[src..src + layer_stride]);
+                s.bv[dst..dst + layer_stride].copy_from_slice(&s.kv_v[src..src + layer_stride]);
+                s.bh[sl * d..sl * d + d].copy_from_slice(&s.norm_h[pos * d..pos * d + d]);
+            } else {
+                fwd_needed[u] = true;
+            }
+        }
+
+        let mut acc = vec![0.0f64; n];
+        let mut lp_in = vec![f32::NAN; n];
+        let max_depth = depth.iter().copied().max().unwrap_or(0);
+        let mut by_depth: Vec<Vec<usize>> = vec![Vec::new(); max_depth + 1];
+        for u in 0..n {
+            by_depth[depth[u]].push(u);
+        }
+        let vs = self.cfg.vocab_size;
+        for level in &by_depth {
+            let fwd: Vec<usize> = level.iter().copied().filter(|&u| fwd_needed[u]).collect();
+            if !fwd.is_empty() {
+                prof_add!(10, 1);
+                prof_add!(3, fwd.len());
+                prof_time!(7, self.forward_nodes(&fwd, root_pos, &tok, &parent, &depth, &slot, s));
+            }
+            let mut head: Vec<usize> = Vec::new();
+            let mut ready: Vec<usize> = Vec::new();
+            for &u in level {
+                if children[u].is_empty() {
+                    continue;
+                }
+                let pos = root_pos + depth[u];
+                if on_cache[u] && children[u].len() == 1 {
+                    let c = children[u][0];
+                    if on_cache[c] {
+                        let lp = s.cached_step_lp[pos];
+                        if lp.is_finite() {
+                            lp_in[c] = lp;
+                            acc[c] = acc[u] + lp as f64;
+                            continue;
+                        }
+                    }
+                }
+                if s.blm[slot[u]] {
+                    ready.push(u);
+                } else {
+                    head.push(u);
+                }
+            }
+            if !head.is_empty() {
+                prof_add!(4, head.len());
+                prof_time!(8, self.lm_head_nodes(&head, &slot, s));
+            }
+            for &u in head.iter().chain(&ready) {
+                let sl = slot[u];
+                let (logits, lse) = (&s.blog[sl * vs..(sl + 1) * vs], s.blse[sl]);
+                for &c in &children[u] {
+                    let lp = (logits[tok[c] as usize] as f64 - lse) as f32;
+                    lp_in[c] = lp;
+                    acc[c] = acc[u] + lp as f64;
+                }
+            }
+        }
+        for u in 0..n {
+            for &si in &ends[u] {
+                out[si] = acc[u];
+            }
+        }
+
+        // Backfill step log-probs the cache skipped (prefix positions) now that they are known.
+        for u in 1..n {
+            if on_cache[u] && lp_in[u].is_finite() {
+                let p = root_pos + depth[u] - 1;
+                if !s.cached_step_lp[p].is_finite() {
+                    s.cached_step_lp[p] = lp_in[u];
+                }
+            }
+        }
+
+        // Leave the first candidate's path in the single-path cache (prefill and `next_chars`
+        // read it).
+        let mut path = Vec::new();
+        if let Some(first) = bodies.iter().find(|b| !b.is_empty()) {
+            let mut u = 0usize;
+            path.push(u);
+            for &t in first.iter() {
+                let c = *children[u].iter().find(|&&c| tok[c] == t).expect("path in tree");
+                if children[c].is_empty() {
+                    break;
+                }
+                path.push(c);
+                u = c;
+            }
+        }
+        let mut writing = false;
+        for &u in &path {
+            if on_cache[u] && !writing {
+                continue;
+            }
+            let pos = root_pos + depth[u];
+            if !writing {
+                s.cached_ids.truncate(pos);
+                s.cached_step_lp.truncate(pos.saturating_sub(1));
+                writing = true;
+            }
+            let (src, dst) = (slot[u] * layer_stride, pos * layer_stride);
+            s.kv_k[dst..dst + layer_stride].copy_from_slice(&s.bk[src..src + layer_stride]);
+            s.kv_v[dst..dst + layer_stride].copy_from_slice(&s.bv[src..src + layer_stride]);
+            s.norm_h[pos * d..pos * d + d].copy_from_slice(&s.bh[slot[u] * d..slot[u] * d + d]);
+            s.cached_ids.push(tok[u]);
+            if pos > 0 {
+                s.cached_step_lp.push(lp_in[u]);
+            }
+        }
+
+        // This call's internal nodes become the tree the next call can reuse; free the rest.
+        for (o, &r) in reused.iter().enumerate() {
+            if !r {
+                let sl = s.tree[o].slot;
+                s.free_slots.push(sl);
+            }
+        }
+        let mut idx = vec![usize::MAX; n];
+        let mut tree = Vec::new();
+        for u in 0..n {
+            if slot[u] != usize::MAX {
+                idx[u] = tree.len();
+                tree.push(TreeNode { tok: tok[u], slot: slot[u], children: Vec::new() });
+            }
+        }
+        for u in 1..n {
+            if idx[u] != usize::MAX {
+                let p = idx[parent[u]];
+                tree[p].children.push(idx[u]);
+            }
+        }
+        s.tree = tree;
+        out
+    }
+
+    /// One Transformer step for each node in `nodes` (all at the same depth), writing their K, V
+    /// and final hidden state to their slots. Earlier positions are read from the cache (stem)
+    /// or from ancestors' slots.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_nodes(
+        &self,
+        nodes: &[usize],
+        root_pos: usize,
+        tok: &[u16],
+        parent: &[usize],
+        depth: &[usize],
+        slot: &[usize],
+        s: &mut Scratch,
+    ) {
+        let cfg = &self.cfg;
+        let (d, n_head, hd, dff) = (cfg.d_model, cfg.n_head, cfg.head_dim(), cfg.d_ff);
+        let half = hd / 2;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let layer_stride = cfg.n_layer * d;
+        let b = nodes.len();
+        let data = self.data.as_slice();
+
+        // Where each position's K/V lives: (in a slot?, base offset of that position).
+        let mut srcs: Vec<Vec<(bool, usize)>> = Vec::with_capacity(b);
+        for &u in nodes {
+            let pos = root_pos + depth[u];
+            let mut v: Vec<(bool, usize)> = (0..=pos).map(|t| (false, t * layer_stride)).collect();
+            let mut a = u;
+            loop {
+                v[root_pos + depth[a]] = (true, slot[a] * layer_stride);
+                if a == 0 {
+                    break;
+                }
+                a = parent[a];
+            }
+            srcs.push(v);
+        }
+        let mut x = vec![0.0f32; b * d];
+        let mut xn = vec![0.0f32; b * d];
+        let mut q = vec![0.0f32; b * d];
+        let mut k = vec![0.0f32; b * d];
+        let mut v = vec![0.0f32; b * d];
+        let mut att = vec![0.0f32; b * d];
+        let mut proj = vec![0.0f32; b * d];
+        let mut gate = vec![0.0f32; b * dff];
+        let mut up = vec![0.0f32; b * dff];
+
+        let emb_w = self.tok_emb.weights(data);
+        for (i, &u) in nodes.iter().enumerate() {
+            let t = tok[u] as usize;
+            let row = &emb_w[t * d..(t + 1) * d];
+            let emb_s = self.tok_emb.scales[t];
+            for j in 0..d {
+                x[i * d + j] = row[j] as f32 * emb_s;
+            }
+        }
+
+        for (li, ly) in self.layers.iter().enumerate() {
+            for i in 0..b {
+                rmsnorm(&x[i * d..(i + 1) * d], &ly.rms_attn, cfg.rms_eps, &mut xn[i * d..(i + 1) * d]);
+            }
+            self.qlinear_batch(&mut [(&ly.wq, &mut q[..]), (&ly.wk, &mut k[..]), (&ly.wv, &mut v[..])], &xn, b, s);
+            for (i, &u) in nodes.iter().enumerate() {
+                let pos = root_pos + depth[u];
+                let cos = &self.rope_cos[pos * half..(pos + 1) * half];
+                let sin = &self.rope_sin[pos * half..(pos + 1) * half];
+                apply_rope(&mut q[i * d..(i + 1) * d], n_head, hd, cos, sin);
+                apply_rope(&mut k[i * d..(i + 1) * d], n_head, hd, cos, sin);
+                let off = slot[u] * layer_stride + li * d;
+                s.bk[off..off + d].copy_from_slice(&k[i * d..(i + 1) * d]);
+                s.bv[off..off + d].copy_from_slice(&v[i * d..(i + 1) * d]);
+            }
+
+            // Attention, one (node, head) per task; each task uses its own score buffer.
+            #[cfg(feature = "zlm-profile")]
+            let t_att = std::time::Instant::now();
+            {
+                let tasks = b * n_head;
+                let max_t = srcs.iter().map(|v| v.len()).max().unwrap_or(0);
+                let nthreads = self.par_threads(tasks);
+                let mut scores = vec![0.0f32; nthreads * max_t];
+                let (sc_ptr, att_ptr) = (OutPtr(scores.as_mut_ptr()), OutPtr(att.as_mut_ptr()));
+                let (kv_k, kv_v, bk, bv, qq, srcs) = (&s.kv_k[..], &s.kv_v[..], &s.bk[..], &s.bv[..], &q[..], &srcs);
+                let body = |th: usize, j: usize| {
+                    let (i, h) = (j / n_head, j % n_head);
+                    let h_off = h * hd;
+                    let src = &srcs[i];
+                    // SAFETY: task `th` alone uses `scores[th * max_t..]`; `(i, h)` alone writes its head.
+                    let sc = unsafe { std::slice::from_raw_parts_mut(sc_ptr.ptr().add(th * max_t), max_t) };
+                    let oh = unsafe { std::slice::from_raw_parts_mut(att_ptr.ptr().add(i * d + h_off), hd) };
+                    let qh = &qq[i * d + h_off..i * d + h_off + hd];
+                    let mut max_a = f32::NEG_INFINITY;
+                    for (t, &(br, base)) in src.iter().enumerate() {
+                        let o = base + li * d + h_off;
+                        let kh = if br { &bk[o..o + hd] } else { &kv_k[o..o + hd] };
+                        let dot = dot_f32(qh, kh) * scale;
+                        sc[t] = dot;
+                        if dot > max_a {
+                            max_a = dot;
+                        }
+                    }
+                    let mut sum_a = 0.0f32;
+                    for e in sc[..src.len()].iter_mut() {
+                        *e = (*e - max_a).exp();
+                        sum_a += *e;
+                    }
+                    let inv_sum = 1.0 / sum_a;
+                    oh.fill(0.0);
+                    for (t, &(br, base)) in src.iter().enumerate() {
+                        let w = sc[t] * inv_sum;
+                        let o = base + li * d + h_off;
+                        let vh = if br { &bv[o..o + hd] } else { &kv_v[o..o + hd] };
+                        axpy_f32(oh, vh, w);
+                    }
+                };
+                self.par_for(tasks, nthreads, &body);
+            }
+            #[cfg(feature = "zlm-profile")]
+            prof::add(9, t_att.elapsed().as_nanos() as u64);
+
+            self.qlinear_batch(&mut [(&ly.wo, &mut proj[..])], &att, b, s);
+            for j in 0..b * d {
+                x[j] += proj[j];
+            }
+            for i in 0..b {
+                rmsnorm(&x[i * d..(i + 1) * d], &ly.rms_ffn, cfg.rms_eps, &mut xn[i * d..(i + 1) * d]);
+            }
+            self.qlinear_batch(&mut [(&ly.w_gate, &mut gate[..]), (&ly.w_up, &mut up[..])], &xn, b, s);
+            for j in 0..b * dff {
+                let g = gate[j];
+                gate[j] = (g / (1.0 + (-g).exp())) * up[j];
+            }
+            self.qlinear_batch(&mut [(&ly.w_down, &mut proj[..])], &gate, b, s);
+            for j in 0..b * d {
+                x[j] += proj[j];
+            }
+        }
+        for (i, &u) in nodes.iter().enumerate() {
+            let o = slot[u] * d;
+            rmsnorm(&x[i * d..(i + 1) * d], &self.rms_final, cfg.rms_eps, &mut s.bh[o..o + d]);
+        }
+    }
+
+    /// `lm_head` and log-sum-exp for each node in `nodes`, from and into their slots (log-sum-exp
+    /// summed in the same order as the single-node path).
+    fn lm_head_nodes(&self, nodes: &[usize], slot: &[usize], s: &mut Scratch) {
+        let (d, vs) = (self.cfg.d_model, self.cfg.vocab_size);
+        let b = nodes.len();
+        let mut h = vec![0.0f32; b * d];
+        for (i, &u) in nodes.iter().enumerate() {
+            let sl = slot[u];
+            h[i * d..(i + 1) * d].copy_from_slice(&s.bh[sl * d..sl * d + d]);
+        }
+        let mut logits = vec![0.0f32; b * vs];
+        self.qlinear_batch(&mut [(&self.tok_emb, &mut logits[..])], &h, b, s);
+        let mut lse = vec![0.0f64; b];
+        let lse_ptr = OutPtr(lse.as_mut_ptr() as *mut f32);
+        let lg = &logits;
+        let body = |_th: usize, i: usize| {
+            let row = &lg[i * vs..(i + 1) * vs];
+            let mut max_v = f32::NEG_INFINITY;
+            for &v in row {
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let mut sum_exp = 0.0f64;
+            for &v in row {
+                sum_exp += ((v - max_v) as f64).exp();
+            }
+            // SAFETY: task `i` alone writes `lse[i]`.
+            unsafe { *(lse_ptr.ptr() as *mut f64).add(i) = max_v as f64 + sum_exp.ln() };
+        };
+        self.par_for(b, self.par_threads(b), &body);
+        for (i, &u) in nodes.iter().enumerate() {
+            let sl = slot[u];
+            s.blog[sl * vs..(sl + 1) * vs].copy_from_slice(&logits[i * vs..(i + 1) * vs]);
+            s.blse[sl] = lse[i];
+            s.blm[sl] = true;
+        }
+    }
+
+    /// Threads worth using for `tasks` independent tasks (1 without a pool).
+    fn par_threads(&self, tasks: usize) -> usize {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if tasks >= 2 {
+                if let Some(p) = self.pool.get_or_init(|| pool::Pool::new(zlm_threads())).as_ref() {
+                    return p.threads();
+                }
+            }
+        }
+        let _ = tasks;
+        1
+    }
+
+    /// Runs `f(thread, j)` for `j in 0..tasks`, task `j` on thread `j % threads`. With
+    /// `threads == 1` everything runs here, in order.
+    fn par_for(&self, tasks: usize, threads: usize, f: &(dyn Fn(usize, usize) + Sync)) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if threads > 1 {
+                if let Some(p) = self.pool.get().and_then(|p| p.as_ref()) {
+                    let n = p.threads();
+                    p.run(&|th| {
+                        let mut j = th;
+                        while j < tasks {
+                            f(th, j);
+                            j += n;
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+        let _ = threads;
+        for j in 0..tasks {
+            f(0, j);
+        }
+    }
+
+    /// `out[i] = mat · xs[i]` for `b` input vectors (`xs` is `[b][cols]`, each output `[b][rows]`)
+    /// and each `(mat, out)` pair. Each vector is quantized on its own and every (row, vector)
+    /// uses the single-vector kernel, so results equal [`Self::qlinear`] bit for bit; the rows are
+    /// walked in small blocks so a block of weights is read from memory once for all vectors.
+    fn qlinear_batch(&self, mats: &mut [(&QMat, &mut [f32])], xs: &[f32], b: usize, s: &mut Scratch) {
+        let cols = mats[0].0.cols;
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if self.fast_int8 && cols % 32 == 0 && mats.iter().all(|(m, _)| m.cols == cols) && is_x86_feature_detected!("avx2") {
+                let mut xa = vec![0u8; b * cols];
+                let mut xsg = vec![0i8; b * cols];
+                let mut xscale = vec![0.0f32; b];
+                for i in 0..b {
+                    xscale[i] = quantize_act(&xs[i * cols..(i + 1) * cols], &mut xa[i * cols..(i + 1) * cols], &mut xsg[i * cols..(i + 1) * cols]);
+                }
+                let data = self.data.as_slice();
+                let jobs: Vec<(&[i8], &[f32], usize, OutPtr)> =
+                    mats.iter_mut().map(|(m, o)| (m.weights(data), &m.scales[..], m.rows, OutPtr(o.as_mut_ptr()))).collect();
+                let macs: usize = mats.iter().map(|(m, _)| m.rows * m.cols).sum::<usize>() * b;
+                let threads = if macs >= PAR_MIN_MACS { self.par_threads(2) } else { 1 };
+                let block = ((16 * 1024 / cols).max(4)) & !3;
+                let (xa, xsg, xscale) = (&xa, &xsg, &xscale);
+                let body = |_th: usize, t: usize| {
+                    for &(w, sc, rows, out) in &jobs {
+                        let chunk = (rows.div_ceil(threads) + 3) & !3;
+                        let (r0, r1) = ((t * chunk).min(rows), ((t + 1) * chunk).min(rows));
+                        let mut r = r0;
+                        while r < r1 {
+                            let re = (r + block).min(r1);
+                            for i in 0..b {
+                                // SAFETY: rows `r..re` of output vector `i` belong to this task alone.
+                                let o = unsafe { out.ptr().add(i * rows) };
+                                if xscale[i] == 0.0 {
+                                    for rr in r..re {
+                                        unsafe { *o.add(rr) = 0.0 };
+                                    }
+                                } else {
+                                    unsafe {
+                                        qrows_avx2_i8(w, sc, cols, r, re, &xa[i * cols..], &xsg[i * cols..], xscale[i], o)
+                                    }
+                                }
+                            }
+                            r = re;
+                        }
+                    }
+                };
+                prof_time!(11, self.par_for(threads, threads, &body));
+                return;
+            }
+        }
+        for (m, o) in mats.iter_mut() {
+            for i in 0..b {
+                self.qlinear(m, &xs[i * cols..(i + 1) * cols], &mut o[i * m.rows..(i + 1) * m.rows], &mut s.xq_abs, &mut s.xq_sign);
+            }
+        }
+    }
+
     /// Run one Transformer step for token `tok` at position `pos`, writing KV cache slots
     /// `kv_k[pos]`, `kv_v[pos]` and final normalized hidden state `norm_h[pos]`.
     fn forward_step(&self, tok: u16, pos: usize, s: &mut Scratch) {
@@ -804,9 +1627,12 @@ impl ZlmScorer {
             rmsnorm(&s.x, &ly.rms_attn, self.cfg.rms_eps, &mut s.xn);
 
             // Q, K, V projections
-            self.qlinear(&ly.wq, &s.xn, &mut s.q, &mut s.xq_abs, &mut s.xq_sign);
-            self.qlinear(&ly.wk, &s.xn, &mut s.k, &mut s.xq_abs, &mut s.xq_sign);
-            self.qlinear(&ly.wv, &s.xn, &mut s.v, &mut s.xq_abs, &mut s.xq_sign);
+            self.qlinear_multi(
+                &mut [(&ly.wq, &mut s.q[..]), (&ly.wk, &mut s.k[..]), (&ly.wv, &mut s.v[..])],
+                &s.xn,
+                &mut s.xq_abs,
+                &mut s.xq_sign,
+            );
 
             // Apply RoPE to Q and K
             apply_rope(&mut s.q, n_head, hd, cos, sin);
@@ -818,6 +1644,8 @@ impl ZlmScorer {
             s.kv_v[kv_off..kv_off + d].copy_from_slice(&s.v);
 
             // Multi-head causal self-attention over `0..=pos`
+            #[cfg(feature = "zlm-profile")]
+            let t_att = std::time::Instant::now();
             s.att_out.fill(0.0);
             for h in 0..n_head {
                 let h_off = h * hd;
@@ -848,21 +1676,28 @@ impl ZlmScorer {
                 }
             }
 
+            #[cfg(feature = "zlm-profile")]
+            prof::add(9, t_att.elapsed().as_nanos() as u64);
+
             // Output projection + residual
-            self.qlinear(&ly.wo, &s.att_out, &mut s.proj, &mut s.xq_abs, &mut s.xq_sign);
+            self.qlinear_multi(&mut [(&ly.wo, &mut s.proj[..])], &s.att_out, &mut s.xq_abs, &mut s.xq_sign);
             for i in 0..d {
                 s.x[i] += s.proj[i];
             }
 
             // Pre-FFN RMSNorm + SwiGLU + residual
             rmsnorm(&s.x, &ly.rms_ffn, self.cfg.rms_eps, &mut s.xn);
-            self.qlinear(&ly.w_gate, &s.xn, &mut s.gate, &mut s.xq_abs, &mut s.xq_sign);
-            self.qlinear(&ly.w_up, &s.xn, &mut s.up, &mut s.xq_abs, &mut s.xq_sign);
+            self.qlinear_multi(
+                &mut [(&ly.w_gate, &mut s.gate[..]), (&ly.w_up, &mut s.up[..])],
+                &s.xn,
+                &mut s.xq_abs,
+                &mut s.xq_sign,
+            );
             for i in 0..self.cfg.d_ff {
                 let g = s.gate[i];
                 s.gate[i] = (g / (1.0 + (-g).exp())) * s.up[i];
             }
-            self.qlinear(&ly.w_down, &s.gate, &mut s.proj, &mut s.xq_abs, &mut s.xq_sign);
+            self.qlinear_multi(&mut [(&ly.w_down, &mut s.proj[..])], &s.gate, &mut s.xq_abs, &mut s.xq_sign);
             for i in 0..d {
                 s.x[i] += s.proj[i];
             }
@@ -871,6 +1706,55 @@ impl ZlmScorer {
         // Final RMSNorm -> store in `s.norm_h[pos]`
         let h_off = pos * d;
         rmsnorm(&s.x, &self.rms_final, self.cfg.rms_eps, &mut s.norm_h[h_off..h_off + d]);
+    }
+
+    /// `out = mat · x` for each `(mat, out)` pair, all sharing the input `x`. Large products on the
+    /// AVX2 int8 path are split by rows across the thread pool after quantizing `x` once; every
+    /// row gets exactly the value the single-threaded kernel would give it.
+    fn qlinear_multi(&self, mats: &mut [(&QMat, &mut [f32])], x: &[f32], xq_abs: &mut [u8], xq_sign: &mut [i8]) {
+        #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            let cols = mats[0].0.cols;
+            let macs: usize = mats.iter().map(|(m, _)| m.rows * m.cols).sum();
+            if self.fast_int8
+                && cols % 32 == 0
+                && macs >= PAR_MIN_MACS
+                && mats.iter().all(|(m, _)| m.cols == cols)
+                && is_x86_feature_detected!("avx2")
+            {
+                if let Some(pool) = self.pool.get_or_init(|| pool::Pool::new(zlm_threads())).as_ref() {
+                    let x_scale = quantize_act(&x[..cols], xq_abs, xq_sign);
+                    if x_scale == 0.0 {
+                        for (m, o) in mats.iter_mut() {
+                            o[..m.rows].fill(0.0);
+                        }
+                        return;
+                    }
+                    let data = self.data.as_slice();
+                    let n = pool.threads();
+                    let jobs: Vec<(&[i8], &[f32], usize, OutPtr)> = mats
+                        .iter_mut()
+                        .map(|(m, o)| (m.weights(data), &m.scales[..], m.rows, OutPtr(o.as_mut_ptr())))
+                        .collect();
+                    let (xa, xs) = (&*xq_abs, &*xq_sign);
+                    pool.run(&|t| {
+                        for &(w, sc, rows, out) in &jobs {
+                            let chunk = (rows.div_ceil(n) + 3) & !3;
+                            let r0 = (t * chunk).min(rows);
+                            let r1 = ((t + 1) * chunk).min(rows);
+                            if r0 < r1 {
+                                // SAFETY: AVX2 checked above; tasks write disjoint rows `r0..r1`.
+                                unsafe { qrows_avx2_i8(w, sc, cols, r0, r1, xa, xs, x_scale, out.ptr()) }
+                            }
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+        for (m, o) in mats.iter_mut() {
+            self.qlinear(m, x, o, xq_abs, xq_sign);
+        }
     }
 
     #[inline]
@@ -1054,29 +1938,61 @@ unsafe fn qlinear_avx2_i8(
     xq_abs: &mut [u8],
     xq_sign: &mut [i8],
 ) {
-    #[cfg(target_arch = "x86")]
-    use std::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use std::arch::x86_64::*;
+    let x_scale = quantize_act(&x[..cols], xq_abs, xq_sign);
+    if x_scale == 0.0 {
+        out[..rows].fill(0.0);
+        return;
+    }
+    qrows_avx2_i8(w, scales, cols, 0, rows, xq_abs, xq_sign, x_scale, out.as_mut_ptr());
+}
 
+/// Symmetric per-vector int8 quantization of `x` into `|q|` and `q`; returns the scale, or 0.0
+/// when `x` is all zeros (the product is then all zeros).
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn quantize_act(x: &[f32], xq_abs: &mut [u8], xq_sign: &mut [i8]) -> f32 {
     let mut max_abs = 0.0f32;
-    for &v in &x[..cols] {
+    for &v in x {
         let a = v.abs();
         if a > max_abs {
             max_abs = a;
         }
     }
     if max_abs == 0.0 {
-        out[..rows].fill(0.0);
-        return;
+        return 0.0;
     }
     let x_scale = max_abs / 127.0;
     let inv = 127.0 / max_abs;
-    for i in 0..cols {
-        let q = (x[i] * inv).round().clamp(-127.0, 127.0) as i8;
+    for (i, &v) in x.iter().enumerate() {
+        let q = (v * inv).round().clamp(-127.0, 127.0) as i8;
         xq_sign[i] = q;
         xq_abs[i] = q.unsigned_abs();
     }
+    x_scale
+}
+
+/// Rows `r0..r1` of the AVX2 `int8 × int8` product into `out[r0..r1]` (absolute row indices),
+/// from an input already quantized by [`quantize_act`]. Each row's integer sum is exact, so the
+/// result for a row does not depend on how rows are grouped or split.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn qrows_avx2_i8(
+    w: &[i8],
+    scales: &[f32],
+    cols: usize,
+    r0: usize,
+    r1: usize,
+    xq_abs: &[u8],
+    xq_sign: &[i8],
+    x_scale: f32,
+    out: *mut f32,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let rows = r1;
 
     #[inline(always)]
     unsafe fn hsum256_i32(v: __m256i) -> i32 {
@@ -1092,7 +2008,7 @@ unsafe fn qlinear_avx2_i8(
     let xa_ptr = xq_abs.as_ptr() as *const __m256i;
     let xs_ptr = xq_sign.as_ptr() as *const __m256i;
     let w_ptr = w.as_ptr();
-    let mut r = 0usize;
+    let mut r = r0;
     while r + 4 <= rows {
         let p0 = w_ptr.add(r * cols);
         let p1 = w_ptr.add((r + 1) * cols);
@@ -1119,10 +2035,10 @@ unsafe fn qlinear_avx2_i8(
             a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(xa, w3), ones));
             c += 32;
         }
-        out[r] = hsum256_i32(a0) as f32 * (scales[r] * x_scale);
-        out[r + 1] = hsum256_i32(a1) as f32 * (scales[r + 1] * x_scale);
-        out[r + 2] = hsum256_i32(a2) as f32 * (scales[r + 2] * x_scale);
-        out[r + 3] = hsum256_i32(a3) as f32 * (scales[r + 3] * x_scale);
+        *out.add(r) = hsum256_i32(a0) as f32 * (scales[r] * x_scale);
+        *out.add(r + 1) = hsum256_i32(a1) as f32 * (scales[r + 1] * x_scale);
+        *out.add(r + 2) = hsum256_i32(a2) as f32 * (scales[r + 2] * x_scale);
+        *out.add(r + 3) = hsum256_i32(a3) as f32 * (scales[r + 3] * x_scale);
         r += 4;
     }
     while r < rows {
@@ -1136,7 +2052,7 @@ unsafe fn qlinear_avx2_i8(
             a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(xa, w0), ones));
             c += 32;
         }
-        out[r] = hsum256_i32(a0) as f32 * (scales[r] * x_scale);
+        *out.add(r) = hsum256_i32(a0) as f32 * (scales[r] * x_scale);
         r += 1;
     }
 }
@@ -1326,6 +2242,109 @@ mod tests {
         assert!((top[0].1 - check).abs() < 1e-4, "next_chars lp mismatch: {} vs {check}", top[0].1);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_tree_scorer_is_bit_identical_to_depth_first() {
+        let dir = std::env::temp_dir().join(format!("zhuin_zlm_batch_test_{}", std::process::id()));
+        build_synthetic_zlm(&dir, 64, 3, 128, 4, 384);
+        let calls: &[(&str, &[&str])] = &[
+            ("", &["今天天氣", "今天氣好", "金天添氣", "今天天好", "今"]),
+            ("", &["今天天氣很好", "今天天氣狠好", "今天天氣很號", "今天天好"]),
+            ("台北我們", &["今天", "今天天氣", "金天", ""]),
+            ("台北我們", &["今天天氣很", "今天天氣狠", "今天添"]),
+            ("台北我們", &["今天添好", "今天天氣狠好", "金"]),
+            ("台北我們", &["今天天氣很", "今天添好呀", "今天天氣狠好嗎"]),
+            ("台北我們", &["今天添好呀我", "今天天氣"]),
+            ("台北我們今天", &["天氣", "添氣", "天好", "天氣很好"]),
+            ("台北", &["我們今天", "我們今天天氣", "我門"]),
+            ("台北我們今天天氣很好我們今天天氣很好我們今天天氣很好我們今天天氣很好台北", &["今天天氣", "我們台北"]),
+            ("", &["台北我們", "台北我門", "台北"]),
+            ("今天", &["天氣", "天氣", "天"]),
+        ];
+        for fast in [true, false] {
+            let mut a = ZlmScorer::load_dir(&dir).unwrap();
+            let mut b = ZlmScorer::load_dir(&dir).unwrap();
+            a.fast_int8 = fast;
+            b.fast_int8 = fast;
+            for round in 0..2 {
+                for (prefix, cands) in calls {
+                    let got = a.score_texts_with_prefix(prefix, cands);
+                    let want = if prefix.is_empty() {
+                        b.score_texts_with_prefix_dfs("", cands)
+                    } else {
+                        b.score_texts_with_prefix_dfs(prefix, cands)
+                    };
+                    assert_eq!(got.len(), want.len());
+                    for (x, y) in got.iter().zip(&want) {
+                        assert_eq!(x.to_bits(), y.to_bits(), "fast={fast} round={round} prefix={prefix:?} {cands:?}: {x} vs {y}");
+                    }
+                    // A cold scorer must agree too (the cache never changes a score).
+                    let cold = ZlmScorer::load_dir(&dir).unwrap();
+                    let mut cold = cold;
+                    cold.fast_int8 = fast;
+                    let c = cold.score_texts_with_prefix(prefix, cands);
+                    for (x, y) in got.iter().zip(&c) {
+                        assert_eq!(x.to_bits(), y.to_bits(), "cold differs: fast={fast} prefix={prefix:?} {cands:?}");
+                    }
+                }
+            }
+            // next_chars reads the cache the batched scorer left behind.
+            let na = a.next_chars("台北我們今天", 5);
+            let nb = b.next_chars("台北我們今天", 5);
+            assert_eq!(na.len(), nb.len());
+            for (x, y) in na.iter().zip(&nb) {
+                assert_eq!(x.0, y.0);
+                assert_eq!(x.1.to_bits(), y.1.to_bits());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(target_arch = "x86", target_arch = "x86_64")))]
+    #[test]
+    fn pool_row_split_is_bit_identical_to_one_thread() {
+        if !is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let (rows, cols) = (1411, 512);
+        let w: Vec<i8> = (0..rows * cols).map(|i| ((i * 53 + 7) % 255) as i32 - 127).map(|v| v as i8).collect();
+        let scales: Vec<f32> = (0..rows).map(|r| 0.001 + (r as f32) * 0.00003).collect();
+        let x: Vec<f32> = (0..cols).map(|c| ((c as f32 * 0.31).cos()) * 2.3).collect();
+        let (mut xa, mut xs) = (vec![0u8; cols], vec![0i8; cols]);
+        let mut serial = vec![0.0f32; rows];
+        unsafe { qlinear_avx2_i8(&w, &scales, rows, cols, &x, &mut serial, &mut xa, &mut xs) };
+        for threads in [2, 3, 5, 8] {
+            let pool = pool::Pool::new(threads).expect("pool");
+            let x_scale = quantize_act(&x, &mut xa, &mut xs);
+            for _ in 0..50 {
+                let mut par = vec![f32::NAN; rows];
+                let out = OutPtr(par.as_mut_ptr());
+                let n = pool.threads();
+                let (a, b) = (&xa, &xs);
+                pool.run(&|t| {
+                    let chunk = (rows.div_ceil(n) + 3) & !3;
+                    let (r0, r1) = ((t * chunk).min(rows), ((t + 1) * chunk).min(rows));
+                    if r0 < r1 {
+                        unsafe { qrows_avx2_i8(&w, &scales, cols, r0, r1, a, b, x_scale, out.ptr()) }
+                    }
+                });
+                assert!(serial.iter().zip(&par).all(|(p, q)| p.to_bits() == q.to_bits()), "{threads} threads differ");
+            }
+            // Let the workers fall asleep, then wake them again.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let mut par = vec![f32::NAN; rows];
+            let out = OutPtr(par.as_mut_ptr());
+            pool.run(&|t| {
+                let n = pool.threads();
+                let chunk = (rows.div_ceil(n) + 3) & !3;
+                let (r0, r1) = ((t * chunk).min(rows), ((t + 1) * chunk).min(rows));
+                if r0 < r1 {
+                    unsafe { qrows_avx2_i8(&w, &scales, cols, r0, r1, &xa, &xs, x_scale, out.ptr()) }
+                }
+            });
+            assert!(serial.iter().zip(&par).all(|(p, q)| p.to_bits() == q.to_bits()));
+        }
     }
 
     #[test]

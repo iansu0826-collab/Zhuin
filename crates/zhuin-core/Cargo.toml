@@ -16,7 +16,13 @@ memmap2 = "0.9"
 [features]
 # GPT2 reranking of the n-best (ONNX Runtime); see src/rerank.rs
 rerank = ["dep:ort"]
+# Step and time counters in the ZLM1 scorer (examples/zlm_profile.rs); off in every build otherwise
+zlm-profile = []
 
 [[example]]
 name = "rerank_bench"
 required-features = ["rerank"]
+
+[[example]]
+name = "zlm_profile"
+required-features = ["zlm-profile"]
