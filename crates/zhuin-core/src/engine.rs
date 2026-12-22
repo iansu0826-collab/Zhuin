@@ -9,9 +9,8 @@ use std::io::{self, BufRead, Write};
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    /// Max different (last two words) kept per position.
     pub beam: usize,
-    /// Max hypotheses kept per (position, last two words).
-    pub per_state: usize,
     /// Penalty for emitting raw Bopomofo when no word matches.
     pub unk_penalty: f64,
     /// Pseudo-count added when the user commits a word / word pair.
@@ -164,7 +163,6 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             beam: 64,
-            per_state: 2,
             unk_penalty: 15.0,
             user_weight: 5.0,
             prior_gamma: 0.0,
@@ -349,9 +347,112 @@ struct Hyp {
     score: f64,
     node: u32,
     prev: u32,
+    /// The next best hypothesis that ends here with the same last two words ([`merge_states`]).
+    alt: u32,
 }
 
 const NO_NODE: u32 = u32::MAX;
+
+/// Hypotheses merged into a better one with the same last two words are kept for the n-best list
+/// up to this far (ln) below it (a path through one is then as far below the best one, further than
+/// the reranker looks: [`crate::rerank::MAX_LOSS`]), and at most this many of them.
+const ALT_MARGIN: f64 = crate::rerank::MAX_LOSS;
+const ALT_MAX: usize = 32;
+/// Different segmentations can give the same text: how many paths may be looked at per text asked for.
+const MAX_PATHS: usize = 16;
+
+/// Prune the hypotheses that end at one position. Those with the same last two words (`state`)
+/// get the same scores for whatever follows, so only the best of them is searched on; the others
+/// are chained to it (`alt`) for [`k_best`]. Returns the best `limit`, best first.
+fn merge_states(hyps: &mut [Hyp], mut list: Vec<u32>, limit: usize, state: impl Fn(&[Hyp], u32) -> (u32, u32)) -> Vec<u32> {
+    list.sort_by(|&a, &b| hyps[b as usize].score.total_cmp(&hyps[a as usize].score));
+    // state -> (score of its best, last one chained, how many are chained)
+    let mut seen: HashMap<(u32, u32), (f64, u32, usize)> = HashMap::new();
+    let mut out: Vec<u32> = Vec::new();
+    for h in list {
+        let score = hyps[h as usize].score;
+        match seen.entry(state(hyps, h)) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                let (best, last, n) = e.get_mut();
+                if *n < ALT_MAX && score >= *best - ALT_MARGIN {
+                    hyps[*last as usize].alt = h;
+                    *last = h;
+                    *n += 1;
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                if out.len() < limit {
+                    e.insert((score, h, 0));
+                    out.push(h);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The complete paths of a search pruned with [`merge_states`], best first: `emit(nodes, score)`
+/// is called for each until it returns false. `ends` are the hypotheses at the last position.
+fn k_best(hyps: &[Hyp], ends: &[u32], mut emit: impl FnMut(&[u32], f64) -> bool) {
+    /// A path that ends with the nodes of `tail` and gets to them by the best way through `hyp`.
+    struct Path {
+        score: f64,
+        hyp: u32,
+        tail: u32,
+    }
+    impl PartialEq for Path {
+        fn eq(&self, o: &Self) -> bool {
+            self.cmp(o).is_eq()
+        }
+    }
+    impl Eq for Path {}
+    impl PartialOrd for Path {
+        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(o))
+        }
+    }
+    impl Ord for Path {
+        fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+            // Ties: the one found first in the search.
+            self.score.total_cmp(&o.score).then(o.hyp.cmp(&self.hyp)).then(o.tail.cmp(&self.tail))
+        }
+    }
+    let mut tails: Vec<(u32, u32)> = Vec::new(); // (node, the tail after it)
+    let mut heap: std::collections::BinaryHeap<Path> =
+        ends.iter().map(|&h| Path { score: hyps[h as usize].score, hyp: h, tail: NO_NODE }).collect();
+    let mut nodes: Vec<u32> = Vec::new();
+    while let Some(Path { score, hyp, tail }) = heap.pop() {
+        nodes.clear();
+        let mut cur = hyp;
+        while hyps[cur as usize].node != NO_NODE {
+            nodes.push(hyps[cur as usize].node);
+            cur = hyps[cur as usize].prev;
+        }
+        nodes.reverse();
+        let mut t = tail;
+        while t != NO_NODE {
+            nodes.push(tails[t as usize].0);
+            t = tails[t as usize].1;
+        }
+        if !emit(&nodes, score) {
+            return;
+        }
+        // The next paths: this one with the next best way to `hyp`, or to one before it.
+        let (mut cur, mut tail) = (hyp, tail);
+        loop {
+            let hy = hyps[cur as usize];
+            if hy.alt != NO_NODE {
+                heap.push(Path { score: score - hy.score + hyps[hy.alt as usize].score, hyp: hy.alt, tail });
+            }
+            if hy.node == NO_NODE {
+                break;
+            }
+            tails.push((hy.node, tail));
+            tail = tails.len() as u32 - 1;
+            cur = hy.prev;
+        }
+    }
+}
 
 /// How many recent toneless beam searches [`Engine::decode_stream`] keeps for prefix reuse:
 /// one key can run dozens of decodes (the extra-keystroke trials, each with one key removed),
@@ -648,7 +749,7 @@ impl Engine {
     ) -> Option<Candidate> {
         let mut best = match self.rerank.get().filter(|_| self.use_rerank) {
             Some(r) if input.len() >= 2 => {
-                let mut out = self.convert_in_context(input, r.nbest, pins, after_number, ctx);
+                let mut out = self.convert_in_context(input, r.search_size(r.nbest), pins, after_number, ctx);
                 self.rerank_candidates_in_context_for_input(&mut out, &ctx.neural, Some(input));
                 out.into_iter().next()
             }
@@ -1127,7 +1228,7 @@ impl Engine {
             starts[nd.start].push(i as u32);
         }
 
-        let mut hyps: Vec<Hyp> = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE }];
+        let mut hyps: Vec<Hyp> = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE, alt: NO_NODE }];
         let mut beams: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
         beams[0].push(0);
 
@@ -1146,17 +1247,8 @@ impl Engine {
         };
 
         for pos in 0..=n {
-            let mut list = std::mem::take(&mut beams[pos]);
-            list.sort_by(|&a, &b| hyps[b as usize].score.total_cmp(&hyps[a as usize].score));
-            let per_state = if pos == n { usize::MAX } else { self.opts.per_state };
-            let limit = if pos == n { self.opts.beam.max(n_best * 8) } else { self.opts.beam };
-            let mut seen: HashMap<(u32, u32), usize> = HashMap::new();
-            list.retain(|&h| {
-                let c = seen.entry(ctx_of(&hyps, h)).or_default();
-                *c += 1;
-                *c <= per_state
-            });
-            list.truncate(limit);
+            let list = std::mem::take(&mut beams[pos]);
+            let list = merge_states(&mut hyps, list, self.opts.beam, ctx_of);
             if pos == n {
                 beams[pos] = list;
                 break;
@@ -1173,7 +1265,7 @@ impl Engine {
                     };
                     let score = hy.score + lm + nd.emit;
                     let id = hyps.len() as u32;
-                    hyps.push(Hyp { score, node: ni, prev: h });
+                    hyps.push(Hyp { score, node: ni, prev: h, alt: NO_NODE });
                     beams[nd.end].push(id);
                 }
             }
@@ -1181,24 +1273,23 @@ impl Engine {
 
         let mut out: Vec<Candidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for &h in &beams[n] {
-            let mut segs = Vec::new();
-            let mut cur = h;
-            while hyps[cur as usize].node != NO_NODE {
-                let nd = &nodes[hyps[cur as usize].node as usize];
-                let text = nd.text.clone().unwrap_or_else(|| self.lex.word_str(nd.word).to_string());
-                segs.push(Segment { start: nd.start, end: nd.end, text, unk: nd.text.is_some() && !nd.custom, typo: nd.typo });
-                cur = hyps[cur as usize].prev;
-            }
-            segs.reverse();
-            let text: String = segs.iter().map(|s| s.text.as_str()).collect();
+        let word = |i: u32| nodes[i as usize].text.as_deref().unwrap_or_else(|| self.lex.word_str(nodes[i as usize].word));
+        let mut paths = 0;
+        k_best(&hyps, &beams[n], |path, score| {
+            let text: String = path.iter().map(|&i| word(i)).collect();
             if seen.insert(text.clone()) {
-                out.push(Candidate { text, segments: segs, score: hyps[h as usize].score });
-                if out.len() == n_best {
-                    break;
-                }
+                let segments = path
+                    .iter()
+                    .map(|&i| {
+                        let nd = &nodes[i as usize];
+                        Segment { start: nd.start, end: nd.end, text: word(i).to_string(), unk: nd.text.is_some() && !nd.custom, typo: nd.typo }
+                    })
+                    .collect();
+                out.push(Candidate { text, segments, score });
             }
-        }
+            paths += 1;
+            out.len() < n_best && paths < n_best * MAX_PATHS
+        });
         out
     }
 
@@ -2897,20 +2988,26 @@ impl Engine {
         hyps: &[Hyp],
         kept: Vec<Vec<u32>>,
     ) {
-        // Keep only the hypotheses still in a beam (their ancestors always are).
+        // Keep only the hypotheses still in a beam (their ancestors always are) and those merged
+        // into them.
         let mut remap = vec![NO_NODE; hyps.len()];
         let mut compact: Vec<Hyp> = Vec::new();
         for list in &kept {
             for &h in list {
-                if remap[h as usize] == NO_NODE {
+                let mut h = h;
+                while h != NO_NODE && remap[h as usize] == NO_NODE {
                     remap[h as usize] = compact.len() as u32;
                     compact.push(hyps[h as usize]);
+                    h = hyps[h as usize].alt;
                 }
             }
         }
         for h in &mut compact {
             if h.prev != NO_NODE {
                 h.prev = remap[h.prev as usize];
+            }
+            if h.alt != NO_NODE {
+                h.alt = remap[h.alt as usize];
             }
         }
         let kept: Vec<Vec<u32>> = kept.into_iter().map(|l| l.into_iter().map(|h| remap[h as usize]).collect()).collect();
@@ -3025,7 +3122,7 @@ impl Engine {
         let sigs: Vec<StreamNodeSig> = if use_cache { nodes.iter().map(StreamNodeSig::of).collect() } else { Vec::new() };
         let opts_key = if use_cache { format!("{:?}", self.opts) } else { String::new() };
         let joins_key = if use_cache { ctx_joins_key(ctx) } else { Vec::new() };
-        let mut hyps: Vec<Hyp> = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE }];
+        let mut hyps: Vec<Hyp> = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE, alt: NO_NODE }];
         let mut beams: Vec<Vec<u32>> = vec![Vec::new(); m + 1];
         let mut kept: Vec<Vec<u32>> = Vec::new();
         let mut first_pos = 0;
@@ -3034,7 +3131,7 @@ impl Engine {
             hyps = cached
                 .hyps
                 .iter()
-                .map(|h| Hyp { score: h.score, node: if h.node == NO_NODE { NO_NODE } else { map[h.node as usize] }, prev: h.prev })
+                .map(|h| Hyp { score: h.score, node: if h.node == NO_NODE { NO_NODE } else { map[h.node as usize] }, prev: h.prev, alt: h.alt })
                 .collect();
             kept = cached.kept[..p].to_vec();
             beams[p] = cached.kept[p].clone();
@@ -3057,7 +3154,7 @@ impl Engine {
                         };
                         let score = hy.score + lm + nd.emit;
                         let id = hyps.len() as u32;
-                        hyps.push(Hyp { score, node: ni, prev: h });
+                        hyps.push(Hyp { score, node: ni, prev: h, alt: NO_NODE });
                         beams[nd.end].push(id);
                     }
                 }
@@ -3068,17 +3165,8 @@ impl Engine {
         }
 
         for pos in first_pos..=m {
-            let mut list = std::mem::take(&mut beams[pos]);
-            list.sort_by(|&a, &b| hyps[b as usize].score.total_cmp(&hyps[a as usize].score));
-            let per_state = if pos == m { usize::MAX } else { self.opts.per_state };
-            let limit = if pos == m { self.opts.beam.max(n_best * 8) } else { self.opts.beam };
-            let mut seen: HashMap<(u32, u32), usize> = HashMap::new();
-            list.retain(|&h| {
-                let c = seen.entry(ctx_of(&hyps, h)).or_default();
-                *c += 1;
-                *c <= per_state
-            });
-            list.truncate(limit);
+            let list = std::mem::take(&mut beams[pos]);
+            let list = merge_states(&mut hyps, list, self.opts.beam, ctx_of);
             if pos == m {
                 beams[pos] = list;
                 break;
@@ -3098,7 +3186,7 @@ impl Engine {
                     };
                     let score = hy.score + lm + nd.emit;
                     let id = hyps.len() as u32;
-                    hyps.push(Hyp { score, node: ni, prev: h });
+                    hyps.push(Hyp { score, node: ni, prev: h, alt: NO_NODE });
                     beams[nd.end].push(id);
                 }
             }
@@ -3110,32 +3198,31 @@ impl Engine {
 
         let mut out: Vec<StreamCandidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-        for &h in &beams[m] {
-            let mut segs = Vec::new();
-            let mut cur = h;
-            while hyps[cur as usize].node != NO_NODE {
-                let nd = &nodes[hyps[cur as usize].node as usize];
-                let text = nd.text.clone().unwrap_or_else(|| self.lex.word_str(nd.word).to_string());
-                segs.push(StreamSegment {
-                    start: nd.start,
-                    end: nd.end,
-                    text,
-                    syls: nd.syls.clone(),
-                    syl_ends: nd.syl_ends.clone(),
-                    unk: nd.text.is_some() && !nd.custom,
-                    typo: false,
-                });
-                cur = hyps[cur as usize].prev;
-            }
-            segs.reverse();
-            let text: String = segs.iter().map(|s| s.text.as_str()).collect();
+        let word = |i: u32| nodes[i as usize].text.as_deref().unwrap_or_else(|| self.lex.word_str(nodes[i as usize].word));
+        let mut paths = 0;
+        k_best(&hyps, &beams[m], |path, score| {
+            let text: String = path.iter().map(|&i| word(i)).collect();
             if seen.insert(text.clone()) {
-                out.push(StreamCandidate { text, segments: segs, score: hyps[h as usize].score });
-                if out.len() == n_best {
-                    break;
-                }
+                let segments = path
+                    .iter()
+                    .map(|&i| {
+                        let nd = &nodes[i as usize];
+                        StreamSegment {
+                            start: nd.start,
+                            end: nd.end,
+                            text: word(i).to_string(),
+                            syls: nd.syls.clone(),
+                            syl_ends: nd.syl_ends.clone(),
+                            unk: nd.text.is_some() && !nd.custom,
+                            typo: false,
+                        }
+                    })
+                    .collect();
+                out.push(StreamCandidate { text, segments, score });
             }
-        }
+            paths += 1;
+            out.len() < n_best && paths < n_best * MAX_PATHS
+        });
         out
     }
 
@@ -3560,8 +3647,8 @@ impl Engine {
     ) -> Option<StreamCandidate> {
         let mut best = match self.rerank.get().filter(|_| self.use_rerank) {
             Some(r) if tokens.len() >= 2 => {
-                let limit = r.nbest.max(8);
-                let mut out = self.convert_stream_in_context(tokens, limit, pins, after_number, ctx);
+                let limit = r.nbest_toneless;
+                let mut out = self.convert_stream_in_context(tokens, r.search_size(limit), pins, after_number, ctx);
                 if out.first().is_some_and(|c| c.text.chars().count() >= 2) {
                     self.rerank_stream_candidates_in_context(&mut out, &ctx.neural, limit);
                 }
@@ -3647,4 +3734,62 @@ impl Engine {
 /// A word's toneless syllables as stored in last_choice.tsv: numbers joined by commas.
 fn word_key(k: &[u16]) -> String {
     k.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")
+}
+
+#[cfg(test)]
+mod k_best_tests {
+    use super::*;
+
+    /// Every path through a small lattice, by brute force, against the merged search.
+    #[test]
+    fn merged_search_gives_the_same_n_best_as_every_path() {
+        // Words 0..4 at each of 6 positions; the score of a word depends on the two before it.
+        let lm = |a: u32, b: u32, c: u32| -(((a * 7 + b * 13 + c * 29 + a * b * c) % 23) as f64) / 4.0;
+        let (n, words) = (6usize, 4u32);
+        let mut all: Vec<(f64, Vec<u32>)> = vec![(0.0, Vec::new())];
+        for _ in 0..n {
+            all = all
+                .into_iter()
+                .flat_map(|(s, w)| {
+                    (0..words).map(move |c| {
+                        let at = |k: usize| if w.len() >= k { w[w.len() - k] } else { 9 };
+                        let mut w2 = w.clone();
+                        w2.push(c);
+                        (s + lm(at(2), at(1), c), w2)
+                    })
+                })
+                .collect();
+        }
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+        let mut hyps = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE, alt: NO_NODE }];
+        let word = |hyps: &[Hyp], h: u32| if h == NO_NODE || hyps[h as usize].node == NO_NODE { 9 } else { hyps[h as usize].node };
+        let state = |hyps: &[Hyp], h: u32| (word(hyps, hyps[h as usize].prev), word(hyps, h));
+        let mut list = vec![0u32];
+        for _ in 0..n {
+            let mut next = Vec::new();
+            for &h in &list {
+                let (a, b) = state(&hyps, h);
+                for c in 0..words {
+                    next.push(hyps.len() as u32);
+                    hyps.push(Hyp { score: hyps[h as usize].score + lm(a, b, c), node: c, prev: h, alt: NO_NODE });
+                }
+            }
+            list = merge_states(&mut hyps, next, 64, state);
+            assert!(list.len() <= 16, "one per state");
+        }
+        let mut got: Vec<(f64, Vec<u32>)> = Vec::new();
+        k_best(&hyps, &list, |nodes, score| {
+            got.push((score, nodes.to_vec()));
+            got.len() < 60
+        });
+        assert_eq!(got.len(), 60);
+        let distinct: HashSet<&Vec<u32>> = got.iter().map(|g| &g.1).collect();
+        assert_eq!(distinct.len(), 60, "no path twice");
+        for (g, want) in got.iter().zip(&all) {
+            assert!((g.0 - want.0).abs() < 1e-9, "{} vs {}", g.0, want.0);
+            let own = all.iter().find(|a| a.1 == g.1).unwrap().0;
+            assert!((g.0 - own).abs() < 1e-9, "the score is that of the path");
+        }
+    }
 }

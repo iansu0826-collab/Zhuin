@@ -356,17 +356,25 @@ struct Scratch {
     blm: Vec<bool>,
     free_slots: Vec<usize>,
     n_slots: usize,
-    /// The previous call's candidate tree (internal nodes only, root first), all of whose nodes
-    /// hold their K, V and hidden state in a slot. Valid for the stem `[BOS, prefix...]` in
-    /// `tree_key`, so a later call with the same stem reuses every node it shares.
+    /// Candidate-tree nodes of the last calls (internal nodes only, parents before children), all
+    /// of which hold their K, V and hidden state in a slot. Valid for the stem `[BOS, prefix...]`
+    /// in `tree_key`, so a later call with the same stem reuses every node it shares.
     tree: Vec<TreeNode>,
     tree_key: Vec<u16>,
+    /// Calls so far, for [`TreeNode::last`].
+    clock: u64,
 }
+
+/// How many candidate-tree nodes are kept for later calls (about 64 KB each with the 30 MB model);
+/// a call that needs more keeps its own.
+const ZLM_TREE_NODES: usize = 128;
 
 struct TreeNode {
     tok: u16,
     slot: usize,
     children: Vec<usize>,
+    /// The last call that used it (never before that of a child).
+    last: u64,
 }
 
 impl Scratch {
@@ -403,6 +411,7 @@ impl Scratch {
             n_slots: 0,
             tree: Vec::new(),
             tree_key: Vec::new(),
+            clock: 0,
         }
     }
 
@@ -432,6 +441,36 @@ impl Scratch {
         self.tree_key.clear();
     }
 
+    /// Keep at most `max` tree nodes, those used last (all of the current call's at any rate).
+    fn trim_tree(&mut self, max: usize) {
+        if self.tree.len() <= max {
+            return;
+        }
+        // A parent was used no earlier than its children and comes before them, so cutting this
+        // order anywhere leaves a tree.
+        let mut order: Vec<usize> = (0..self.tree.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(self.tree[i].last), i));
+        let current = order.iter().take_while(|&&i| self.tree[i].last == self.clock).count();
+        order.truncate(max.max(current));
+        order.sort_unstable();
+        let mut idx = vec![usize::MAX; self.tree.len()];
+        for (new, &i) in order.iter().enumerate() {
+            idx[i] = new;
+        }
+        let old = std::mem::take(&mut self.tree);
+        for (i, mut nd) in old.into_iter().enumerate() {
+            if idx[i] == usize::MAX {
+                self.free_slots.push(nd.slot);
+                continue;
+            }
+            nd.children.retain_mut(|c| {
+                *c = idx[*c];
+                *c != usize::MAX
+            });
+            self.tree.push(nd);
+        }
+    }
+
     /// A free batch slot, growing the slot buffers when none is left.
     fn alloc_slot(&mut self, cfg: &ZlmConfig) -> usize {
         if let Some(sl) = self.free_slots.pop() {
@@ -441,6 +480,12 @@ impl Scratch {
         let sl = self.n_slots;
         self.n_slots += 1;
         let (d, ls) = (cfg.d_model, cfg.n_layer * cfg.d_model);
+        // Room for 16 more at a time, not twice as many (a slot is large).
+        for (v, size) in [(&mut self.bk, ls), (&mut self.bv, ls), (&mut self.bh, d), (&mut self.blog, cfg.vocab_size)] {
+            if v.capacity() < self.n_slots * size {
+                v.reserve_exact(16 * size);
+            }
+        }
         self.bk.resize(self.n_slots * ls, 0.0);
         self.bv.resize(self.n_slots * ls, 0.0);
         self.bh.resize(self.n_slots * d, 0.0);
@@ -1143,11 +1188,8 @@ impl ZlmScorer {
             }
         }
 
-        // Nodes of the previous call's tree (same stem) this tree shares.
-        let same_stem = s.tree_key.len() == root_pos + 1
-            && s.tree_key[0] == self.cfg.bos_id
-            && s.tree_key[1..] == *prefix;
-        if !same_stem {
+        // Nodes of the last calls (same stem) this tree shares.
+        if !self.same_stem(prefix, s) {
             s.clear_tree();
             s.tree_key.push(self.cfg.bos_id);
             s.tree_key.extend_from_slice(prefix);
@@ -1169,14 +1211,12 @@ impl ZlmScorer {
         // the previous tree's slot, a copy of the cached path, or a fresh Transformer step.
         let mut slot = vec![usize::MAX; n];
         let mut fwd_needed = vec![false; n];
-        let mut reused = vec![false; s.tree.len()];
         for u in 0..n {
             if children[u].is_empty() {
                 continue;
             }
             if old[u] != usize::MAX {
                 slot[u] = s.tree[old[u]].slot;
-                reused[old[u]] = true;
                 continue;
             }
             let sl = s.alloc_slot(&self.cfg);
@@ -1297,29 +1337,86 @@ impl ZlmScorer {
             }
         }
 
-        // This call's internal nodes become the tree the next call can reuse; free the rest.
-        for (o, &r) in reused.iter().enumerate() {
-            if !r {
-                let sl = s.tree[o].slot;
-                s.free_slots.push(sl);
-            }
-        }
-        let mut idx = vec![usize::MAX; n];
-        let mut tree = Vec::new();
+        // Add this call's internal nodes to the tree later calls can reuse.
+        s.clock += 1;
+        let clock = s.clock;
         for u in 0..n {
-            if slot[u] != usize::MAX {
-                idx[u] = tree.len();
-                tree.push(TreeNode { tok: tok[u], slot: slot[u], children: Vec::new() });
+            if slot[u] == usize::MAX {
+                continue;
             }
-        }
-        for u in 1..n {
-            if idx[u] != usize::MAX {
-                let p = idx[parent[u]];
-                tree[p].children.push(idx[u]);
+            if old[u] == usize::MAX {
+                old[u] = s.tree.len();
+                s.tree.push(TreeNode { tok: tok[u], slot: slot[u], children: Vec::new(), last: clock });
+                if u > 0 {
+                    s.tree[old[parent[u]]].children.push(old[u]);
+                }
             }
+            s.tree[old[u]].last = clock;
         }
-        s.tree = tree;
+        s.trim_tree(ZLM_TREE_NODES);
         out
+    }
+
+    /// Whether the kept candidate tree continues exactly this prefix.
+    fn same_stem(&self, prefix: &[u16], s: &Scratch) -> bool {
+        s.tree_key.len() == prefix.len() + 1 && s.tree_key[0] == self.cfg.bos_id && s.tree_key[1..] == *prefix
+    }
+
+    /// Which of `bodies` can be scored after `prefix` with at most `max_steps` Transformer steps
+    /// that are not cached yet, taken in order; the first always.
+    fn within_steps(&self, prefix: &[u16], bodies: &[&[u16]], max_steps: usize, s: &Scratch) -> Vec<bool> {
+        let tree = if self.same_stem(prefix, s) { s.tree.as_slice() } else { &[] };
+        let stem = 1 + prefix.len();
+        let path = if s.cached_ids.len() > stem && s.cached_ids[0] == self.cfg.bos_id && s.cached_ids[1..stem] == *prefix {
+            &s.cached_ids[stem..]
+        } else {
+            &[]
+        };
+        let mut counted: std::collections::HashSet<&[u16]> = std::collections::HashSet::new();
+        let mut steps = 0;
+        let mut out = Vec::with_capacity(bodies.len());
+        for (i, body) in bodies.iter().enumerate() {
+            let on_path = body.iter().zip(path).take_while(|(a, b)| a == b).count();
+            let mut in_tree = 0;
+            let mut at = 0;
+            while let Some(&c) = tree.get(at).and_then(|nd| {
+                let t = body.get(in_tree)?;
+                nd.children.iter().find(|&&c| tree[c].tok == *t)
+            }) {
+                at = c;
+                in_tree += 1;
+            }
+            // Every character but the last needs a step.
+            let new: Vec<&[u16]> =
+                (on_path.max(in_tree) + 1..body.len()).map(|k| &body[..k]).filter(|p| !counted.contains(p)).collect();
+            let ok = i == 0 || steps + new.len() <= max_steps;
+            if ok {
+                steps += new.len();
+                counted.extend(new);
+            }
+            out.push(ok);
+        }
+        out
+    }
+
+    /// [`Self::score_texts_with_prefix`] with a limit on the work: texts are taken in order, and
+    /// one that would need more than `max_steps` new Transformer steps in all is left out (`None`).
+    pub fn score_texts_within(&self, prefix: &str, texts: &[&str], max_steps: usize) -> Vec<Option<f64>> {
+        if texts.is_empty() {
+            return Vec::new();
+        }
+        let prefix_all = self.encode_prefix(prefix);
+        let prefix = &prefix_all[prefix_all.len().saturating_sub(self.stable_prefix_cap())..];
+        let body_cap = self.cfg.max_seq_len.saturating_sub(1 + prefix.len());
+        let bodies: Vec<Vec<u16>> = texts.iter().map(|t| self.encode_body(t, body_cap)).collect();
+        let slices: Vec<&[u16]> = bodies.iter().map(Vec::as_slice).collect();
+        let mut s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        let fits = self.within_steps(prefix, &slices, max_steps, &s);
+        let chosen: Vec<&[u16]> = slices.iter().zip(&fits).filter(|(_, &ok)| ok).map(|(b, _)| *b).collect();
+        prof_add!(0, 1);
+        prof_add!(1, chosen.len());
+        let mut scores = prof_time!(5, self.score_batch_with_prefix_locked(prefix, &chosen, &mut s)).into_iter();
+        fits.iter().map(|&ok| if ok { scores.next() } else { None }).collect()
     }
 
     /// One Transformer step for each node in `nodes` (all at the same depth), writing their K, V
@@ -1791,6 +1888,10 @@ impl Rescore for ZlmScorer {
         Some(self.score_texts_with_prefix(prefix, texts))
     }
 
+    fn logprob_within(&self, prefix: &str, texts: &[&str], max_steps: usize) -> Option<Vec<Option<f64>>> {
+        Some(self.score_texts_within(prefix, texts, max_steps))
+    }
+
     fn next_chars(&self, prefix: &str, top_k: usize) -> Option<Vec<(char, f64)>> {
         Some(ZlmScorer::next_chars(self, prefix, top_k))
     }
@@ -2241,6 +2342,35 @@ mod tests {
         let check = cold_cond(p_long, &[s0.as_str()])[0];
         assert!((top[0].1 - check).abs() < 1e-4, "next_chars lp mismatch: {} vs {check}", top[0].1);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn step_limit_leaves_out_later_texts_and_kept_nodes_cost_nothing() {
+        let dir = std::env::temp_dir().join(format!("zhuin_zlm_steps_test_{}", std::process::id()));
+        build_synthetic_zlm(&dir, 64, 2, 64, 4, 128);
+        let z = ZlmScorer::load_dir(&dir).unwrap();
+        let texts = ["今天天氣", "今天好好", "台北台北", "今天天好"];
+        // 今, 今天, 今天天; 今天好; 台, 台北, 台北台: the third text needs 7 steps in all.
+        let got = z.score_texts_within("我們", &texts, 6);
+        assert_eq!(got.iter().map(Option::is_some).collect::<Vec<_>>(), [true, true, false, true]);
+        // What was read stays: the third one alone now needs only its own 3.
+        let again = z.score_texts_within("我們", &texts, 3);
+        assert!(again.iter().all(Option::is_some));
+        let cold = ZlmScorer::load_dir(&dir).unwrap().score_texts_with_prefix("我們", &texts);
+        for (a, b) in again.iter().zip(&cold) {
+            assert_eq!(a.unwrap().to_bits(), b.to_bits());
+        }
+        // The first text is scored whatever it takes; the tree is kept within its limit.
+        assert_eq!(z.score_texts_within("他們", &["今天天氣", "台北"], 0).iter().filter(|x| x.is_some()).count(), 1);
+        let chars: Vec<char> = "今天氣好台北我們很".chars().collect();
+        for i in 0..300usize {
+            let t: String = (0..6).map(|k| chars[(i / chars.len().pow(k % 3) + k as usize) % chars.len()]).collect();
+            z.score_texts_with_prefix("我們", &[&t]);
+            let s = z.scratch.lock().unwrap();
+            assert!(s.tree.len() <= ZLM_TREE_NODES);
+            assert_eq!(s.tree.len() + s.free_slots.len(), s.n_slots, "no slot lost");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

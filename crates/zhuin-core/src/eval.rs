@@ -105,12 +105,13 @@ impl fmt::Display for Report {
 }
 
 pub fn evaluate(engine: &Engine, cases: &[Case], n_best: usize, strip_tones: bool, verbose: bool) -> Report {
-    evaluate_shown(engine, cases, n_best, strip_tones, verbose, &|t| t.to_string())
+    evaluate_shown(engine, cases, n_best, strip_tones, verbose, false, &|t| t.to_string())
 }
 
 /// [`evaluate`] with the results and the expected text both passed through `shown` first, as a
-/// session shows them (`--tai`: 臺 as 台).
-pub fn evaluate_shown(engine: &Engine, cases: &[Case], n_best: usize, strip_tones: bool, verbose: bool, shown: &dyn Fn(&str) -> String) -> Report {
+/// session shows them (`--tai`: 臺 as 台). `by_key`: convert after every syllable, as when typing;
+/// what the reranker may read per conversion ([`crate::rerank::Rerank::max_steps`]) adds up then.
+pub fn evaluate_shown(engine: &Engine, cases: &[Case], n_best: usize, strip_tones: bool, verbose: bool, by_key: bool, shown: &dyn Fn(&str) -> String) -> Report {
     let mut rep = Report { n_best, ..Default::default() };
     for case in cases {
         let expected = shown(&case.text);
@@ -126,7 +127,10 @@ pub fn evaluate_shown(engine: &Engine, cases: &[Case], n_best: usize, strip_tone
         };
         let rerank = engine.rerank.get().filter(|_| input.len() >= 2);
         let ctx = engine.context_of(&case.before);
-        let limit = n_best.max(1).max(rerank.map_or(0, |r| r.nbest));
+        for k in (2..input.len()).filter(|_| by_key) {
+            engine.convert_best_in_context(&input[..k], &[], false, &ctx);
+        }
+        let limit = n_best.max(1).max(rerank.map_or(0, |r| r.search_size(r.nbest)));
         let mut cands = engine.convert_in_context(&input, limit, &[], false, &ctx);
         if rerank.is_some() {
             engine.rerank_candidates_in_context(&mut cands, ctx.neural());
@@ -178,7 +182,7 @@ pub fn evaluate_shown(engine: &Engine, cases: &[Case], n_best: usize, strip_tone
         if top.text == expected {
             rep.top1_sentences += 1;
         }
-        if cands.iter().any(|c| c.text == expected) {
+        if cands.iter().take(n_best).any(|c| c.text == expected) {
             rep.topn_sentences += 1;
         }
         if verbose && top.text != expected {
@@ -199,6 +203,7 @@ pub fn evaluate_toneless_stream(
     cases: &[Case],
     n_best: usize,
     verbose: bool,
+    by_key: bool,
     shown: &dyn Fn(&str) -> String,
 ) -> Report {
     let mut rep = Report { n_best, ..Default::default() };
@@ -216,9 +221,13 @@ pub fn evaluate_toneless_stream(
             continue;
         }
         let rerank = engine.rerank.get().filter(|_| gold.len() >= 2);
-        let limit = rerank.map_or(0, |r| r.nbest.max(8));
+        let limit = rerank.map_or(0, |r| r.nbest_toneless);
+        let search = rerank.map_or(0, |r| r.search_size(limit));
         let ctx = engine.context_of(&case.before);
-        let mut cands = engine.convert_stream_in_context(&tokens, n_best.max(1).max(limit), &[], false, &ctx);
+        for k in (2..tokens.len()).filter(|_| by_key) {
+            engine.convert_stream_best_in_context(&tokens[..k], &[], false, &ctx);
+        }
+        let mut cands = engine.convert_stream_in_context(&tokens, n_best.max(1).max(search), &[], false, &ctx);
         if rerank.is_some() {
             engine.rerank_stream_candidates_in_context(&mut cands, ctx.neural(), limit);
         }
@@ -299,7 +308,7 @@ pub fn evaluate_toneless_stream(
         if top.text == expected {
             rep.top1_sentences += 1;
         }
-        if cands.iter().any(|c| c.text == expected) {
+        if cands.iter().take(n_best).any(|c| c.text == expected) {
             rep.topn_sentences += 1;
         }
         if verbose && top.text != expected {

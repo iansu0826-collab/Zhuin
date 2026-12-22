@@ -19,7 +19,7 @@ USAGE:
   zhuin train   --lexicon <words.tsv> --corpus <text>... --out <model-dir> [--trigram-min N] [--bigram-min N] [--ctx-min N]
                 [--prior <word freq file> [--prior-weight W]] [--merge <new words file>] [--join <words file>] [--list-only <rare chars file>] [--primary <char readings file>]
   zhuin count-words --words <file> --corpus <segmented text>...   (occurrences, single or adjacent tokens joined)
-  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone | --toneless-stream] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--typo [--typo-penalty P] [--typo-penalty-invalid P]] [--inject-typos R [--seed N]] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N]] [--split-context] [--verbose]
+  zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone | --toneless-stream] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--typo [--typo-penalty P] [--typo-penalty-invalid P]] [--inject-typos R [--seed N]] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N] [--rerank-nbest-toneless N] [--rerank-pool N] [--rerank-refine N] [--rerank-steps N]] [--split-context] [--by-key] [--verbose]
                 (third column of the test file: the text before the cursor; --split-context: convert the second half of each clause of 10+ characters after its first half)
   zhuin eval-mixed --model <dir> [--test <mixed.tsv>] [--zh-test <zh.tsv>...] [--en-words <words.txt> [--en-top N]] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys> [--toneless]   (candidate list for the word at the end; uppercase = Shift+letter)
@@ -58,7 +58,7 @@ fn req(args: &[String], name: &str) -> String {
     flag(args, name).unwrap_or_else(|| die(&format!("missing {}", name)))
 }
 
-fn load_rerank(engine: &zhuin_core::Engine, dir: &Path, weight: Option<String>, nbest: Option<String>) {
+fn load_rerank(engine: &zhuin_core::Engine, dir: &Path, args: &[String]) {
     let t = std::time::Instant::now();
     let (mut r, kind) = if zhuin_core::zlm::ZlmScorer::has_model(dir) {
         let scorer = zhuin_core::zlm::ZlmScorer::load_dir(dir).unwrap_or_else(|e| die(&format!("rerank (ZLM1): {e}")));
@@ -79,13 +79,18 @@ fn load_rerank(engine: &zhuin_core::Engine, dir: &Path, weight: Option<String>, 
             ));
         }
     };
-    if let Some(w) = weight.and_then(|s| s.parse().ok()) {
-        r.weight = w;
-    }
-    if let Some(n) = nbest.and_then(|s| s.parse().ok()) {
-        r.nbest = n;
-    }
-    eprintln!("rerank ({kind}): loaded in {:.2}ms (weight {}, top {})", t.elapsed().as_secs_f64() * 1000.0, r.weight, r.nbest);
+    let num = |name: &str| flag(args, name).and_then(|s| s.parse::<usize>().ok());
+    r.weight = flag(args, "--rerank-weight").and_then(|s| s.parse().ok()).unwrap_or(r.weight);
+    r.nbest = num("--rerank-nbest").unwrap_or(r.nbest);
+    r.nbest_toneless = num("--rerank-nbest-toneless").unwrap_or(r.nbest_toneless);
+    r.pool = num("--rerank-pool").unwrap_or(r.pool);
+    r.max_steps = num("--rerank-steps").unwrap_or(if has(args, "--by-key") {
+        r.max_steps
+    } else {
+        usize::MAX // the limit is for a key at a time, not for a whole sentence at once
+    });
+    r.refine = num("--rerank-refine").unwrap_or(r.refine);
+    eprintln!("rerank ({kind}): loaded in {:.2}ms (weight {}, {} / {} toneless of {}, then {})", t.elapsed().as_secs_f64() * 1000.0, r.weight, r.nbest, r.nbest_toneless, r.pool, r.refine);
     let _ = engine.rerank.set(r);
 }
 
@@ -293,8 +298,11 @@ fn main() -> std::io::Result<()> {
             }
             // --rerank <dir>: rerank the n-best with rerank.onnx in <dir> (feature `rerank`)
             if let Some(dir) = flag(rest, "--rerank") {
-                load_rerank(&engine, Path::new(&dir), flag(rest, "--rerank-weight"), flag(rest, "--rerank-nbest"));
+                load_rerank(&engine, Path::new(&dir), rest);
             }
+            // --by-key: convert after every key as when typing (slower).
+            let by_key = has(rest, "--by-key");
+            engine.use_rerank = engine.rerank.get().is_some();
             let nbest = flag(rest, "--nbest").and_then(|s| s.parse().ok()).unwrap_or(5);
             let mut cases = load_cases(BufReader::new(File::open(req(rest, "--test"))?))?;
             if has(rest, "--split-context") {
@@ -349,13 +357,13 @@ fn main() -> std::io::Result<()> {
                 let tai = |t: &str| t.replace('臺', "台");
                 let same = |t: &str| t.to_string();
                 let shown: &dyn Fn(&str) -> String = if has(rest, "--tai") { &tai } else { &same };
-                zhuin_core::eval::evaluate_toneless_stream(&engine, &cases, nbest, has(rest, "--verbose"), shown)
+                zhuin_core::eval::evaluate_toneless_stream(&engine, &cases, nbest, has(rest, "--verbose"), by_key, shown)
             } else {
                 // --tai: 臺 shown as 台, as the session does by default
                 let tai = |t: &str| t.replace('臺', "台");
                 let same = |t: &str| t.to_string();
                 let shown: &dyn Fn(&str) -> String = if has(rest, "--tai") { &tai } else { &same };
-                zhuin_core::eval::evaluate_shown(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"), shown)
+                zhuin_core::eval::evaluate_shown(&engine, &cases, nbest, has(rest, "--no-tone"), has(rest, "--verbose"), by_key, shown)
             };
             let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
             println!("{}", rep);
