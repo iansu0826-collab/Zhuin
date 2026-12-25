@@ -35,7 +35,15 @@
 
 ### 下載安裝檔（一般使用）
 到 [Releases](https://github.com/iansu0826-collab/Zhuin/releases/latest) 下載 `Zhuin-<版本>.msi`（含完整模型）。
-發佈流程：模型 `model.bin` 切成 ≤90 MB 分檔推到 `msi-download` 分支（附 `MODEL_SHA256`、`VERSION`、`SOURCE_COMMIT`、`RELEASE_NOTES.md`）→ 該分支的 `release-msi` 工作流程在 Windows 上合併並核對模型、從 `SOURCE_COMMIT` 編譯（`installer/build-release.ps1`）、建 MSI、實際安裝測試，再發佈為 `v<版本>` Release（附 MSI 的 SHA-256）。
+發佈流程（在自己的 Windows 上，從版本庫根目錄執行）：
+
+1. 更新 `shell/src/zhuin.rc` 版本號與 `docs/RELEASE_NOTES.md`，提交並推送到 `main`。
+2. 打包：`.\shell\installer\build-release.ps1 -Model <model資料夾> -Version <a.b.c> -Out build\Zhuin-<a.b.c>.msi`。`<model資料夾>` 要有 `model.bin` 和 `rerank\`（可用已安裝版本的 `C:\Program Files\Zhuin\<版本>\model`）；缺 `rerank\` 時安裝檔沒有神經網路選字。
+3. 安裝這個 MSI 並實測。
+4. 建立 Release：`gh release create v<a.b.c> build\Zhuin-<a.b.c>.msi --target main --title "Zhuin <a.b.c>" --notes-file <版本說明檔> --latest`
+5. 簽署更新資訊：`tools\update\sign-update.ps1`（見下方「線上更新」）。
+
+`msi-download` 分支保存 `model.bin` 的分檔，GitHub Actions `windows-shell` 用它量測記憶體與延遲。該分支的 `release-msi` 工作流程是舊的發佈方式（最後一次發佈 0.12.8），**現在不要用來發佈**：分檔不含 `rerank\`，做出的安裝檔沒有神經網路選字，也沒有更新簽章；而推送到該分支就會觸發它建立 Release。
 
 ### 取得建置成品（開發用）
 GitHub Actions `windows-shell` 每次都會編譯 x64/x86、建置測試用 MSI，並**在 Windows 上實際安裝→在檔案使用中升級→驗證→解除安裝**，再另外安裝一次、設為預設輸入法，在記事本與 WPF 文字方塊用真實按鍵打字並讀回結果，並在 WPF 文字方塊測試重新轉換與取消（`installer/typing-test.ps1`）。成品為 `zhuin-windows`（含 `x64\`、`x86\`、`Zhuin-sample-model.msi`、安裝腳本）。
