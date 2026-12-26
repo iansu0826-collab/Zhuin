@@ -392,7 +392,7 @@ target/release/zhuin candidates --model model --keys "su3cl3"
 
 ### 發佈
 
-模型 `model.bin` 切成 ≤90 MB 分檔，連同 `MODEL_SHA256`、`VERSION`、`SOURCE_COMMIT`、`RELEASE_NOTES.md` 推到 `msi-download` 分支；該分支的 `release-msi` 工作流程在 Windows 上核對模型、從 `SOURCE_COMMIT` 編譯、建 MSI、實際安裝測試，再發佈為 `v<版本>` Release。Release 完成後要再執行一次 `tools/update/sign-update.ps1`，更新才會提供給已安裝的使用者。細節見 [shell/README.md](shell/README.md)。
+在本機用 `shell/installer/build-release.ps1` 打包含完整模型（含 `rerank\`）的 MSI，安裝實測後以 `gh release create` 發佈為 `v<版本>` Release。Release 完成後要再執行一次 `tools/update/sign-update.ps1`，更新才會提供給已安裝的使用者。步驟見 [shell/README.md](shell/README.md)。
 
 ### 進度與評測
 
