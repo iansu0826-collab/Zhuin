@@ -27,6 +27,7 @@
 #include "xray_window.h"
 #include "keyboard_ipc.h"
 #include "update_core.h"
+#include "uninstall_clean.h"
 
 HINSTANCE g_hInst = nullptr;  // used by the candidate window code (preview)
 
@@ -62,7 +63,11 @@ constexpr DWORD kIlotUninstall = 0x1;  // ILOT_UNINSTALL
 
 // Add Zhuin to this user's keyboard list (Settings > Time & language > Language & region).
 bool AddToKeyboards() { return CallInputDll("InstallLayoutOrTip", 0); }
-bool RemoveFromKeyboards() { return CallInputDll("InstallLayoutOrTip", kIlotUninstall); }
+bool RemoveFromKeyboards() {
+  StopZhuinProcesses();
+  ClearUserImeRegistry(false, HKEY_CURRENT_USER, false);
+  return CallInputDll("InstallLayoutOrTip", kIlotUninstall);
+}
 // Make Zhuin the default input method (the "override for default input method" setting).
 bool MakeDefault() { return AddToKeyboards() && CallInputDll("SetDefaultLayoutOrTip", 0); }
 
@@ -127,8 +132,61 @@ void MarkWindowPrivate(HWND hwnd) {
   FreeLibrary(m);
 }
 
-// Uninstalls the MSI package (found by its UpgradeCode) after asking. Learned words in
-// %APPDATA%\Zhuin are left in place.
+// Asks at the very first step of uninstallation whether to retain personal data (settings,
+// custom words, quick text, and learning records) or permanently delete all folders, files, and
+// registry rules. Returns -1 on cancel, 0 to keep personal data, 1 to purge everything.
+int AskUninstallPurgeChoice(HWND hwnd) {
+  enum { kKeepData = 201, kPurgeAll = 202 };
+  HMODULE m = LoadLibraryExW(L"comctl32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  using Fn = HRESULT(WINAPI*)(const TASKDIALOGCONFIG*, int*, int*, BOOL*);
+  auto dialog = m ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(m, "TaskDialogIndirect"))) : nullptr;
+  if (dialog) {
+    const TASKDIALOG_BUTTON buttons[] = {
+        {kKeepData,
+         L"保留個人化資料並解除安裝\n"
+         L"保留設定檔、自訂詞彙、快捷文字與學習紀錄（%APPDATA%\\Zhuin），重新安裝後可繼續使用"},
+        {kPurgeAll,
+         L"不保留，永久刪除所有資料並解除安裝\n"
+         L"將所有個人化設定、詞彙、學習紀錄、更新狀態、安裝資料夾與註冊表規則全數永久刪除（無法復原）"},
+    };
+    TASKDIALOGCONFIG c = {sizeof(c)};
+    c.hwndParent = hwnd;
+    c.hInstance = g_hInst ? g_hInst : GetModuleHandleW(nullptr);
+    c.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION |
+                (hwnd ? TDF_POSITION_RELATIVE_TO_WINDOW : 0);
+    c.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    c.pszWindowTitle = L"解除安裝 Zhuin 注音輸入法";
+    c.pszMainIcon = TD_WARNING_ICON;
+    c.pszMainInstruction = L"是否要保留個人化的資料（設定檔案）？";
+    c.pszContent = L"請選擇解除安裝時如何處理您的個人化設定檔與學習資料：";
+    c.cButtons = 2;
+    c.pButtons = buttons;
+    c.nDefaultButton = kKeepData;
+    int pick = IDCANCEL;
+    const HRESULT hr = dialog(&c, &pick, nullptr, nullptr);
+    FreeLibrary(m);
+    if (SUCCEEDED(hr)) {
+      if (pick == kKeepData) return 0;
+      if (pick == kPurgeAll) return 1;
+      return -1;
+    }
+  } else if (m) {
+    FreeLibrary(m);
+  }
+  const int r = MessageBoxW(
+      hwnd,
+      L"是否要保留個人化的資料（設定檔、自訂詞彙、快捷文字與學習紀錄）？\n\n"
+      L"• 按「是」：保留個人化資料（日後重新安裝可繼續使用）\n"
+      L"• 按「否」：不保留，將所有資料夾、檔案與註冊表規則全數永久刪除（無法復原）\n"
+      L"• 按「取消」：取消解除安裝",
+      L"解除安裝 Zhuin 注音輸入法", MB_ICONQUESTION | MB_YESNOCANCEL | MB_DEFBUTTON1);
+  if (r == IDYES) return 0;
+  if (r == IDNO) return 1;
+  return -1;
+}
+
+// Uninstalls the MSI package (found by its UpgradeCode) after asking whether to keep or
+// permanently delete personal data.
 void Uninstall(HWND hwnd) {
   wchar_t code[39] = {};
   if (MsiEnumRelatedProductsW(L"{6E0F4B52-9D1A-4C37-8A55-2B7C1D9E4F10}", 0, 0, code) != ERROR_SUCCESS) {
@@ -136,13 +194,12 @@ void Uninstall(HWND hwnd) {
                 L"解除安裝 Zhuin", MB_ICONINFORMATION | MB_OK);
     return;
   }
-  if (MessageBoxW(hwnd, L"確定要解除安裝 Zhuin 注音輸入法嗎？\n\n使用者資料（自訂詞彙、學習紀錄）會保留在 %APPDATA%\\Zhuin，"
-                        L"重新安裝後可繼續使用。",
-                  L"解除安裝 Zhuin", MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON2) != IDYES)
-    return;
+  const int purge = AskUninstallPurgeChoice(hwnd);
+  if (purge < 0) return;
   // Progress only, no further prompts: files that running programs still use are removed at the
   // next restart instead of asking to close those programs (the MSI suppresses the restart prompt).
-  std::wstring args = std::wstring(L"/x ") + code + L" /passive /norestart";
+  std::wstring args = std::wstring(L"/x ") + code + L" /passive /norestart ZHUIN_PURGE_DATA=" +
+                      (purge ? L"1" : L"0");
   if (reinterpret_cast<INT_PTR>(
           ShellExecuteW(hwnd, L"open", SystemExePath(L"msiexec.exe").c_str(), args.c_str(), nullptr, SW_SHOWNORMAL)) <= 32) {
     MessageBoxW(hwnd, L"無法啟動 Windows Installer。", L"解除安裝 Zhuin", MB_ICONERROR | MB_OK);
@@ -150,92 +207,6 @@ void Uninstall(HWND hwnd) {
   }
   // Close so this program's files are not in use while they are removed.
   if (hwnd) DestroyWindow(hwnd);
-}
-
-// ---- Installer helper: retire older versions
-
-// Run by the installer (deferred, elevated) after the new version's files are in place and
-// registered: every older version under Program Files\Zhuin (other than `keep`) is moved out of
-// the way. Files that running programs still use cannot be deleted, but they can be renamed;
-// they are then deleted at the next restart. Removing the old product afterwards finds nothing
-// in use, so Windows Installer does not ask to close programs.
-void RetirePath(const std::wstring& path, bool dir) {
-  if (dir) {
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((path + L"\\*").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-      do {
-        const std::wstring name = fd.cFileName;
-        if (name == L"." || name == L"..") continue;
-        // A link (junction, symbolic link) is removed itself, never followed: this runs as
-        // SYSTEM, and what a link points to is not ours to delete.
-        const bool link = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        const bool sub = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        if (link) {
-          const std::wstring p = path + L"\\" + name;
-          if (sub) RemoveDirectoryW(p.c_str());
-          else DeleteFileW(p.c_str());
-          continue;
-        }
-        RetirePath(path + L"\\" + name, sub);
-      } while (FindNextFileW(h, &fd));
-      FindClose(h);
-    }
-    if (!RemoveDirectoryW(path.c_str())) MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-    return;
-  }
-  SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
-  // Rename first: a file that is deleted while open keeps its name until it is closed.
-  const std::wstring old = path + L".old" + std::to_wstring(GetTickCount64());
-  if (MoveFileExW(path.c_str(), old.c_str(), 0)) {
-    if (!DeleteFileW(old.c_str())) MoveFileExW(old.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-  } else if (!DeleteFileW(path.c_str())) {
-    MoveFileExW(path.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-  }
-}
-
-// The installer passes "<folder>\." (a folder ending in a backslash before the closing quote
-// would escape the quote): drop the "." and the separators.
-std::wstring NoTrailingSlash(std::wstring p) {
-  if (p.size() >= 2 && p.back() == L'.' && (p[p.size() - 2] == L'\\' || p[p.size() - 2] == L'/')) p.pop_back();
-  while (!p.empty() && (p.back() == L'\\' || p.back() == L'/')) p.pop_back();
-  return p;
-}
-
-int RetireOldVersions(std::wstring installDir, std::wstring keepDir) {
-  installDir = NoTrailingSlash(installDir);
-  keepDir = NoTrailingSlash(keepDir);
-  auto lower = [](std::wstring s) {
-    for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
-    return s;
-  };
-  // Only ever touch ...\Zhuin, and only when the version to keep is directly inside it.
-  if (installDir.size() < 7 || lower(installDir.substr(installDir.size() - 6)) != L"\\zhuin") return 1;
-  if (lower(keepDir.substr(0, keepDir.find_last_of(L'\\'))) != lower(installDir)) return 1;
-  const DWORD attrs = GetFileAttributesW(installDir.c_str());
-  if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;  // not a plain folder
-  const DWORD keepAttrs = GetFileAttributesW(keepDir.c_str());
-  if (keepAttrs == INVALID_FILE_ATTRIBUTES || (keepAttrs & FILE_ATTRIBUTE_REPARSE_POINT)) return 1;
-  const std::wstring keepName = lower(keepDir.substr(keepDir.find_last_of(L'\\') + 1));
-  WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileW((installDir + L"\\*").c_str(), &fd);
-  if (h == INVALID_HANDLE_VALUE) return 0;
-  do {
-    const std::wstring name = fd.cFileName;
-    if (name == L"." || name == L".." || lower(name) == keepName) continue;
-    // Program Files\Zhuin\update: the installer running right now may come from there, and it holds
-    // the state of silent updates. A plain folder of that name is kept (removed when uninstalling).
-    if (lower(name) == L"update" && !(fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-    const std::wstring p = installDir + L"\\" + name;
-    if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {  // a link: remove it, do not follow it
-      if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) RemoveDirectoryW(p.c_str());
-      else DeleteFileW(p.c_str());
-      continue;
-    }
-    RetirePath(p, (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
-  } while (FindNextFileW(h, &fd));
-  FindClose(h);
-  return 0;
 }
 
 // ---- Installer helper: after an upgrade, restart the programs that still use the old version
@@ -2129,8 +2100,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
   }
   if (hasFlag(L"/enable")) return AddToKeyboards() ? 0 : 1;
   if (hasFlag(L"/disable")) return RemoveFromKeyboards() ? 0 : 1;
+  if (hasFlag(L"/purge-user")) {
+    PurgeCurrentUserData();
+    return 0;
+  }
   if (hasFlag(L"/default")) return MakeDefault() ? 0 : 1;
-  if (hasFlag(L"/uninstall")) {  // the Start menu's "Uninstall Zhuin"
+  if (hasFlag(L"/uninstall")) {  // Start menu / Windows Settings "Uninstall Zhuin"
+    g_hInst = inst;
+    using SetCtx = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    auto setCtx = reinterpret_cast<SetCtx>(
+        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext")));
+    if (!setCtx || !setCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) SetProcessDPIAware();
     Uninstall(nullptr);
     return 0;
   }

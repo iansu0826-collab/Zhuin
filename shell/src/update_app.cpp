@@ -186,8 +186,11 @@ void UnregisterTasks() {
     Com<ITaskService> service;
     Com<ITaskFolder> folder, root;
     if (OpenTaskFolder(&service, &folder, false)) {
-      folder->DeleteTask(_bstr_t(kCheckTask), 0);
-      folder->DeleteTask(_bstr_t(kInstallTask), 0);
+      for (const wchar_t* name : {kCheckTask, kInstallTask}) {
+        Com<IRegisteredTask> t;
+        if (SUCCEEDED(folder->GetTask(_bstr_t(name), &t)) && t) t->Stop(0);
+        folder->DeleteTask(_bstr_t(name), 0);
+      }
       if (SUCCEEDED(service->GetFolder(_bstr_t(L"\\"), &root))) root->DeleteFolder(_bstr_t(kTaskFolder), 0);
     }
   }

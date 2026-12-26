@@ -12,6 +12,7 @@ endif()
 add_library(zhuin_tip SHARED
   src/dllmain.cpp
   src/register.cpp
+  src/uninstall_clean.cpp
   src/text_service.cpp
   src/display_attr.cpp
   src/lang_bar.cpp
@@ -46,7 +47,7 @@ else()
 endif()
 
 # Settings program (x64 build is installed once; both TIP DLLs launch it).
-add_executable(zhuin_settings WIN32 src/settings_app.cpp src/settings_ui.cpp src/tour_ui.cpp src/xray_window.cpp src/help.cpp src/theme.cpp src/candidate_window.cpp src/settings.cpp src/update_core.cpp src/zhuin.rc src/zhuin_settings.manifest)
+add_executable(zhuin_settings WIN32 src/settings_app.cpp src/uninstall_clean.cpp src/settings_ui.cpp src/tour_ui.cpp src/xray_window.cpp src/help.cpp src/theme.cpp src/candidate_window.cpp src/settings.cpp src/update_core.cpp src/zhuin.rc src/zhuin_settings.manifest)
 target_include_directories(zhuin_settings PRIVATE include src)
 target_compile_definitions(zhuin_settings PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(zhuin_settings PRIVATE comctl32 comdlg32 user32 gdi32 shell32 ole32 advapi32 msi rstrtmgr userenv bcrypt version)
@@ -73,6 +74,13 @@ add_executable(zhuin_update_test WIN32 EXCLUDE_FROM_ALL src/update_app.cpp src/u
 target_compile_definitions(zhuin_update_test PRIVATE ZHUIN_UPDATE_TEST)
 add_executable(zhuin_update_tests tests/update_tests.cpp src/update_core.cpp)  # unit tests
 target_compile_definitions(zhuin_update_tests PRIVATE ZHUIN_UPDATE_TEST)
+add_executable(zhuin_uninstall_tests tests/uninstall_tests.cpp src/uninstall_clean.cpp)
+target_include_directories(zhuin_uninstall_tests PRIVATE src)
+target_compile_definitions(zhuin_uninstall_tests PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+target_link_libraries(zhuin_uninstall_tests PRIVATE user32 advapi32 shell32 ole32)
+if(MSVC)
+  target_compile_options(zhuin_uninstall_tests PRIVATE /utf-8 /W4 /EHsc)
+endif()
 foreach(t zhuin_update zhuin_update_test zhuin_update_tests)
   target_include_directories(${t} PRIVATE src)
   target_compile_definitions(${t} PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)

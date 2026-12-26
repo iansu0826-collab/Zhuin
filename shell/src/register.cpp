@@ -1,5 +1,6 @@
 // COM + TSF registration (regsvr32 zhuin_tip.dll).
 #include "globals.h"
+#include "uninstall_clean.h"
 #include <string>
 #include <vector>
 
@@ -125,10 +126,67 @@ STDAPI DllUnregisterServer() {
   }
   if (SUCCEEDED(init)) CoUninitialize();
 
-  std::wstring clsid = L"Software\\Classes\\CLSID\\" + GuidString(c_clsidZhuin);
-  LONG r1 = RegDeleteKeyW(HKEY_LOCAL_MACHINE, (clsid + L"\\InprocServer32").c_str());
-  if (r1 != ERROR_SUCCESS && r1 != ERROR_FILE_NOT_FOUND) hr = HRESULT_FROM_WIN32(r1);
-  LONG r2 = RegDeleteKeyW(HKEY_LOCAL_MACHINE, clsid.c_str());
-  if (r2 != ERROR_SUCCESS && r2 != ERROR_FILE_NOT_FOUND && SUCCEEDED(hr)) hr = HRESULT_FROM_WIN32(r2);
+  const std::wstring clsidStr = GuidString(c_clsidZhuin);
+  bool ok1 = DeleteRegTreeView(HKEY_LOCAL_MACHINE, L"Software\\Classes\\CLSID", clsidStr.c_str());
+  DeleteRegTreeView(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\CTF\\TIP", clsidStr.c_str());
+  if (!ok1 && SUCCEEDED(hr)) hr = E_FAIL;
   return hr;
+}
+
+// ---- MSI CustomAction exports (msi.dll loaded dynamically so normal IME hosts never load it)
+
+extern "C" UINT __stdcall ZhuinMsiAskPurge(ULONG hInstall) {
+  HMODULE msi = LoadLibraryExW(L"msi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!msi) return ERROR_SUCCESS;
+  using CreateRecFn = ULONG(WINAPI*)(UINT);
+  using SetStrFn = UINT(WINAPI*)(ULONG, UINT, LPCWSTR);
+  using ProcMsgFn = int(WINAPI*)(ULONG, LONG, ULONG);
+  using CloseFn = UINT(WINAPI*)(ULONG);
+  using SetPropFn = UINT(WINAPI*)(ULONG, LPCWSTR, LPCWSTR);
+  auto createRec = reinterpret_cast<CreateRecFn>(reinterpret_cast<void*>(GetProcAddress(msi, "MsiCreateRecord")));
+  auto setStr = reinterpret_cast<SetStrFn>(reinterpret_cast<void*>(GetProcAddress(msi, "MsiRecordSetStringW")));
+  auto procMsg = reinterpret_cast<ProcMsgFn>(reinterpret_cast<void*>(GetProcAddress(msi, "MsiProcessMessage")));
+  auto closeH = reinterpret_cast<CloseFn>(reinterpret_cast<void*>(GetProcAddress(msi, "MsiCloseHandle")));
+  auto setProp = reinterpret_cast<SetPropFn>(reinterpret_cast<void*>(GetProcAddress(msi, "MsiSetPropertyW")));
+
+  UINT ret = ERROR_SUCCESS;
+  if (createRec && setStr && procMsg && closeH && setProp) {
+    const ULONG rec = createRec(1);
+    if (rec) {
+      setStr(rec, 0, L"[1]");
+      setStr(rec, 1,
+             L"是否要保留個人化資料（設定檔、自訂詞彙、快捷文字與學習紀錄）？\n\n"
+             L"• 按「是」：保留個人化資料（日後重新安裝可繼續使用）\n"
+             L"• 按「否」：不保留，永久刪除所有個人化資料、資料夾與註冊表規則（無法復原）\n"
+             L"• 按「取消」：取消解除安裝");
+      constexpr LONG kInstallMessageUser = 0x03000000L;
+      const int ans = procMsg(hInstall, kInstallMessageUser | MB_YESNOCANCEL | MB_ICONQUESTION | MB_DEFBUTTON1, rec);
+      closeH(rec);
+      if (ans == IDCANCEL) ret = ERROR_INSTALL_USEREXIT;
+      else if (ans == IDNO) setProp(hInstall, L"ZHUIN_PURGE_DATA", L"1");
+      else setProp(hInstall, L"ZHUIN_PURGE_DATA", L"0");
+    }
+  }
+  FreeLibrary(msi);
+  return ret;
+}
+
+extern "C" UINT __stdcall ZhuinMsiPurgeUser(ULONG) {
+  PurgeCurrentUserData();
+  return ERROR_SUCCESS;
+}
+
+extern "C" UINT __stdcall ZhuinMsiCleanMachine(ULONG hInstall) {
+  std::wstring dir;
+  if (HMODULE msi = LoadLibraryExW(L"msi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+    using GetPropFn = UINT(WINAPI*)(ULONG, LPCWSTR, LPWSTR, DWORD*);
+    if (auto getProp = reinterpret_cast<GetPropFn>(reinterpret_cast<void*>(GetProcAddress(msi, "MsiGetPropertyW")))) {
+      wchar_t buf[MAX_PATH * 2] = {};
+      DWORD len = MAX_PATH * 2;
+      if (getProp(hInstall, L"CustomActionData", buf, &len) == ERROR_SUCCESS) dir.assign(buf, len);
+    }
+    FreeLibrary(msi);
+  }
+  CleanMachineResidue(dir);
+  return ERROR_SUCCESS;
 }

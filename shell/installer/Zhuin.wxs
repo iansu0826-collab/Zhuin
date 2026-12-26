@@ -34,10 +34,11 @@
       <DialogRef Id="VerifyReadyDlg" />
       <DialogRef Id="ExitDialog" />
       <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ZhuinWelcomeDlg" Order="1" Condition="NOT Installed OR PATCH" />
-      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed AND NOT PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="ZhuinRemoveDlg" Order="2" Condition="Installed AND NOT PATCH AND WixUI_InstallMode=&quot;Remove&quot;" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="3" Condition="Installed AND NOT PATCH AND WixUI_InstallMode&lt;&gt;&quot;Remove&quot;" />
       <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
-      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="ZhuinRemoveDlg" />
       <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
       <!-- Finish: offer to restart programs that still use the old version; open the quick start
            if the box is ticked (ticked on a first install). Runs as the user. -->
@@ -64,6 +65,29 @@
           <Text SourceFile="$(SrcDir)\welcome.rtf" />
         </Control>
       </Dialog>
+      <Dialog Id="ZhuinRemoveDlg" Width="370" Height="270" Title="!(loc.RemoveDlg_Title)">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no" Text="!(loc.MaintenanceTypeDlgBannerBitmap)" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="8" Width="330" Height="16" Transparent="yes" NoPrefix="yes" Text="{\WixUI_Font_Title}!(loc.RemoveDlgHeader)" />
+        <Control Id="Description" Type="Text" X="25" Y="25" Width="330" Height="16" Transparent="yes" NoPrefix="yes" Text="!(loc.RemoveDlgSub)" />
+        <Control Id="PurgeGroup" Type="RadioButtonGroup" X="25" Y="62" Width="320" Height="130" Property="ZHUIN_UI_PURGE">
+          <RadioButtonGroup Property="ZHUIN_UI_PURGE">
+            <RadioButton Value="0" X="0" Y="0" Width="315" Height="44" Text="!(loc.RemoveKeepRadio)" />
+            <RadioButton Value="1" X="0" Y="54" Width="315" Height="56" Text="!(loc.RemovePurgeRadio)" />
+          </RadioButtonGroup>
+        </Control>
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="!(loc.WixUIBack)">
+          <Publish Event="NewDialog" Value="MaintenanceTypeDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Text="!(loc.WixUINext)">
+          <Publish Property="ZHUIN_PURGE_DATA" Value="[ZHUIN_UI_PURGE]" Order="1" />
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
       <Dialog Id="ZhuinFatalError" Width="370" Height="270" Title="!(loc.FatalError_Title)">
         <Control Id="Finish" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="!(loc.WixUIFinish)">
           <Publish Event="EndDialog" Value="Exit" />
@@ -87,6 +111,12 @@
     </UI>
     <UIRef Id="WixUI_Common" />
     <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- Hide the default MSI ARP entry (which skips UI on uninstall) in favour of UninstallEntry below,
+         so Windows Settings > Installed apps launches zhuin_settings.exe /uninstall as step 1. -->
+    <Property Id="ARPSYSTEMCOMPONENT" Value="1" />
+    <Property Id="ZHUIN_UI_PURGE" Value="0" />
+    <!-- 0 = keep personal data, 1 = permanently delete all personal data, folders, files & registry rules. -->
+    <Property Id="ZHUIN_PURGE_DATA" Secure="yes" />
     <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="!(loc.QuickStartCheckBox)" />
     <SetProperty Id="WIXUI_EXITDIALOGOPTIONALTEXT" Action="SetExitTextNew" Value="!(loc.ExitTextNew)" After="FindRelatedProducts"
                  Sequence="ui" Condition="NOT WIX_UPGRADE_DETECTED" />
@@ -153,8 +183,21 @@
         <Shortcut Id="KeyboardShortcut" Directory="StartMenuDir" Name="Zhuin 觸控鍵盤" Target="[X64DIR]zhuin_keyboard.exe"
                   WorkingDirectory="X64DIR" Icon="ZhuinIcon" />
         <Shortcut Id="UninstallShortcut" Directory="StartMenuDir" Name="解除安裝 Zhuin" Target="[X64DIR]zhuin_settings.exe"
-                  Arguments="/uninstall" Description="解除安裝 Zhuin（保留學習資料）" Icon="ZhuinIcon" />
+                  Arguments="/uninstall" Description="解除安裝 Zhuin 注音輸入法" Icon="ZhuinIcon" />
         <RemoveFolder Id="RemoveStartMenuDir" Directory="StartMenuDir" On="uninstall" />
+      </Component>
+      <Component Id="UninstallEntry" Directory="INSTALLFOLDER" Guid="D4E7B9A1-5C2F-4E83-9A1B-6F3C8D2E1A70">
+        <RegistryKey Root="HKLM" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\Zhuin">
+          <RegistryValue Name="DisplayName" Type="string" Value="Zhuin 注音輸入法" KeyPath="yes" />
+          <RegistryValue Name="DisplayVersion" Type="string" Value="$(Version)" />
+          <RegistryValue Name="Publisher" Type="string" Value="Zhuin" />
+          <RegistryValue Name="DisplayIcon" Type="string" Value="[X64DIR]zhuin_settings.exe,0" />
+          <RegistryValue Name="InstallLocation" Type="string" Value="[VERSIONDIR]" />
+          <RegistryValue Name="UninstallString" Type="string" Value="&quot;[X64DIR]zhuin_settings.exe&quot; /uninstall" />
+          <RegistryValue Name="QuietUninstallString" Type="string" Value="&quot;[System64Folder]msiexec.exe&quot; /x [ProductCode] /qn /norestart" />
+          <RegistryValue Name="NoModify" Type="integer" Value="1" />
+          <RegistryValue Name="NoRepair" Type="integer" Value="1" />
+        </RegistryKey>
       </Component>
     </ComponentGroup>
 
@@ -257,6 +300,13 @@
                   ExeCommand="/register-tasks" />
     <CustomAction Id="UnregisterTasks" FileRef="UpdateExeFile" Execute="deferred" Impersonate="no" Return="ignore"
                   ExeCommand="/unregister-tasks" />
+    <!-- Uninstaller custom action helpers (exported by zhuin_tip.dll; zero extra DLL dependencies). -->
+    <Binary Id="ZhuinCaDll" SourceFile="$(DistDir)\x64\zhuin_tip.dll" />
+    <CustomAction Id="AskPurgeBasicUI" BinaryRef="ZhuinCaDll" DllEntry="ZhuinMsiAskPurge" Execute="immediate" Return="check" />
+    <CustomAction Id="PurgeUser" BinaryRef="ZhuinCaDll" DllEntry="ZhuinMsiPurgeUser" Execute="deferred" Impersonate="yes" Return="ignore" />
+    <SetProperty Id="CleanMachine" Value="[INSTALLFOLDER]." Before="CleanMachine" Sequence="execute"
+                 Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    <CustomAction Id="CleanMachine" BinaryRef="ZhuinCaDll" DllEntry="ZhuinMsiCleanMachine" Execute="deferred" Impersonate="no" Return="ignore" />
     <!-- From the last page (see ZhuinUI). -->
     <CustomAction Id="AfterInstall" FileRef="SettingsExeFile" Return="asyncNoWait"
                   ExeCommand="/after-install &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot;" />
@@ -264,6 +314,8 @@
                   ExeCommand="/after-install &quot;[INSTALLFOLDER].&quot; &quot;[VERSIONDIR].&quot; /welcome" />
 
     <InstallExecuteSequence>
+      <Custom Action="AskPurgeBasicUI" Before="InstallInitialize"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT ZHUIN_PURGE_DATA AND UILevel&gt;2" />
       <!-- A silent update runs as SYSTEM, whose keyboard list is nobody's; the user's already has Zhuin. -->
       <Custom Action="EnableForUser" After="InstallFinalize" Condition="NOT REMOVE AND NOT ZHUIN_SILENT_UPDATE" />
       <Custom Action="RollbackRegTip64" After="InstallFiles" Condition="NOT REMOVE" />
@@ -278,6 +330,9 @@
       <Custom Action="UnregisterTasks" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="UnregTip64" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="UnregTip86" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="PurgeUser" After="RemoveFolders"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND ZHUIN_PURGE_DATA=&quot;1&quot;" />
+      <Custom Action="CleanMachine" After="RemoveFolders" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
   </Package>
 </Wix>

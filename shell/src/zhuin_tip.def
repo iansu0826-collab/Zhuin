@@ -1,6 +1,9 @@
 LIBRARY zhuin_tip
 EXPORTS
-  DllGetClassObject   PRIVATE
-  DllCanUnloadNow     PRIVATE
-  DllRegisterServer   PRIVATE
-  DllUnregisterServer PRIVATE
+  DllGetClassObject     PRIVATE
+  DllCanUnloadNow       PRIVATE
+  DllRegisterServer     PRIVATE
+  DllUnregisterServer   PRIVATE
+  ZhuinMsiAskPurge
+  ZhuinMsiPurgeUser
+  ZhuinMsiCleanMachine

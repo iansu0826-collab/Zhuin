@@ -162,15 +162,50 @@ Start-Sleep -Seconds 600
   $msi = $up
 }
 
-Write-Host '--- uninstall'
-$p = Start-Process msiexec.exe -ArgumentList '/x', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$env:RUNNER_TEMP\zhuin-uninstall.log`"" -Wait -PassThru
-Check "msiexec /x exit code ($($p.ExitCode))" ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)
-Check 'COM server unregistered' (-not (Test-Path "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid"))
-Check 'TSF profile removed' (-not (Test-Path $tip))
-Check 'update tasks removed' (-not (Get-ScheduledTask -TaskPath '\Zhuin\' -ErrorAction SilentlyContinue))
-Check 'agreement to silent updates removed' (-not (Test-Path 'HKLM:\SOFTWARE\Zhuin\Update') -and -not (Test-Path "$root\update"))
-Check 'install folder removed or emptied' (-not (Test-Path "$dest\x64\zhuin_tip.dll"))
-Write-Host "INFO  Zhuin in the user's keyboard list after uninstall: $((UserTips) -match [regex]::Escape($tipId))"
+Write-Host '--- uninstall (default: keep personal data)'
+$userDir = "$env:APPDATA\Zhuin"
+$localDir = "$env:LOCALAPPDATA\Zhuin"
+$backupUser = Join-Path ([IO.Path]::GetTempPath()) "zhuin-smoke-backup-$([Guid]::NewGuid())"
+$hadUser = Test-Path $userDir
+if ($hadUser) { Copy-Item $userDir $backupUser -Recurse -Force }
+try {
+  New-Item -ItemType Directory -Force $userDir, "$localDir\updates" | Out-Null
+  "[Zhuin]`r`nLearn=1`r`n" | Set-Content "$userDir\settings.ini" -Encoding UTF8
+  "Mode=0`r`n" | Set-Content "$userDir\update.ini" -Encoding UTF8
+  "LastCheck=1`r`n" | Set-Content "$localDir\update_state.ini" -Encoding UTF8
+
+  $p = Start-Process msiexec.exe -ArgumentList '/x', "`"$msi`"", '/qn', '/norestart', '/l*v', "`"$env:RUNNER_TEMP\zhuin-uninstall.log`"" -Wait -PassThru
+  Check "msiexec /x exit code ($($p.ExitCode))" ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)
+  Check 'COM server unregistered (64-bit & 32-bit)' (-not (Test-Path "Registry::HKEY_CLASSES_ROOT\CLSID\$clsid") -and -not (Test-Path "HKLM:\SOFTWARE\WOW6432Node\Classes\CLSID\$clsid"))
+  Check 'TSF profile & TIP trees removed (64-bit & 32-bit)' (-not (Test-Path "HKLM:\SOFTWARE\Microsoft\CTF\TIP\$clsid") -and -not (Test-Path "HKLM:\SOFTWARE\WOW6432Node\Microsoft\CTF\TIP\$clsid"))
+  Check 'HKLM\SOFTWARE\Zhuin and Uninstall\Zhuin removed' (-not (Test-Path 'HKLM:\SOFTWARE\Zhuin') -and -not (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zhuin'))
+  Check 'update tasks removed' (-not (Get-ScheduledTask -TaskPath '\Zhuin\' -ErrorAction SilentlyContinue))
+  Check 'agreement to silent updates removed' (-not (Test-Path 'HKLM:\SOFTWARE\Zhuin\Update') -and -not (Test-Path "$root\update"))
+  Check 'install folder removed or emptied' (-not (Test-Path "$dest\x64\zhuin_tip.dll"))
+  Check 'personal data kept by default' (Test-Path "$userDir\settings.ini")
+  Write-Host "INFO  Zhuin in the user's keyboard list after uninstall: $((UserTips) -match [regex]::Escape($tipId))"
+
+  Write-Host '--- reinstall & uninstall with ZHUIN_PURGE_DATA=1 (permanently delete everything)'
+  $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$msi`"", '/qn', '/norestart' -Wait -PassThru
+  Check "reinstall exit code ($($p.ExitCode))" ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)
+  Check 'custom Uninstall\Zhuin ARP entry registered' ((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zhuin' -ErrorAction SilentlyContinue).UninstallString -like '*zhuin_settings.exe*/uninstall*')
+  New-Item -ItemType Directory -Force "$userDir\before-import", "$localDir\updates" | Out-Null
+  "trace" | Set-Content "$env:TEMP\zhuin-trace.log" -Encoding UTF8
+  "part" | Set-Content "$localDir\updates\partial.part" -Encoding UTF8
+  $p = Start-Process msiexec.exe -ArgumentList '/x', "`"$msi`"", '/qn', '/norestart', 'ZHUIN_PURGE_DATA=1', '/l*v', "`"$env:RUNNER_TEMP\zhuin-purge.log`"" -Wait -PassThru
+  Check "purge uninstall exit code ($($p.ExitCode))" ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010)
+  Check '%APPDATA%\Zhuin permanently deleted' (-not (Test-Path $userDir))
+  Check '%LOCALAPPDATA%\Zhuin permanently deleted' (-not (Test-Path $localDir))
+  Check '%TEMP%\zhuin-trace.log permanently deleted' (-not (Test-Path "$env:TEMP\zhuin-trace.log"))
+  Check 'HKLM registry trees completely removed' (-not (Test-Path 'HKLM:\SOFTWARE\Zhuin') -and -not (Test-Path "HKLM:\SOFTWARE\Microsoft\CTF\TIP\$clsid") -and -not (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Zhuin'))
+} finally {
+  Remove-Item $userDir -Recurse -Force -ErrorAction SilentlyContinue
+  if ($hadUser -and (Test-Path $backupUser)) {
+    Move-Item $backupUser $userDir -Force
+  } else {
+    Remove-Item $backupUser -Recurse -Force -ErrorAction SilentlyContinue
+  }
+}
 
 if ($fail -gt 0) {
   Write-Host "`n$fail check(s) failed. Install log:"

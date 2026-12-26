@@ -263,9 +263,9 @@ const std::vector<HelpTopic> kTopics = {
      L"檔案總管、工作列與開始功能表不會被關閉，下次登入後使用新版；"
      L"其他已開著的程式，安裝程式會列出名稱，關閉再打開後生效。設定「關於」會顯示目前的版本。"},
     {kSystem, L"解除安裝",
-     L"解除安裝 移除 刪除程式 卸載 uninstall remove",
+     L"解除安裝 移除 刪除程式 卸載 清除 註冊表 uninstall remove purge",
      L"開始功能表 Zhuin →「解除安裝 Zhuin」、設定「關於」→ 解除安裝，或 Windows 設定 → 應用程式 → Zhuin 注音輸入法。不需要關閉其他程式。"
-     L"使用者資料（自訂詞彙、學習紀錄）會保留。"},
+     L"解除安裝的第一步可選擇保留個人化資料（設定檔、自訂詞彙、快捷文字與學習紀錄），或選擇不保留並將所有資料夾、檔案與註冊表規則永久刪除。"},
 };
 
 // Lower case, full-width ASCII as half-width; spaces and most punctuation dropped.

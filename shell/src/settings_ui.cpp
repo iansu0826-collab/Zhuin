@@ -852,7 +852,7 @@ void SettingsUI::BuildPages() {
                           L"Emoji 與罕用字讀音：Unicode CLDR & Unihan（Unicode-3.0，輔以 pypinyin MIT）\n"
                           L"英文詞頻表：Hermit Dave / FrequencyWords OpenSubtitles 2018（CC BY-SA 4.0）\n"
                           L"Rust 相依套件（memmap2、libc 等，MIT / Apache-2.0 / ISC）：詳見 THIRD_PARTY_NOTICES.txt"),
-                     button(L"解除安裝 Zhuin", L"自訂詞彙與學習紀錄會保留在使用者資料夾", L"解除安裝…", Action::Uninstall, true)}});
+                     button(L"解除安裝 Zhuin", L"第一步可選擇保留或永久刪除個人化設定、自訂詞彙與學習紀錄", L"解除安裝…", Action::Uninstall, true)}});
   // A line under each page title.
   const std::pair<const wchar_t*, const wchar_t*> subtitles[] = {
       {L"一般", L"選字鍵、輸入模式、鍵盤清單與這個設定視窗的外觀"},
