@@ -1,12 +1,11 @@
 #include "theme.h"
+#include "ui_util.h"
 
 #include <algorithm>
 #include <cmath>
 #include <iterator>
 
 namespace {
-
-HMODULE SystemLib(const wchar_t* name) { return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); }
 
 template <class Fn>
 Fn Proc(HMODULE m, const char* name) {

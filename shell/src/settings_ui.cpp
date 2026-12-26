@@ -8,6 +8,7 @@
 
 #include "candidate_window.h"
 #include "help.h"
+#include "ui_util.h"
 
 namespace {
 const wchar_t kFont[] = L"Microsoft JhengHei UI";
@@ -22,76 +23,13 @@ constexpr float kCardGap = 10;   // between groups of cards (cards inside a grou
 constexpr float kRadius = 8;     // cards and groups
 constexpr float kToggleW = 40, kToggleH = 20;
 
-template <class T>
-void Release(T*& p) {
-  if (p) {
-    p->Release();
-    p = nullptr;
-  }
-}
-
-HMODULE SystemLib(const wchar_t* name) { return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); }
-
 D2D1_COLOR_F Color(COLORREF c, float a = 1.0f) {
   return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, a);
 }
 
-COLORREF Mix(COLORREF a, COLORREF b, float t) {
-  auto m = [t](int x, int y) { return static_cast<BYTE>(x + (y - x) * t + 0.5f); };
-  return RGB(m(GetRValue(a), GetRValue(b)), m(GetGValue(a), GetGValue(b)), m(GetBValue(a), GetBValue(b)));
-}
-
-DWORD UserDword(const wchar_t* key, const wchar_t* name, DWORD fallback) {
-  DWORD v = 0, size = sizeof(v);
-  if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS) return v;
-  return fallback;
-}
-
-bool HighContrast() {
-  HIGHCONTRASTW hc = {sizeof(hc), 0, nullptr};
-  return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
-}
-
-// Settings > Accessibility > Text size (100% - 225%).
-float WindowsTextScale() {
-  const DWORD v = UserDword(L"Software\\Microsoft\\Accessibility", L"TextScaleFactor", 100);
-  return std::clamp(static_cast<float>(v), 100.0f, 225.0f) / 100.0f;
-}
-
 D2D1_RECT_F R(const SettingsUI::Rect& r) { return D2D1::RectF(r.left, r.top, r.right, r.bottom); }
 
-// Animations: milliseconds from a high-resolution clock; progress 0..1 (1 = done or not running).
-double NowMs() {
-  static LARGE_INTEGER freq = [] {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    return f;
-  }();
-  LARGE_INTEGER c;
-  QueryPerformanceCounter(&c);
-  return static_cast<double>(c.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
-}
-float Progress(double start, double ms) {
-  if (start <= 0) return 1;
-  return static_cast<float>(std::clamp((NowMs() - start) / ms, 0.0, 1.0));
-}
-float EaseOut(float t) { return 1 - (1 - t) * (1 - t) * (1 - t); }
 constexpr double kPageMs = 230, kNavMs = 200, kToggleMs = 160;
-
-// The sample shown in the candidate window preview.
-CandidateList SampleList(const ZhuinSettings& s) {
-  CandidateList l;
-  if (s.emojiUnnumbered)
-    l.rows = {{L"1", L"這個"}, {L"2", L"這各"}, {L"3", L"個"}, {L"4", L"各"}, {L" ", L"😀"}, {L" ", L"👍"}, {L"5", L"iPhone"}};
-  else
-    l.rows = {{L"1", L"這個"}, {L"2", L"這各"}, {L"3", L"個"}, {L"4", L"各"}, {L"5", L"😀"}, {L"6", L"👍"}, {L"7", L"iPhone"}};
-  l.infos = {1 | 0x100, 1, 2 | 0x200, 2, 3, 3, 4};
-  l.selected = 0;
-  l.page = 0;
-  l.pages = 3;
-  l.reading = L"ㄓㄜˋ ㄍㄜˋ";
-  return l;
-}
 }  // namespace
 
 // Colours with their alpha: on Mica the background is transparent and cards are translucent
@@ -107,18 +45,18 @@ SettingsUI::SettingsUI() : sample_(std::make_unique<CandidateWindow>()) { s_ = L
 
 SettingsUI::~SettingsUI() {
   ReleaseFormats();
-  Release(dwrite_);
+  SafeRelease(dwrite_);
 }
 
 void SettingsUI::ReleaseFormats() {
-  Release(titleFmt_);
-  Release(appFmt_);
-  Release(bodyFmt_);
-  Release(smallFmt_);
-  Release(headerFmt_);
-  Release(iconFmt_);
-  Release(iconSmallFmt_);
-  Release(wrapFmt_);
+  SafeRelease(titleFmt_);
+  SafeRelease(appFmt_);
+  SafeRelease(bodyFmt_);
+  SafeRelease(smallFmt_);
+  SafeRelease(headerFmt_);
+  SafeRelease(iconFmt_);
+  SafeRelease(iconSmallFmt_);
+  SafeRelease(wrapFmt_);
 }
 
 bool SettingsUI::Init() {
@@ -281,9 +219,9 @@ void SettingsUI::RefreshSettingsLayout() {
 
 void SettingsUI::EnsureSystemTheme() const {
   if (sysThemeValid_) return;
-  sysHighContrast_ = HighContrast();
-  sysDark_ = UserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
-  sysAccent_ = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  sysHighContrast_ = IsHighContrastOn();
+  sysDark_ = ReadUserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
+  sysAccent_ = ReadUserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
   sysThemeValid_ = true;
 }
 
@@ -435,17 +373,17 @@ SettingsUI::Palette SettingsUI::Colors() const {
   CandidateWindow::PresetColors pr;
   if (CandidateWindow::Preset(EffectivePalette(), &pr)) {  // a fixed palette, always opaque
     COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : pr.accent, EffectiveShade());
-    if (pr.dark && chosen != CLR_INVALID) accent = Mix(accent, white, 0.3f);
-    const COLORREF card = pr.dark ? Mix(pr.bg, white, 0.05f) : Mix(pr.bg, white, 0.55f);
-    return {Mix(pr.bg, pr.text, pr.dark ? 0.0f : 0.025f),
+    if (pr.dark && chosen != CLR_INVALID) accent = MixColor(accent, white, 0.3f);
+    const COLORREF card = pr.dark ? MixColor(pr.bg, white, 0.05f) : MixColor(pr.bg, white, 0.55f);
+    return {MixColor(pr.bg, pr.text, pr.dark ? 0.0f : 0.025f),
             card,
-            Mix(pr.bg, pr.text, pr.dark ? 0.14f : 0.10f),
+            MixColor(pr.bg, pr.text, pr.dark ? 0.14f : 0.10f),
             pr.text,
             pr.label,
             accent,
             onAccent(accent),
-            pr.dark ? Mix(pr.bg, white, 0.09f) : Mix(pr.bg, white, 0.75f),
-            Mix(pr.bg, pr.text, pr.dark ? 0.22f : 0.18f),
+            pr.dark ? MixColor(pr.bg, white, 0.09f) : MixColor(pr.bg, white, 0.75f),
+            MixColor(pr.bg, pr.text, pr.dark ? 0.22f : 0.18f),
             pr.dark ? RGB(255, 153, 164) : RGB(196, 43, 28),
             pr.text,
             1, 1, 1, 1, 1, pr.dark ? 0.06f : 0.045f, pr.dark ? 0.10f : 0.07f, false};
@@ -453,7 +391,7 @@ SettingsUI::Palette SettingsUI::Colors() const {
   const COLORREF system = sysAccent_;
   const COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : system, EffectiveShade());
   if (Dark()) {
-    const COLORREF a = Mix(accent, white, 0.35f);
+    const COLORREF a = MixColor(accent, white, 0.35f);
     Palette p = {RGB(32, 32, 32),   RGB(43, 43, 43),   RGB(29, 29, 29), white,
                  RGB(200, 200, 200), a,                onAccent(a),
                  RGB(55, 55, 55),   RGB(70, 70, 70),   RGB(255, 153, 164), white,
@@ -1030,7 +968,7 @@ void SettingsUI::Layout() {
       sample_->SetFontSize(s_.fontSize);
       previewW_ = 0;
       previewH_ = 0;
-      sample_->DrawSample(nullptr, SampleList(s_), 0, 0, &previewW_, &previewH_);
+      sample_->DrawSample(nullptr, SampleCandidateList(s_.selectKeys, s_.emojiUnnumbered), 0, 0, &previewW_, &previewH_);
       const float avail = (x1 - x0) - 48;
       const float scale = previewW_ > avail && previewW_ > 0 ? avail / previewW_ : 1.0f;
       h = previewH_ * scale + lineBody + 40 + 32;  // a caption, then the sample on a backdrop
@@ -1236,7 +1174,7 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
       D2D1_MATRIX_3X2_F cur;
       rt->GetTransform(&cur);
       rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(ox, oy) * cur);
-      sample_->DrawSample(rt, SampleList(s_), 0, 0, nullptr, nullptr);
+      sample_->DrawSample(rt, SampleCandidateList(s_.selectKeys, s_.emojiUnnumbered), 0, 0, nullptr, nullptr);
       rt->SetTransform(cur);
       continue;
     }
@@ -1289,7 +1227,7 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
           const float t = on ? move : 1 - move;
           round(k, kToggleH / 2, p.accent, t);
           outline(k, kToggleH / 2, p.sub, 1 - t);
-          const COLORREF knob = Mix(p.sub, p.onAccent, t);
+          const COLORREF knob = MixColor(p.sub, p.onAccent, t);
           brush->SetColor(Color(knob));
           const float kx = (k.left + 10) + ((k.right - 10) - (k.left + 10)) * t;
           rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 5.0f + t, 5.0f + t), brush);

@@ -2,6 +2,7 @@
 #include "globals.h"
 #include "keyboard_ipc.h"
 #include "trace.h"
+#include "ui_util.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -42,16 +43,6 @@ constexpr unsigned kLearned = 0x200;
 // D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT (Windows 8.1+): colour emoji.
 constexpr D2D1_DRAW_TEXT_OPTIONS kColorFont = static_cast<D2D1_DRAW_TEXT_OPTIONS>(0x4);
 
-template <class T>
-void Release(T*& p) {
-  if (p) {
-    p->Release();
-    p = nullptr;
-  }
-}
-
-HMODULE SystemLib(const wchar_t* name) { return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); }
-
 template <class Fn>
 Fn Proc(HMODULE m, const char* name) {
   return m ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(m, name))) : nullptr;
@@ -65,22 +56,6 @@ bool Blank(const std::wstring& s) { return s.empty() || s == L" "; }
 
 D2D1_RECT_F ToD2D(float l, float t, float r, float b) { return D2D1::RectF(l, t, r, b); }
 
-double NowMs() {
-  static LARGE_INTEGER freq = [] {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    return f;
-  }();
-  LARGE_INTEGER c;
-  QueryPerformanceCounter(&c);
-  return static_cast<double>(c.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
-}
-// 0..1 since `start` (0 = not running: done).
-float Progress(double start, double ms) {
-  if (start <= 0) return 1;
-  return static_cast<float>(std::clamp((NowMs() - start) / ms, 0.0, 1.0));
-}
-float EaseOut(float t) { return 1 - (1 - t) * (1 - t) * (1 - t); }
 int Lerp(int a, int b, float t) { return a + static_cast<int>(std::lround((b - a) * t)); }
 
 }  // namespace
@@ -93,23 +68,23 @@ CandidateWindow::~CandidateWindow() {
   ReleaseTarget();
   ReleaseZoomTarget();
   ReleaseFormats();
-  Release(dwrite_);
-  Release(d2d_);
+  SafeRelease(dwrite_);
+  SafeRelease(d2d_);
   if (zoom_ && IsWindow(zoom_)) DestroyWindow(zoom_);
   if (hwnd_ && IsWindow(hwnd_)) DestroyWindow(hwnd_);
   if (gdiFont_) DeleteObject(gdiFont_);
 }
 
 void CandidateWindow::ReleaseTarget() {
-  Release(brush_);
-  Release(rt_);
+  SafeRelease(brush_);
+  SafeRelease(rt_);
   rtW_ = rtH_ = 0;
   rtDpi_ = 0;
 }
 
 void CandidateWindow::ReleaseZoomTarget() {
-  Release(zoomBrush_);
-  Release(zoomRt_);
+  SafeRelease(zoomBrush_);
+  SafeRelease(zoomRt_);
   zoomRtW_ = zoomRtH_ = 0;
   zoomRtDpi_ = 0;
 }
@@ -138,12 +113,12 @@ void CandidateWindow::SetStyle(const Style& s) {
 }
 
 void CandidateWindow::ReleaseFormats() {
-  Release(textFmt_);
-  Release(boldFmt_);
-  Release(labelFmt_);
-  Release(smallFmt_);
-  Release(readingFmt_);
-  Release(zoomFmt_);
+  SafeRelease(textFmt_);
+  SafeRelease(boldFmt_);
+  SafeRelease(labelFmt_);
+  SafeRelease(smallFmt_);
+  SafeRelease(readingFmt_);
+  SafeRelease(zoomFmt_);
 }
 
 bool CandidateWindow::EnsureWindow() {
@@ -206,8 +181,8 @@ bool CandidateWindow::EnsureFactories() {
   if (!d2create || !dwcreate ||
       FAILED(d2create(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), &opts, reinterpret_cast<void**>(&d2d_))) ||
       FAILED(dwcreate(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwrite_)))) {
-    Release(d2d_);
-    Release(dwrite_);
+    SafeRelease(d2d_);
+    SafeRelease(dwrite_);
     factoriesFailed_ = true;
     return false;
   }
@@ -1414,12 +1389,12 @@ bool WritePng(ID2D1Factory* d2d, const wchar_t* path, UINT w, UINT h, unsigned d
        SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(w, h)) &&
        SUCCEEDED(frame->SetPixelFormat(&fmt)) && SUCCEEDED(frame->WriteSource(bmp, nullptr)) &&
        SUCCEEDED(frame->Commit()) && SUCCEEDED(enc->Commit());
-  Release(frame);
-  Release(enc);
-  Release(stream);
-  Release(rt);
-  Release(bmp);
-  Release(wic);
+  SafeRelease(frame);
+  SafeRelease(enc);
+  SafeRelease(stream);
+  SafeRelease(rt);
+  SafeRelease(bmp);
+  SafeRelease(wic);
   return ok;
 }
 }  // namespace

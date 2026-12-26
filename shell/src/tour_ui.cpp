@@ -8,6 +8,7 @@
 #include <cwctype>
 
 #include "candidate_window.h"
+#include "ui_util.h"
 
 namespace {
 const wchar_t kFont[] = L"Microsoft JhengHei UI";
@@ -17,80 +18,11 @@ constexpr float kKeySize = 12.0f, kIconSize = 16, kIconBigSize = 22;
 constexpr float kRadius = 10, kCardRadius = 8, kToggleW = 40, kToggleH = 20;
 constexpr double kStepMs = 240, kRailMs = 200, kToggleMs = 160, kBadgeMs = 300;
 
-template <class T>
-void Release(T*& p) {
-  if (p) {
-    p->Release();
-    p = nullptr;
-  }
-}
-
-HMODULE SystemLib(const wchar_t* name) { return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); }
-
 D2D1_COLOR_F Color(COLORREF c, float a = 1.0f) {
   return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, a);
 }
 
-COLORREF Mix(COLORREF a, COLORREF b, float t) {
-  auto m = [t](int x, int y) { return static_cast<BYTE>(x + (y - x) * t + 0.5f); };
-  return RGB(m(GetRValue(a), GetRValue(b)), m(GetGValue(a), GetGValue(b)), m(GetBValue(a), GetBValue(b)));
-}
-
-DWORD UserDword(const wchar_t* key, const wchar_t* name, DWORD fallback) {
-  DWORD v = 0, size = sizeof(v);
-  if (RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, nullptr, &v, &size) == ERROR_SUCCESS) return v;
-  return fallback;
-}
-
-bool HighContrast() {
-  HIGHCONTRASTW hc = {sizeof(hc), 0, nullptr};
-  return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) && (hc.dwFlags & HCF_HIGHCONTRASTON);
-}
-
-float WindowsTextScale() {
-  const DWORD v = UserDword(L"Software\\Microsoft\\Accessibility", L"TextScaleFactor", 100);
-  return std::clamp(static_cast<float>(v), 100.0f, 175.0f) / 100.0f;
-}
-
 D2D1_RECT_F R(const TourUI::Rect& r) { return D2D1::RectF(r.left, r.top, r.right, r.bottom); }
-
-double NowMs() {
-  static LARGE_INTEGER freq = [] {
-    LARGE_INTEGER f;
-    QueryPerformanceFrequency(&f);
-    return f;
-  }();
-  LARGE_INTEGER c;
-  QueryPerformanceCounter(&c);
-  return static_cast<double>(c.QuadPart) * 1000.0 / static_cast<double>(freq.QuadPart);
-}
-
-float Progress(double start, double ms) {
-  if (start <= 0) return 1.0f;
-  return static_cast<float>(std::clamp((NowMs() - start) / ms, 0.0, 1.0));
-}
-
-float EaseOut(float t) { return 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t); }
-
-CandidateList SampleList(const ZhuinSettings& s) {
-  auto label = [&](size_t idx) -> std::wstring {
-    if (idx < s.selectKeys.size()) return std::wstring(1, s.selectKeys[idx]);
-    return std::to_wstring(idx + 1);
-  };
-  CandidateList l;
-  if (s.emojiUnnumbered)
-    l.rows = {{label(0), L"這個"}, {label(1), L"這各"}, {label(2), L"個"}, {label(3), L"各"},
-              {L" ", L"😀"},       {L" ", L"👍"},       {label(4), L"iPhone"}};
-  else
-    l.rows = {{label(0), L"這個"}, {label(1), L"這各"}, {label(2), L"個"}, {label(3), L"各"},
-              {label(4), L"😀"},   {label(5), L"👍"},   {label(6), L"iPhone"}};
-  l.infos = {1 | 0x100, 1, 2 | 0x200, 2, 3, 3, 4};
-  l.selected = 0;
-  l.page = 0;
-  l.pages = 3;
-  l.reading = L"ㄓㄜˋ ㄍㄜˋ";
-  return l;
-}
 
 }  // namespace
 
@@ -108,23 +40,23 @@ TourUI::TourUI() : sample_(std::make_unique<CandidateWindow>()) { s_ = LoadSetti
 
 TourUI::~TourUI() {
   ReleaseFormats();
-  Release(dwrite_);
+  SafeRelease(dwrite_);
 }
 
 void TourUI::ReleaseFormats() {
-  Release(heroTitleFmt_);
-  Release(brandFmt_);
-  Release(bodyFmt_);
-  Release(bodyBoldFmt_);
-  Release(smallFmt_);
-  Release(smallBoldFmt_);
-  Release(headerFmt_);
-  Release(keyFmt_);
-  Release(iconFmt_);
-  Release(iconBigFmt_);
-  Release(iconSmallFmt_);
-  Release(wrapFmt_);
-  Release(wrapSmallFmt_);
+  SafeRelease(heroTitleFmt_);
+  SafeRelease(brandFmt_);
+  SafeRelease(bodyFmt_);
+  SafeRelease(bodyBoldFmt_);
+  SafeRelease(smallFmt_);
+  SafeRelease(smallBoldFmt_);
+  SafeRelease(headerFmt_);
+  SafeRelease(keyFmt_);
+  SafeRelease(iconFmt_);
+  SafeRelease(iconBigFmt_);
+  SafeRelease(iconSmallFmt_);
+  SafeRelease(wrapFmt_);
+  SafeRelease(wrapSmallFmt_);
 }
 
 bool TourUI::Init() {
@@ -140,7 +72,7 @@ bool TourUI::Init() {
     if (SUCCEEDED(fonts->FindFamilyName(L"Segoe Fluent Icons", &index, &exists)) && exists) iconFont_ = L"Segoe Fluent Icons";
     fonts->Release();
   }
-  ts_ = WindowsTextScale();
+  ts_ = WindowsTextScale(175.0f);
   if (!CreateFormats()) return false;
   BuildSteps();
   completed_.assign(steps_.size(), false);
@@ -194,9 +126,9 @@ void TourUI::ReloadSettings() {
 
 void TourUI::EnsureSystemTheme() const {
   if (sysThemeValid_) return;
-  sysHighContrast_ = HighContrast();
-  sysDark_ = UserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
-  sysAccent_ = UserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
+  sysHighContrast_ = IsHighContrastOn();
+  sysDark_ = ReadUserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
+  sysAccent_ = ReadUserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
   sysThemeValid_ = true;
 }
 
@@ -215,7 +147,7 @@ void TourUI::SetSize(float wDip, float hDip) {
 }
 
 bool TourUI::RefreshTextScale() {
-  const float t = WindowsTextScale();
+  const float t = WindowsTextScale(175.0f);
   if (t == ts_ || !dwrite_) return false;
   ts_ = t;
   CreateFormats();
@@ -414,33 +346,33 @@ TourUI::Palette TourUI::Colors() const {
   CandidateWindow::PresetColors pr;
   if (CandidateWindow::Preset(EffectivePalette(), &pr)) {
     COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : pr.accent, EffectiveShade());
-    if (pr.dark && chosen != CLR_INVALID) accent = Mix(accent, white, 0.30f);
-    const COLORREF card = pr.dark ? Mix(pr.bg, white, 0.055f) : Mix(pr.bg, white, 0.62f);
-    const COLORREF rail = pr.dark ? Mix(pr.bg, black, 0.16f) : Mix(pr.bg, pr.text, 0.045f);
-    return {Mix(pr.bg, pr.text, pr.dark ? 0.0f : 0.02f),
+    if (pr.dark && chosen != CLR_INVALID) accent = MixColor(accent, white, 0.30f);
+    const COLORREF card = pr.dark ? MixColor(pr.bg, white, 0.055f) : MixColor(pr.bg, white, 0.62f);
+    const COLORREF rail = pr.dark ? MixColor(pr.bg, black, 0.16f) : MixColor(pr.bg, pr.text, 0.045f);
+    return {MixColor(pr.bg, pr.text, pr.dark ? 0.0f : 0.02f),
             rail,
             card,
-            Mix(pr.bg, pr.text, pr.dark ? 0.15f : 0.11f),
+            MixColor(pr.bg, pr.text, pr.dark ? 0.15f : 0.11f),
             pr.text,
             pr.label,
             accent,
             onAccent(accent),
-            pr.dark ? Mix(pr.bg, white, 0.10f) : Mix(pr.bg, white, 0.82f),
-            Mix(pr.bg, pr.text, pr.dark ? 0.24f : 0.20f),
+            pr.dark ? MixColor(pr.bg, white, 0.10f) : MixColor(pr.bg, white, 0.82f),
+            MixColor(pr.bg, pr.text, pr.dark ? 0.24f : 0.20f),
             pr.text,
             pr.dark ? RGB(108, 203, 95) : RGB(15, 123, 15),
             pr.dark ? RGB(28, 56, 30) : RGB(223, 246, 221),
             pr.dark ? RGB(252, 225, 0) : RGB(157, 93, 0),
             pr.dark ? RGB(67, 53, 25) : RGB(255, 244, 206),
-            pr.dark ? Mix(pr.bg, white, 0.12f) : white,
-            Mix(pr.bg, pr.text, pr.dark ? 0.26f : 0.22f),
-            Mix(pr.bg, pr.text, pr.dark ? 0.36f : 0.30f),
+            pr.dark ? MixColor(pr.bg, white, 0.12f) : white,
+            MixColor(pr.bg, pr.text, pr.dark ? 0.26f : 0.22f),
+            MixColor(pr.bg, pr.text, pr.dark ? 0.36f : 0.30f),
             1, 1, 1, 1, 1, 1, pr.dark ? 0.06f : 0.045f, pr.dark ? 0.11f : 0.08f, pr.dark, false};
   }
   const COLORREF system = sysAccent_;
   const COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : system, EffectiveShade());
   if (Dark()) {
-    const COLORREF a = Mix(accent, white, 0.32f);
+    const COLORREF a = MixColor(accent, white, 0.32f);
     Palette p = {RGB(28, 28, 30),  RGB(22, 22, 24),   RGB(42, 42, 45),   RGB(60, 60, 65),
                  white,            RGB(194, 194, 200), a,                onAccent(a),
                  RGB(54, 54, 58),  RGB(78, 78, 84),   white,
@@ -974,7 +906,7 @@ void TourUI::Layout() {
     sample_->SetStyle(cst);
     previewW_ = 0;
     previewH_ = 0;
-    sample_->DrawSample(nullptr, SampleList(s_), 0, 0, &previewW_, &previewH_);
+    sample_->DrawSample(nullptr, SampleCandidateList(s_.selectKeys, s_.emojiUnnumbered), 0, 0, &previewW_, &previewH_);
     const float avail = std::max(120.0f, colW - 36.0f);
     const float scale = previewW_ > avail && previewW_ > 0 ? avail / previewW_ : 1.0f;
     const float stageH = std::max(150.0f, previewH_ * scale + 56.0f);
@@ -1429,7 +1361,7 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
     D2D1_MATRIX_3X2_F cur;
     rt->GetTransform(&cur);
     rt->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) * D2D1::Matrix3x2F::Translation(sx, sy) * cur);
-    sample_->DrawSample(rt, SampleList(s_), 0, 0, nullptr, nullptr);
+    sample_->DrawSample(rt, SampleCandidateList(s_.selectKeys, s_.emojiUnnumbered), 0, 0, nullptr, nullptr);
     rt->SetTransform(cur);
   }
 
@@ -1494,7 +1426,7 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
           const float t = on ? move : 1.0f - move;
           fillRound(k, kToggleH / 2.0f, p.accent, t);
           strokeRound(k, kToggleH / 2.0f, p.sub, 1.0f - t);
-          brush->SetColor(Color(Mix(p.sub, p.onAccent, t)));
+          brush->SetColor(Color(MixColor(p.sub, p.onAccent, t)));
           const float kx = (k.left + 10.0f) + ((k.right - 10.0f) - (k.left + 10.0f)) * t;
           rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx, cy), 5.0f + t, 5.0f + t), brush);
         } else if (on) {

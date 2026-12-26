@@ -1,5 +1,6 @@
 #include "keyboard_window.h"
 #include "keyboard_ipc.h"
+#include "ui_util.h"
 
 #include <d2d1.h>
 #include <dwrite.h>
@@ -62,16 +63,6 @@ bool QueryPointerScreenPoint(UINT32 pointerId, POINT* pt) {
   *pt = info.ptPixelLocation;
   return true;
 }
-
-template <class T>
-void SafeRelease(T*& p) {
-  if (p) {
-    p->Release();
-    p = nullptr;
-  }
-}
-
-HMODULE SystemLib(const wchar_t* name) { return LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); }
 
 D2D1_COLOR_F ColorF(COLORREF c, float a = 1.0f) {
   return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, a);

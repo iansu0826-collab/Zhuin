@@ -24,6 +24,27 @@ struct CandidateList {
   std::wstring reading;         // Bopomofo of the word being replaced
 };
 
+// Build the sample candidate page shown in the Settings and Tour previews.
+inline CandidateList SampleCandidateList(const std::wstring& selectKeys, bool emojiUnnumbered) {
+  auto label = [&](size_t idx) -> std::wstring {
+    if (idx < selectKeys.size()) return std::wstring(1, selectKeys[idx]);
+    return std::to_wstring(idx + 1);
+  };
+  CandidateList l;
+  if (emojiUnnumbered)
+    l.rows = {{label(0), L"這個"}, {label(1), L"這各"}, {label(2), L"個"}, {label(3), L"各"},
+              {L" ", L"😀"},       {L" ", L"👍"},       {label(4), L"iPhone"}};
+  else
+    l.rows = {{label(0), L"這個"}, {label(1), L"這各"}, {label(2), L"個"}, {label(3), L"各"},
+              {label(4), L"😀"},   {label(5), L"👍"},   {label(6), L"iPhone"}};
+  l.infos = {1 | 0x100, 1, 2 | 0x200, 2, 3, 3, 4};
+  l.selected = 0;
+  l.page = 0;
+  l.pages = 3;
+  l.reading = L"ㄓㄜˋ ㄍㄜˋ";
+  return l;
+}
+
 // A small non-activating popup listing labelled candidates near the caret.
 //
 // Drawn with Direct2D + DirectWrite: colour emoji, automatic font fallback for characters the

@@ -81,7 +81,6 @@ class SettingsUI {
   bool UsesPreset() const;               // a fixed palette (paper, deep sea, vivid): drawn opaque, no Mica
   bool RefreshTextScale();               // re-read Windows' text size; true if it changed
   void SetTextScale(float t);            // for previews
-  float TextScale() const { return ts_; }
   float BodySize() const { return 15 * ts_; }  // DIPs, for the edit boxes
   void EditColors(COLORREF* bg, COLORREF* text) const;
 

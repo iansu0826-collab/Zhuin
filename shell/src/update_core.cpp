@@ -94,22 +94,6 @@ std::wstring XmlEscape(const std::wstring& s) {
 
 // ---- text and files
 
-std::string ToUtf8(const std::wstring& s) {
-  if (s.empty()) return "";
-  const int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
-  std::string out(n, '\0');
-  WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n, nullptr, nullptr);
-  return out;
-}
-
-std::wstring FromUtf8(const std::string& s) {
-  if (s.empty()) return L"";
-  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-  std::wstring out(n, L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-  return out;
-}
-
 bool ParseKeyValues(const std::string& text, std::map<std::string, std::string>* out) {
   out->clear();
   size_t at = 0;

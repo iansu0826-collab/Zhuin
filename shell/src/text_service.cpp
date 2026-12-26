@@ -1,6 +1,7 @@
 #include "text_service.h"
 #include "keyboard_ipc.h"
 #include "trace.h"
+#include "ui_util.h"
 #include <inputscope.h>
 #include <shellapi.h>
 #include <memory>
@@ -127,14 +128,6 @@ bool IsDefaultDesktop() {
   DWORD needed = 0;
   if (!GetUserObjectInformationW(desk, UOI_NAME, name, sizeof(name), &needed)) return false;
   return _wcsicmp(name, L"Default") == 0;
-}
-
-template <typename T>
-void SafeRelease(T*& p) {
-  if (p) {
-    p->Release();
-    p = nullptr;
-  }
 }
 
 bool KeyDown(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }

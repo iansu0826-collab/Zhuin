@@ -62,7 +62,6 @@ class CandidateUIElement : public ZCandidateListUIElementBehavior {
   // IME should draw its own window.
   bool Update(ITfThreadMgr* tm, std::vector<std::wstring> rows, unsigned selected);
   void End(ITfThreadMgr* tm);  // the list closed
-  bool Active() const { return active_; }
   bool Drawn() const { return drawn_; }
 
  private:

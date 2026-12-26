@@ -1,6 +1,7 @@
 #include "engine_host.h"
 #include "globals.h"
 #include "trace.h"
+#include "ui_util.h"
 
 #include <algorithm>
 #include <atomic>
@@ -8,23 +9,6 @@
 #include <mutex>
 
 namespace {
-
-std::string ToUtf8(const std::wstring& w) {
-  if (w.empty()) return {};
-  int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-  std::string s(n, '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-  return s;
-}
-
-std::wstring FromUtf8(const char* s) {
-  if (!s) return {};
-  int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, nullptr, 0);
-  if (n <= 1) return {};
-  std::wstring w(n - 1, L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s, -1, w.data(), n);
-  return w;
-}
 
 template <typename T>
 bool Load(HMODULE lib, const char* name, T& out) {

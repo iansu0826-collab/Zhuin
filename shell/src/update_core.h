@@ -3,6 +3,7 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "ui_util.h"
 
 // Online updates: everything that needs no network (settings, state, the signed update
 // information, when a check is due, the scheduled tasks). Shared by zhuin_update.exe, which is the
@@ -102,8 +103,6 @@ extern const wchar_t* const kInstallTaskSddl;  // administrators change it, sign
 std::wstring CheckTaskXml(const std::wstring& exe);
 std::wstring InstallTaskXml(const std::wstring& exe);
 
-std::string ToUtf8(const std::wstring& s);
-std::wstring FromUtf8(const std::string& s);
 // "key=value" lines; false on a line without "=" or a repeated key (except `note`, joined by line breaks).
 bool ParseKeyValues(const std::string& text, std::map<std::string, std::string>* out);
 bool ReadSmallFile(const std::wstring& path, size_t max, std::string* out);
