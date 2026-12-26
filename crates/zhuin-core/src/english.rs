@@ -93,18 +93,18 @@ pub fn is_short_candidate(word: &str) -> bool {
     word.len() <= 4 && is_common_word(word, SHORT_CAND_MIN_TIER)
 }
 
-/// True when `word` is a known English word (len >= 2) followed immediately by one or more ASCII
-/// digits (e.g. `win10`, `gpt4`, `pixel4`, `note8`, `covid19`, `html5`, `utf8`).
-pub fn is_word_plus_digits(word: &str) -> bool {
+/// If `word` ends with one or more ASCII digits after a prefix of length >= 2, return that prefix
+/// (e.g. `"win10"` -> `Some("win")`, `"gpt4"` -> `Some("gpt")`).
+pub fn strip_trailing_digits(word: &str) -> Option<&str> {
     let bytes = word.as_bytes();
     let mut split = bytes.len();
     while split > 0 && bytes[split - 1].is_ascii_digit() {
         split -= 1;
     }
     if split == bytes.len() || split < 2 {
-        return false;
+        return None;
     }
-    is_word(&word[..split])
+    Some(&word[..split])
 }
 
 /// Average character-trigram log-probability (ln) of `word` under the embedded English character
@@ -185,6 +185,7 @@ mod tests {
         assert!(!is_short_candidate("ck"));
         assert!(!is_short_candidate("hello")); // len 5
 
+        let is_word_plus_digits = |w: &str| strip_trailing_digits(w).is_some_and(is_word);
         assert!(is_word_plus_digits("gpt4"));
         assert!(is_word_plus_digits("win10"));
         assert!(is_word_plus_digits("note8"));

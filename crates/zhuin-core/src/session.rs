@@ -17,6 +17,27 @@ use crate::engine::{bopomofo_to_stream_tokens, Engine, Segment, StreamSegment, S
 use crate::keyboard::{dachen_key, keys_to_bopomofo};
 use crate::lexicon::UNK;
 
+/// Escape a string as a JSON string literal (including surrounding quotes).
+pub fn json_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
     /// Printable key as on a US keyboard *without* Shift (letters lowercase).
@@ -1728,26 +1749,6 @@ impl Session {
     /// 64-char neural context, microsecond latency, and active feature tags.
     /// Zero overhead on the normal typing hot path (computed on demand only).
     pub fn inspect_xray_json(&self, eng: &Engine) -> String {
-        fn json_esc(s: &str) -> String {
-            let mut out = String::with_capacity(s.len() + 2);
-            out.push('"');
-            for c in s.chars() {
-                match c {
-                    '"' => out.push_str("\\\""),
-                    '\\' => out.push_str("\\\\"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if (c as u32) < 0x20 => {
-                        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
-                    }
-                    c => out.push(c),
-                }
-            }
-            out.push('"');
-            out
-        }
-
         let tai_norm = |s: &str| -> String {
             let mut t = if self.opts.tai { s.replace('臺', "台") } else { s.to_string() };
             if self.opts.simplified {
@@ -3265,7 +3266,7 @@ impl Session {
                             }
                             if stripped {
                                 let pos = self.cursor - 1;
-                                self.pins.retain(|p| p.end <= pos || pos + 1 <= p.start);
+                                self.pins.retain(|p| p.end <= pos || pos < p.start);
                             } else {
                                 self.items.remove(self.cursor - 1);
                                 self.pins_remove(self.cursor - 1);
@@ -3741,7 +3742,7 @@ impl Session {
                     }
                 }
                 let pos = self.cursor - 1;
-                self.pins.retain(|p| p.end <= pos || pos + 1 <= p.start);
+                self.pins.retain(|p| p.end <= pos || pos < p.start);
                 if let Some(Item::Sym(s)) = self.items.get_mut(pos) {
                     s.push(c);
                 }

@@ -8,6 +8,7 @@ use std::cell::RefCell;
 use std::slice;
 
 use zhuin_core::rerank::Rerank;
+use zhuin_core::session::json_esc;
 use zhuin_core::zlm::{ZlmScorer, ZLM_DEFAULT_WEIGHT};
 use zhuin_core::{load_model_bytes, Engine, Key, Session};
 
@@ -215,26 +216,6 @@ pub extern "C" fn select_row(row: u32) -> i32 {
         let Some(eng) = engine.as_mut() else { return 0 };
         i32::from(session.select_row(eng, row as usize))
     })
-}
-
-fn json_esc(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[no_mangle]

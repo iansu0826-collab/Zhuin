@@ -689,7 +689,7 @@ impl Engine {
         let builtin = include_str!("../data/syllables.txt")
             .lines()
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .flat_map(|l| crate::bopomofo::parse_reading(l));
+            .flat_map(crate::bopomofo::parse_reading);
         let from_lex = lex.real_entries().flat_map(|e| e.reading.iter().copied()).collect::<Vec<_>>();
         for s in builtin.chain(from_lex) {
             let t = s.toneless();
@@ -834,14 +834,9 @@ impl Engine {
         avg_del > avg_keep + margin
     }
 
-    /// Rerank an n-best list with the neural model, if one is loaded. Only candidates that keep
-    /// every built-in word, user word and word chosen from the list in the first one compete;
-    /// the others move behind them.
-    pub fn rerank_candidates(&self, cands: &mut Vec<Candidate>) {
-        self.rerank_candidates_in_context(cands, "");
-    }
-
-    /// Like [`Engine::rerank_candidates`], conditioned on up to 64 characters of preceding text.
+    /// Rerank an n-best list with the neural model, if one is loaded, conditioned on up to 64
+    /// characters of preceding text. Only candidates that keep every built-in word, user word and
+    /// word chosen from the list in the first one compete; the others move behind them.
     pub fn rerank_candidates_in_context(&self, cands: &mut Vec<Candidate>, prefix: &str) {
         self.rerank_candidates_in_context_for_input(cands, prefix, None);
     }
@@ -2341,15 +2336,7 @@ impl Engine {
 
     /// True when `word` is a known (built-in or personal) English word (len >= 2) plus trailing digits.
     pub fn is_english_plus_digits(&self, word: &str) -> bool {
-        let bytes = word.as_bytes();
-        let mut split = bytes.len();
-        while split > 0 && bytes[split - 1].is_ascii_digit() {
-            split -= 1;
-        }
-        if split == bytes.len() || split < 2 {
-            return false;
-        }
-        self.is_known_english(&word[..split])
+        crate::english::strip_trailing_digits(word).is_some_and(|w| self.is_known_english(w))
     }
 
     /// New last-choice records as `syllable<TAB>text` lines (syllable = packed number); marks them saved.

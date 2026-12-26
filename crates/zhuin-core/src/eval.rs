@@ -470,7 +470,7 @@ pub fn evaluate_mixed(engine: &mut Engine, cases: &[MixedCase], verbose: bool) -
         type_keys(&mut s, engine, &case.keys);
         let (ok, got) = if case.category == "en_cand" {
             // Check that the preedit stayed non-ASCII Chinese and Down offers the English word.
-            let stayed_zh = !s.preedit().chars().all(|c| c.is_ascii());
+            let stayed_zh = !s.preedit().is_ascii();
             s.handle_key(engine, crate::Key::Down, false);
             let mut found = false;
             let pages = s.page_count().max(1);

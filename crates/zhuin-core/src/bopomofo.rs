@@ -170,7 +170,6 @@ pub fn parse_stream(s: &str, unset_tone: u8) -> Vec<Syllable> {
     let mut cur = Builder::new();
     for c in s.chars() {
         match classify_sym(c) {
-            None => {}
             Some(BopomofoSym::Body(slot, v)) => {
                 if cur.has_body && (slot as i8) <= cur.last_slot {
                     cur.flush(&mut out, unset_tone);
@@ -187,14 +186,13 @@ pub fn parse_stream(s: &str, unset_tone: u8) -> Vec<Syllable> {
                     cur.tone = 5; // prefix light tone
                 }
             }
-            Some(BopomofoSym::Space) => {
-                if cur.has_body {
-                    if cur.tone == 0 {
-                        cur.tone = 1;
-                    }
-                    cur.flush(&mut out, unset_tone);
+            Some(BopomofoSym::Space) if cur.has_body => {
+                if cur.tone == 0 {
+                    cur.tone = 1;
                 }
+                cur.flush(&mut out, unset_tone);
             }
+            None | Some(BopomofoSym::Space) => {}
         }
     }
     cur.flush(&mut out, unset_tone);

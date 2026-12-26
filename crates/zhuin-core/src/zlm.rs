@@ -35,10 +35,6 @@ pub mod prof {
     /// calls, candidates, prefill steps, candidate steps, lm_head rows, total ns, prefill ns,
     /// candidate-step ns, lm_head ns, attention ns, batched depth levels, matrix-product ns
     pub static C: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
-    pub const NAMES: [&str; 12] = [
-        "calls", "cands", "prefill_steps", "cand_steps", "lm_heads", "total_ns", "prefill_ns", "cand_ns", "lm_head_ns", "attn_ns",
-        "levels", "matmul_ns",
-    ];
     pub fn add(i: usize, v: u64) {
         C[i].fetch_add(v, Relaxed);
     }
