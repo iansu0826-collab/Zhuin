@@ -19,11 +19,8 @@ pub trait Rescore: Send + Sync {
     /// Conditional natural-log probability `log P(text | prefix)` for each candidate.
     /// Defaults to unconditional `logprob(texts)` when unsupported.
     fn logprob_with_prefix(&self, prefix: &str, texts: &[&str]) -> Option<Vec<f64>> {
-        if prefix.is_empty() {
-            self.logprob(texts)
-        } else {
-            self.logprob(texts)
-        }
+        let _ = prefix;
+        self.logprob(texts)
     }
 
     /// Like [`Rescore::logprob_with_prefix`], but leaves texts out (`None`) once the ones before

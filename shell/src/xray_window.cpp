@@ -7,27 +7,10 @@
 #include <cstdio>
 #include <cstring>
 
+#include "ui_util.h"
 #include "zhuin.h"
 
 namespace {
-
-std::string WideToUtf8(const std::wstring& w) {
-  if (w.empty()) return {};
-  int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-  if (n <= 0) return {};
-  std::string out(static_cast<size_t>(n), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
-  return out;
-}
-
-std::wstring Utf8ToWide(const std::string& s) {
-  if (s.empty()) return {};
-  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-  if (n <= 0) return {};
-  std::wstring out(static_cast<size_t>(n), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), out.data(), n);
-  return out;
-}
 
 bool FileExistsW(const std::wstring& p) {
   DWORD a = GetFileAttributesW(p.c_str());
@@ -198,7 +181,7 @@ struct XRayFfi {
       status = L"找不到語言模型 model.bin";
       return false;
     }
-    std::string mUtf8 = WideToUtf8(modelDir);
+    std::string mUtf8 = ToUtf8(modelDir);
     eng = open(mUtf8.c_str(), nullptr);
     if (!eng) {
       status = L"載入模型失敗：" + modelDir;
@@ -281,11 +264,11 @@ struct XRayWndState {
     if (ffi.sreset) ffi.sreset(ffi.sess);
     if (ffi.sclear) ffi.sclear(ffi.sess);
 
-    std::string ctxUtf8 = WideToUtf8(ctxBuf);
+    std::string ctxUtf8 = ToUtf8(ctxBuf);
     if (ffi.sctx) ffi.sctx(ffi.sess, ctxUtf8.c_str());
 
     std::wstring keysW(keyBuf);
-    std::string keysUtf8 = WideToUtf8(keysW);
+    std::string keysUtf8 = ToUtf8(keysW);
     if (!keysUtf8.empty()) {
       if (rescueMode && ffi.sreconv) {
         ffi.sreconv(ffi.sess, keysUtf8.c_str());
@@ -319,7 +302,7 @@ struct XRayWndState {
 
     std::wstring report;
     report += L"══════════════════════════════════════════════════════════════\r\n";
-    report += L"  組字輸出：" + (preedit.empty() ? L"（請在上方輸入大千按鍵或點選示範按鈕）" : Utf8ToWide(preedit)) + L"\r\n";
+    report += L"  組字輸出：" + (preedit.empty() ? L"（請在上方輸入大千按鍵或點選示範按鈕）" : FromUtf8(preedit)) + L"\r\n";
     wchar_t kpi[256] = {};
     swprintf_s(kpi, L"  推論耗時：%.2f ms    │    ZLM1 翻盤狀態：%s    │    模式：%s\r\n",
                latMs,
@@ -330,11 +313,11 @@ struct XRayWndState {
       report += L"  特性標籤：";
       for (size_t i = 0; i < tags.size(); ++i) {
         if (i > 0) report += L"  ·  ";
-        report += L"[" + Utf8ToWide(tags[i]) + L"]";
+        report += L"[" + FromUtf8(tags[i]) + L"]";
       }
       report += L"\r\n";
     }
-    report += L"  64字前文：" + (ctxUsed.empty() ? L"（無）" : L"「" + Utf8ToWide(ctxUsed) + L"」") + L"\r\n";
+    report += L"  64字前文：" + (ctxUsed.empty() ? L"（無）" : L"「" + FromUtf8(ctxUsed) + L"」") + L"\r\n";
     report += L"══════════════════════════════════════════════════════════════\r\n\r\n";
 
     report += L"【純 N-gram 統計模型 Top-5】\r\n";
@@ -342,8 +325,8 @@ struct XRayWndState {
       report += L"  （尚無候選）\r\n";
     } else {
       for (size_t i = 0; i < ng.size(); ++i) {
-        report += L"  #" + std::to_wstring(i + 1) + L"  " + Utf8ToWide(ng[i].text) +
-                  L"    (n-gram " + Utf8ToWide(ng[i].score) + L")\r\n";
+        report += L"  #" + std::to_wstring(i + 1) + L"  " + FromUtf8(ng[i].text) +
+                  L"    (n-gram " + FromUtf8(ng[i].score) + L")\r\n";
       }
     }
 
@@ -353,8 +336,8 @@ struct XRayWndState {
     } else {
       for (size_t i = 0; i < nn.size(); ++i) {
         std::wstring mark = (i == 0 && flipped) ? L" ★ 翻盤勝出" : L"";
-        report += L"  #" + std::to_wstring(i + 1) + L"  " + Utf8ToWide(nn[i].text) +
-                  L"    (總分 " + Utf8ToWide(nn[i].score) + L", ZLM1 " + Utf8ToWide(nn[i].neural) + L")" + mark + L"\r\n";
+        report += L"  #" + std::to_wstring(i + 1) + L"  " + FromUtf8(nn[i].text) +
+                  L"    (總分 " + FromUtf8(nn[i].score) + L", ZLM1 " + FromUtf8(nn[i].neural) + L")" + mark + L"\r\n";
       }
     }
     SetWindowTextW(hOut, report.c_str());

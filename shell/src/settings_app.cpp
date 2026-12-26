@@ -506,12 +506,7 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
     }
   }
   if (!dryRun.empty()) {  // CI: write the decisions instead of asking
-    const std::string utf8 = [&] {
-      int n = WideCharToMultiByte(CP_UTF8, 0, report.c_str(), static_cast<int>(report.size()), nullptr, 0, nullptr, nullptr);
-      std::string out(n, '\0');
-      WideCharToMultiByte(CP_UTF8, 0, report.c_str(), static_cast<int>(report.size()), out.data(), n, nullptr, nullptr);
-      return out;
-    }();
+    const std::string utf8 = ToUtf8(report);
     HANDLE f = CreateFileW(dryRun.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
       DWORD w = 0;

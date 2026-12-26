@@ -375,7 +375,7 @@ struct TreeNode {
 
 impl Scratch {
     fn new(cfg: &ZlmConfig) -> Self {
-        let cap = cfg.max_seq_len.min(64).max(16);
+        let cap = cfg.max_seq_len.clamp(16, 64);
         let max_in = cfg.d_model.max(cfg.d_ff);
         Scratch {
             cap,
@@ -547,8 +547,8 @@ fn take_f32_vec(data: &[u8], off: &mut usize, n: usize) -> Result<Vec<f32>, Stri
     let end = start.checked_add(byte_len).ok_or("ZLM1 offset overflow")?;
     let bytes = data.get(start..end).ok_or("ZLM1 file truncated reading f32 tensor")?;
     let mut out = Vec::with_capacity(n);
-    for chunk in bytes.chunks_exact(4) {
-        out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
+    for &chunk in bytes.as_chunks::<4>().0 {
+        out.push(f32::from_le_bytes(chunk));
     }
     *off = end;
     Ok(out)
@@ -617,20 +617,20 @@ impl ZlmScorer {
         if mmap.len() < ZLM_HEADER_SIZE || &mmap[0..4] != ZLM_MAGIC {
             return Err(format!("{label} is not a valid ZLM1 file"));
         }
-        let ver = read_u32(&mmap, 4)?;
+        let ver = read_u32(mmap, 4)?;
         if ver != 1 {
             return Err(format!("unsupported ZLM version {ver}"));
         }
-        let vocab_size = read_u32(&mmap, 8)? as usize;
-        let n_layer = read_u32(&mmap, 12)? as usize;
-        let d_model = read_u32(&mmap, 16)? as usize;
-        let n_head = read_u32(&mmap, 20)? as usize;
-        let d_ff = read_u32(&mmap, 24)? as usize;
-        let max_seq_len = read_u32(&mmap, 28)? as usize;
-        let pad_id = read_u32(&mmap, 32)? as u16;
-        let rope_theta = read_f32(&mmap, 36)?;
-        let rms_eps = read_f32(&mmap, 40)?;
-        let packed = read_u32(&mmap, 44)?;
+        let vocab_size = read_u32(mmap, 8)? as usize;
+        let n_layer = read_u32(mmap, 12)? as usize;
+        let d_model = read_u32(mmap, 16)? as usize;
+        let n_head = read_u32(mmap, 20)? as usize;
+        let d_ff = read_u32(mmap, 24)? as usize;
+        let max_seq_len = read_u32(mmap, 28)? as usize;
+        let pad_id = read_u32(mmap, 32)? as u16;
+        let rope_theta = read_f32(mmap, 36)?;
+        let rms_eps = read_f32(mmap, 40)?;
+        let packed = read_u32(mmap, 44)?;
         let bos_id = (packed & 0xFFFF) as u16;
         let unk_id = ((packed >> 16) & 0xFFFF) as u16;
 
@@ -640,14 +640,14 @@ impl ZlmScorer {
             || d_ff == 0
             || d_ff > ZLM_MAX_D_FF
             || n_layer > ZLM_MAX_LAYERS
-            || d_model % n_head != 0
-            || (d_model / n_head) % 2 != 0
+            || !d_model.is_multiple_of(n_head)
+            || !(d_model / n_head).is_multiple_of(2)
         {
             return Err(format!(
                 "invalid ZLM1 dimensions: n_layer={n_layer}, d_model={d_model}, d_ff={d_ff}, n_head={n_head}"
             ));
         }
-        if vocab_size == 0 || vocab_size > ZLM_MAX_VOCAB || max_seq_len < 2 || max_seq_len > ZLM_MAX_SEQ_LEN {
+        if vocab_size == 0 || vocab_size > ZLM_MAX_VOCAB || !(2..=ZLM_MAX_SEQ_LEN).contains(&max_seq_len) {
             return Err(format!("invalid ZLM1 sizes: vocab={vocab_size}, max_seq={max_seq_len}"));
         }
         if (pad_id as usize) >= vocab_size || (bos_id as usize) >= vocab_size || (unk_id as usize) >= vocab_size {
@@ -674,22 +674,22 @@ impl ZlmScorer {
         };
 
         let mut off = ZLM_HEADER_SIZE;
-        let tok_emb = take_qmat(&mmap, &mut off, vocab_size, d_model)?;
+        let tok_emb = take_qmat(mmap, &mut off, vocab_size, d_model)?;
         let mut layers = Vec::with_capacity(n_layer);
         for _ in 0..n_layer {
             layers.push(Layer {
-                rms_attn: take_f32_vec(&mmap, &mut off, d_model)?,
-                wq: take_qmat(&mmap, &mut off, d_model, d_model)?,
-                wk: take_qmat(&mmap, &mut off, d_model, d_model)?,
-                wv: take_qmat(&mmap, &mut off, d_model, d_model)?,
-                wo: take_qmat(&mmap, &mut off, d_model, d_model)?,
-                rms_ffn: take_f32_vec(&mmap, &mut off, d_model)?,
-                w_gate: take_qmat(&mmap, &mut off, d_ff, d_model)?,
-                w_up: take_qmat(&mmap, &mut off, d_ff, d_model)?,
-                w_down: take_qmat(&mmap, &mut off, d_model, d_ff)?,
+                rms_attn: take_f32_vec(mmap, &mut off, d_model)?,
+                wq: take_qmat(mmap, &mut off, d_model, d_model)?,
+                wk: take_qmat(mmap, &mut off, d_model, d_model)?,
+                wv: take_qmat(mmap, &mut off, d_model, d_model)?,
+                wo: take_qmat(mmap, &mut off, d_model, d_model)?,
+                rms_ffn: take_f32_vec(mmap, &mut off, d_model)?,
+                w_gate: take_qmat(mmap, &mut off, d_ff, d_model)?,
+                w_up: take_qmat(mmap, &mut off, d_ff, d_model)?,
+                w_down: take_qmat(mmap, &mut off, d_model, d_ff)?,
             });
         }
-        let rms_final = take_f32_vec(&mmap, &mut off, d_model)?;
+        let rms_final = take_f32_vec(mmap, &mut off, d_model)?;
 
         let hd = cfg.head_dim();
         let half = hd / 2;
@@ -766,7 +766,7 @@ impl ZlmScorer {
 
     /// Clear the cross-call incremental prefix KV cache (mainly for cold benchmarks).
     pub fn clear_kv_cache(&self) {
-        self.scratch.lock().unwrap().clear_cache();
+        self.scratch.lock().unwrap_or_else(|e| e.into_inner()).clear_cache();
     }
 
     /// Encode a sentence as `[BOS, c_1, ..., c_L]` (matching offline training: `臺` -> `台`).
@@ -907,7 +907,7 @@ impl ZlmScorer {
             &prefix_all[..]
         };
         let mut guard = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
-        let s: &mut Scratch = &mut *guard;
+        let s: &mut Scratch = &mut guard;
         let total = 1 + prefix_slice.len();
         s.ensure_cap(total, &self.cfg);
         self.prefill_stem_locked(prefix_slice, true, s);
@@ -1644,7 +1644,7 @@ impl ZlmScorer {
         let cols = mats[0].0.cols;
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if self.fast_int8 && cols % 32 == 0 && mats.iter().all(|(m, _)| m.cols == cols) && is_x86_feature_detected!("avx2") {
+            if self.fast_int8 && cols.is_multiple_of(32) && mats.iter().all(|(m, _)| m.cols == cols) && is_x86_feature_detected!("avx2") {
                 let mut xa = vec![0u8; b * cols];
                 let mut xsg = vec![0i8; b * cols];
                 let mut xscale = vec![0.0f32; b];
@@ -1810,7 +1810,7 @@ impl ZlmScorer {
             let cols = mats[0].0.cols;
             let macs: usize = mats.iter().map(|(m, _)| m.rows * m.cols).sum();
             if self.fast_int8
-                && cols % 32 == 0
+                && cols.is_multiple_of(32)
                 && macs >= PAR_MIN_MACS
                 && mats.iter().all(|(m, _)| m.cols == cols)
                 && is_x86_feature_detected!("avx2")
@@ -1855,14 +1855,14 @@ impl ZlmScorer {
         let w = mat.weights(self.data.as_slice());
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
-            if self.fast_int8 && mat.cols % 32 == 0 && is_x86_feature_detected!("avx2") {
+            if self.fast_int8 && mat.cols.is_multiple_of(32) && is_x86_feature_detected!("avx2") {
                 // SAFETY: runtime AVX2 check passed and `cols` is a multiple of 32.
                 unsafe {
                     qlinear_avx2_i8(w, &mat.scales, mat.rows, mat.cols, x, out, xq_abs, xq_sign);
                 }
                 return;
             }
-            if mat.cols % 8 == 0 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            if mat.cols.is_multiple_of(8) && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
                 // SAFETY: runtime AVX2+FMA check passed and `cols` is a multiple of 8.
                 unsafe {
                     qlinear_avx2_f32(w, &mat.scales, mat.rows, mat.cols, x, out);

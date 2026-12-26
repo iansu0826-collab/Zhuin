@@ -37,6 +37,10 @@ pub extern "C" fn alloc(len: usize) -> *mut u8 {
     ptr
 }
 
+/// Free a buffer previously returned by [`alloc`].
+///
+/// # Safety
+/// `ptr` must be null or a pointer returned by [`alloc`] with the exact same `len` and not yet freed.
 #[no_mangle]
 pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     if !ptr.is_null() {
@@ -44,6 +48,10 @@ pub unsafe extern "C" fn dealloc(ptr: *mut u8, len: usize) {
     }
 }
 
+/// Load the conversion model from a byte buffer in WASM linear memory.
+///
+/// # Safety
+/// When `ptr` is non-null and `len > 0`, `ptr` must be valid for reads of `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn init_model(ptr: *const u8, len: usize) -> i32 {
     if ptr.is_null() || len == 0 {
@@ -65,6 +73,11 @@ pub unsafe extern "C" fn init_model(ptr: *const u8, len: usize) -> i32 {
     }
 }
 
+/// Load the `ZLM1` neural reranker and vocabulary from byte buffers in WASM linear memory.
+///
+/// # Safety
+/// When non-null and non-empty, `zlm_ptr` and `vocab_ptr` must be valid for reads of `zlm_len`
+/// and `vocab_len` bytes respectively.
 #[no_mangle]
 pub unsafe extern "C" fn init_zlm(
     zlm_ptr: *const u8,
@@ -93,6 +106,10 @@ pub unsafe extern "C" fn init_zlm(
     }
 }
 
+/// Toggle a named boolean option on the active engine or session.
+///
+/// # Safety
+/// When `name_ptr` is non-null, it must be valid for reads of `name_len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn set_option(name_ptr: *const u8, name_len: usize, on: i32) -> i32 {
     if name_ptr.is_null() {
@@ -132,6 +149,10 @@ pub unsafe extern "C" fn set_option(name_ptr: *const u8, name_len: usize, on: i3
     })
 }
 
+/// Set the preceding UTF-8 text context for neural reranking.
+///
+/// # Safety
+/// When `ptr` is non-null and `len > 0`, `ptr` must be valid for reads of `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn set_context(ptr: *const u8, len: usize) {
     let text = if ptr.is_null() || len == 0 {
@@ -192,6 +213,10 @@ pub extern "C" fn handle_key(code: u32, shift: i32) -> i32 {
     })
 }
 
+/// Reconvert an already-committed UTF-8 phrase in the active session.
+///
+/// # Safety
+/// When `ptr` is non-null and `len > 0`, `ptr` must be valid for reads of `len` bytes.
 #[no_mangle]
 pub unsafe extern "C" fn reconvert(ptr: *const u8, len: usize) -> i32 {
     if ptr.is_null() || len == 0 {

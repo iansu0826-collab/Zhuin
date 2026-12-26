@@ -102,6 +102,7 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
 ///   in sandboxed AppContainer apps).
 /// - Legacy fallback (64-bit + feature `rerank` only): `<model dir>/rerank/rerank.onnx` +
 ///   `rerank_vocab.txt` + `onnxruntime.dll`.
+///
 /// `ZHUIN_RERANK=0` in the environment keeps it off.
 fn start_rerank(e: &mut ZhuinEngine) {
     if e.rerank_started {
@@ -121,16 +122,16 @@ fn start_rerank(e: &mut ZhuinEngine) {
                 let _ = slot.set(r);
             }
         });
-        return;
-    }
-    #[cfg(all(feature = "rerank", target_pointer_width = "64"))]
-    if dir.join("rerank.onnx").is_file() {
-        let slot = e.engine.rerank.clone();
-        let _ = std::thread::Builder::new().name("zhuin-rerank".into()).spawn(move || {
-            if let Ok(s) = zhuin_core::rerank::OnnxScorer::load(&dir, 4) {
-                let _ = slot.set(zhuin_core::rerank::Rerank::new(Box::new(s)));
-            }
-        });
+    } else {
+        #[cfg(all(feature = "rerank", target_pointer_width = "64"))]
+        if dir.join("rerank.onnx").is_file() {
+            let slot = e.engine.rerank.clone();
+            let _ = std::thread::Builder::new().name("zhuin-rerank".into()).spawn(move || {
+                if let Ok(s) = zhuin_core::rerank::OnnxScorer::load(&dir, 4) {
+                    let _ = slot.set(zhuin_core::rerank::Rerank::new(Box::new(s)));
+                }
+            });
+        }
     }
 }
 
@@ -693,20 +694,14 @@ fn persist(eng: &mut ZhuinEngine) {
     let Some(p) = eng.user_file.clone() else {
         return; // AppContainer or read-only mode: no user file configured.
     };
-    if !lines.is_empty() {
-        if eng.retry_user.len() + lines.len() <= MAX_RETRY_BYTES {
-            eng.retry_user.push_str(&lines);
-        }
+    if !lines.is_empty() && eng.retry_user.len() + lines.len() <= MAX_RETRY_BYTES {
+        eng.retry_user.push_str(&lines);
     }
-    if !picks.is_empty() {
-        if eng.retry_picks.len() + picks.len() <= MAX_RETRY_BYTES {
-            eng.retry_picks.push_str(&picks);
-        }
+    if !picks.is_empty() && eng.retry_picks.len() + picks.len() <= MAX_RETRY_BYTES {
+        eng.retry_picks.push_str(&picks);
     }
-    if !last.is_empty() {
-        if eng.retry_last.len() + last.len() <= MAX_RETRY_BYTES {
-            eng.retry_last.push_str(&last);
-        }
+    if !last.is_empty() && eng.retry_last.len() + last.len() <= MAX_RETRY_BYTES {
+        eng.retry_last.push_str(&last);
     }
     if !eng.retry_user.is_empty() && append(&p, &eng.retry_user) {
         eng.retry_user.clear();

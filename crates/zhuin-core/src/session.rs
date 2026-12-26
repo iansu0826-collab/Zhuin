@@ -1417,7 +1417,7 @@ fn item_syllable(keys: &str) -> Syllable {
 }
 
 fn sym_has_suffix_tone(keys: &str) -> bool {
-    keys.ends_with(|c| matches!(c, ' ' | '3' | '4' | '6' | '7'))
+    keys.ends_with([' ', '3', '4', '6', '7'])
 }
 
 fn sym_to_token(keys: &str) -> Option<StreamToken> {
@@ -1823,7 +1823,7 @@ impl Session {
                         if cands.len() >= 2 && cands[0].text.chars().count() >= 2 {
                             let texts: Vec<&str> = cands.iter().take(8).map(|c| c.text.as_str()).collect();
                             if let Some(lps) = r.scorer.logprob_with_prefix(ctx.neural(), &texts) {
-                                for (c, lp) in cands.iter().take(8).zip(lps.into_iter()) {
+                                for (c, lp) in cands.iter().take(8).zip(lps) {
                                     let comb = c.score + r.weight * lp;
                                     neural_top.push((tai_norm(&c.text), comb, c.score, lp));
                                 }
@@ -1853,7 +1853,7 @@ impl Session {
                         if cands.len() >= 2 && syls.len() >= 2 {
                             let texts: Vec<&str> = cands.iter().map(|c| c.text.as_str()).collect();
                             if let Some(lps) = r.scorer.logprob_with_prefix(ctx.neural(), &texts) {
-                                for (c, lp) in cands.iter().zip(lps.into_iter()) {
+                                for (c, lp) in cands.iter().zip(lps) {
                                     let comb = c.score + r.weight * lp;
                                     neural_top.push((tai_norm(&c.text), comb, c.score, lp));
                                 }
@@ -1959,7 +1959,7 @@ impl Session {
         let pp = self.per_page();
         let clamp_choosing = |c: &mut Choosing| {
             let ps = if c.expanded { pp.min(6) * GRID_ROWS } else { pp };
-            let pages = ((c.cands.len() + ps - 1) / ps).max(1);
+            let pages = c.cands.len().div_ceil(ps).max(1);
             if c.page >= pages {
                 c.page = pages - 1;
                 c.sel = 0;
@@ -1985,7 +1985,7 @@ impl Session {
             }
         }
         if let Some(m) = self.punct_menu.as_mut() {
-            let pages = ((m.cands.len() + pp - 1) / pp).max(1);
+            let pages = m.cands.len().div_ceil(pp).max(1);
             if m.page >= pages {
                 m.page = pages - 1;
                 m.sel = 0;
@@ -1996,7 +1996,7 @@ impl Session {
             }
         }
         if let Some(a) = self.assoc.as_mut() {
-            let pages = ((a.cands.len() + pp - 1) / pp).max(1);
+            let pages = a.cands.len().div_ceil(pp).max(1);
             if a.page >= pages {
                 a.page = pages - 1;
             }
@@ -2021,7 +2021,7 @@ impl Session {
         let ps = self.symbol_page_size();
         let n = self.symbol_entries_len();
         if let Some(m) = self.symbols.as_mut() {
-            let pages = ((n + ps - 1) / ps).max(1);
+            let pages = n.div_ceil(ps).max(1);
             if m.page >= pages {
                 m.page = pages - 1;
                 m.sel = 0;
@@ -2086,7 +2086,7 @@ impl Session {
                 GROUP_EMOJI
             } else if number_form {
                 GROUP_NUMBER
-            } else if english || t.chars().all(|c| c.is_ascii()) {
+            } else if english || t.is_ascii() {
                 if is_number_word(t) { GROUP_NUMBER } else { GROUP_ENGLISH }
             } else if t.chars().all(han) {
                 if t.chars().count() == 1 { GROUP_CHAR } else { GROUP_WORD }
@@ -2397,17 +2397,17 @@ impl Session {
             return 1;
         }
         if let Some(a) = &self.assoc {
-            return (a.cands.len() + pp - 1) / pp;
+            return a.cands.len().div_ceil(pp);
         }
         if let Some(m) = &self.punct_menu {
-            return (m.cands.len() + pp - 1) / pp;
+            return m.cands.len().div_ceil(pp);
         }
         if self.symbols.is_some() {
             let ps = self.symbol_page_size();
-            return (self.symbol_entries_len() + ps - 1) / ps;
+            return self.symbol_entries_len().div_ceil(ps);
         }
         let ps = self.page_size();
-        self.choosing.as_ref().map_or(0, |c| (c.cands.len() + ps - 1) / ps)
+        self.choosing.as_ref().map_or(0, |c| c.cands.len().div_ceil(ps))
     }
 
     /// Pick row `row` of the current page with the mouse (candidate list or symbol menu).
@@ -2448,13 +2448,18 @@ impl Session {
         }
         if let Some(m) = &self.symbols {
             let idx = m.page * self.symbol_page_size() + row;
-            if m.cat.is_none() {
-                if idx < self.symbol_cat_count() {
-                    self.symbols = Some(SymbolMenu { cat: Some(idx), page: 0, sel: 0 });
+            match m.cat {
+                None => {
+                    if idx < self.symbol_cat_count() {
+                        self.symbols = Some(SymbolMenu { cat: Some(idx), page: 0, sel: 0 });
+                    }
                 }
-            } else if let Some(sym) = self.symbol_cat_slice(m.cat.unwrap()).get(idx).cloned() {
-                self.symbols = None;
-                self.punct(eng, &sym);
+                Some(cat) => {
+                    if let Some(sym) = self.symbol_cat_slice(cat).get(idx).cloned() {
+                        self.symbols = None;
+                        self.punct(eng, &sym);
+                    }
+                }
             }
             self.refresh(eng);
             return true;
@@ -2499,7 +2504,7 @@ impl Session {
         }
         let pp = self.per_page();
         if let Some(a) = &mut self.assoc {
-            let pages = ((a.cands.len() + pp - 1) / pp).max(1);
+            let pages = a.cands.len().div_ceil(pp).max(1);
             a.page = ((a.page as i64 + delta.signum() as i64).rem_euclid(pages as i64)) as usize;
             return true;
         }
@@ -2616,27 +2621,39 @@ impl Session {
     }
 
     fn dispatch_cand_menu(&mut self, eng: &mut Engine, key: Key, shift: bool) -> bool {
-        let (n, sel) = {
-            let m = self.cand_menu.as_ref().unwrap();
-            (m.actions.len(), m.sel)
+        let Some((n, sel)) = self.cand_menu.as_ref().map(|m| (m.actions.len(), m.sel)) else {
+            return false;
         };
+        if n == 0 {
+            self.cand_menu = None;
+            return true;
+        }
         match key {
-            Key::Char(c) if !shift && self.opts.select_keys.contains(&c) => {
-                let k = self.opts.select_keys.iter().position(|&x| x == c).unwrap();
-                if k < n {
-                    self.run_cand_action(eng, k);
+            Key::Char(c) if !shift => {
+                if let Some(k) = self.opts.select_keys.iter().position(|&x| x == c) {
+                    if k < n {
+                        self.run_cand_action(eng, k);
+                    }
+                } else if c == ' ' {
+                    self.cand_menu = None;
+                    return self.space_after_list();
                 }
             }
-            Key::Char(' ') if !shift => {
-                self.cand_menu = None;
-                return self.space_after_list();
-            }
             Key::Enter => self.run_cand_action(eng, sel),
-            Key::Down => self.cand_menu.as_mut().unwrap().sel = (sel + 1) % n,
-            Key::Up => self.cand_menu.as_mut().unwrap().sel = (sel + n - 1) % n,
+            Key::Down => {
+                if let Some(m) = self.cand_menu.as_mut() {
+                    m.sel = (sel + 1) % n;
+                }
+            }
+            Key::Up => {
+                if let Some(m) = self.cand_menu.as_mut() {
+                    m.sel = (sel + n - 1) % n;
+                }
+            }
             Key::Esc | Key::Left | Key::Backspace => {
-                let m = self.cand_menu.take().unwrap();
-                self.choosing = Some(m.back); // back to the candidate list
+                if let Some(m) = self.cand_menu.take() {
+                    self.choosing = Some(m.back); // back to the candidate list
+                }
             }
             _ => {}
         }
@@ -3108,7 +3125,7 @@ impl Session {
                     // Full-width mode: Space types the full-width space (U+3000), like the
                     // full-width punctuation; half-width leaves it to the application.
                     if self.opts.full_width {
-                        self.commit.push_str("\u{3000}");
+                        self.commit.push('\u{3000}');
                         return true;
                     }
                     return false;
@@ -3852,7 +3869,7 @@ impl Session {
             if prev.ends_with(|k| is_terminator(k) || k == '7') {
                 break;
             }
-            if prev.chars().last() != Some(first_cur) {
+            if !prev.ends_with(first_cur) {
                 break;
             }
             keep_syls.push(item_syllable(prev));
@@ -4310,7 +4327,7 @@ impl Session {
             }
             Key::Char(' ') if shift => {
                 self.eng_item = None;
-                return Some(false);
+                Some(false)
             }
             Key::Char(c) => {
                 // Typing the auto-paired closing bracket/quote immediately after an English/number
@@ -4548,18 +4565,14 @@ impl Session {
             let t = std::mem::take(&mut self.pending);
             self.to_number(t);
             self.eng_item = None;
-        } else if is_literal_punct(&self.pending)
-            && (self.opts.numbers || !self.pending.chars().any(|c| c.is_ascii_digit()))
-        {
-            let t = std::mem::take(&mut self.pending);
-            self.to_english(t);
-            self.eng_item = None;
-        } else if self.opts.mixed_english
-            && !self.pending.is_empty()
-            && self.after_english_space()
-            && self.pending.chars().all(|c| c.is_ascii_alphabetic())
-            && eng.mixed_pref(&self.pending) != Some(false)
-            && (crate::english::is_common_word(&self.pending, 6) || eng.mixed_pref(&self.pending) == Some(true))
+        } else if (is_literal_punct(&self.pending)
+            && (self.opts.numbers || !self.pending.chars().any(|c| c.is_ascii_digit())))
+            || (self.opts.mixed_english
+                && !self.pending.is_empty()
+                && self.after_english_space()
+                && self.pending.chars().all(|c| c.is_ascii_alphabetic())
+                && eng.mixed_pref(&self.pending) != Some(false)
+                && (crate::english::is_common_word(&self.pending, 6) || eng.mixed_pref(&self.pending) == Some(true)))
         {
             let t = std::mem::take(&mut self.pending);
             self.to_english(t);
@@ -4841,7 +4854,7 @@ impl Session {
             let m = self.punct_menu.as_ref().unwrap();
             (m.cands.len(), m.page, m.sel)
         };
-        let pages = ((n + pp - 1) / pp).max(1);
+        let pages = n.div_ceil(pp).max(1);
         let on_page = pp.min(n.saturating_sub(page * pp)).max(1);
         let active_keys = &self.opts.select_keys[..on_page.min(self.opts.select_keys.len())];
         let pick = |s: &Self, i: usize| s.punct_menu.as_ref().unwrap().cands.get(i).cloned();
@@ -4905,7 +4918,7 @@ impl Session {
             let m = self.symbols.as_ref().unwrap();
             (m.cat, m.page, m.sel)
         };
-        let pages = ((n + ps - 1) / ps).max(1);
+        let pages = n.div_ceil(ps).max(1);
         let on_page = ps.min(n.saturating_sub(page * ps)).max(1);
         let cat_keys = &self.opts.select_keys[..on_page.min(self.opts.select_keys.len())];
         let set = |s: &mut Self, page: usize, sel: usize| {
@@ -5533,7 +5546,7 @@ impl Session {
             let c = self.choosing.as_ref().unwrap();
             (c.cands.len(), c.page, c.sel)
         };
-        let pages = ((len + ps - 1) / ps).max(1);
+        let pages = len.div_ceil(ps).max(1);
         let on_page = ps.min(len.saturating_sub(page * ps)).max(1);
         let grid_keys = &self.opts.select_keys[..cols.min(self.opts.select_keys.len())];
         let set = |s: &mut Self, page: usize, sel: usize| {
@@ -5601,7 +5614,7 @@ impl Session {
             let c = self.choosing.as_ref().unwrap();
             (c.cands.len(), c.page, c.sel)
         };
-        let pages = ((len + pp - 1) / pp).max(1);
+        let pages = len.div_ceil(pp).max(1);
         let on_page = pp.min(len.saturating_sub(page * pp)).max(1);
         let active_keys = &self.opts.select_keys[..on_page.min(self.opts.select_keys.len())];
         match key {
