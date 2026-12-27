@@ -715,6 +715,8 @@ void SettingsUI::BuildPages() {
                      toggle(L"數字鍵自動判斷", L"按下第一排先顯示數字；2025、1043、單按 3/7、5＋Enter 等輸出數字，組出注音時自動轉中文", &ZhuinSettings::numbers),
                      toggle(L"獨立數字按空白優先輸出數字", L"組字區開頭單打 5、10、20 等按空白直接出數字（按 ↓ 仍可選一聲漢字）；中文句中如「上班」不受影響",
                             &ZhuinSettings::numbersFirst),
+                     toggle(L"單鍵優先輸入英數", L"還沒組成字時，單一字母鍵先當小寫英文、數字鍵先當數字，按 Enter 照樣送出，按 ↑ 改送注音；關閉則以注音優先（s 顯示 ㄋ、5 顯示 ㄓ）。需開啟「中英混打」與「數字鍵自動判斷」",
+                            &ZhuinSettings::alnumFirst),
                      toggle(L"輕聲字可用本調輸入", L"「這個」打成 ㄓㄜˋ ㄍㄜˋ 也能選對", &ZhuinSettings::lightTone),
                      toggle(L"免打聲調輸入", L"連續打注音可省略聲調（隨時可補按聲調鍵或空白限縮）；注意：與「中英混打」純小寫自動判英文互不相容（開啟時僅保留 Shift＋大寫開頭英文）",
                             &ZhuinSettings::toneless),

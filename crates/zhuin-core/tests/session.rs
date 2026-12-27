@@ -36,9 +36,82 @@ fn typing_shows_converted_sentence_and_commits() {
 #[test]
 fn pending_syllable_is_shown_as_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
-    typ(&mut s, &mut e, "su3c");
-    assert_eq!(s.preedit(), "你ㄏ");
-    assert_eq!(s.cursor_utf16(), 2);
+    typ(&mut s, &mut e, "su3cl");
+    assert_eq!(s.preedit(), "你ㄏㄠ");
+    assert_eq!(s.cursor_utf16(), 3);
+}
+
+/// Preedit after `keys`, then what `end` commits.
+fn shown_then(o: &Options, keys: &str, end: Key) -> (String, String) {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(o.clone());
+    typ(&mut s, &mut e, keys);
+    let shown = s.preedit().to_string();
+    s.handle_key(&mut e, end, false);
+    (shown, s.take_commit())
+}
+
+#[test]
+fn a_lone_key_is_a_letter_or_digit_until_it_forms_a_character() {
+    for toneless in [false, true] {
+        let o = Options { toneless, ..Options::default() };
+        for (keys, shown, enter, up) in [("s", "s", "s", "ㄋ"), ("u", "u", "u", "ㄧ"), ("5", "5", "5", "ㄓ")] {
+            assert_eq!(shown_then(&o, keys, Key::Enter), (shown.into(), enter.into()), "{keys} toneless={toneless}");
+            assert_eq!(shown_then(&o, keys, Key::Up), (shown.into(), up.into()), "{keys} toneless={toneless}");
+        }
+        assert_eq!(shown_then(&o, "su3", Key::Enter).1, "你");
+        let full = Options { full_width: true, ..o };
+        assert_eq!(shown_then(&full, "s", Key::Enter), ("ｓ".into(), "ｓ".into()));
+    }
+    let o = Options::default();
+    assert_eq!(shown_then(&o, "su", Key::Enter).0, "ㄋㄧ"); // the second key makes it Bopomofo
+    assert_eq!(shown_then(&o, "su3s", Key::Enter), ("你s".into(), "你s".into()));
+    // Space is the first-tone key.
+    let (mut e, mut s) = (engine(), Session::new());
+    typ(&mut s, &mut e, "u ");
+    assert!(!s.preedit().is_ascii(), "{}", s.preedit());
+    // Down still lists the letter itself.
+    s.reset();
+    typ(&mut s, &mut e, "s");
+    s.handle_key(&mut e, Key::Down, false);
+    assert!(s.page_candidates().iter().any(|(_, t)| t == "s"), "{:?}", s.page_candidates());
+}
+
+#[test]
+fn bopomofo_first_keeps_a_lone_key_bopomofo() {
+    for toneless in [false, true] {
+        let o = Options { alnum_first: false, toneless, ..Options::default() };
+        assert_eq!(shown_then(&o, "s", Key::Enter), ("ㄋ".into(), "ㄋ".into()));
+        let (shown, commit) = shown_then(&o, "1", Key::Enter);
+        assert_eq!((shown.as_str(), commit.as_str()), ("ㄅ", "ㄅ"), "toneless={toneless}");
+        // Keys that are no Bopomofo syllable stay numbers.
+        for n in ["7", "3", "2025"] {
+            assert_eq!(shown_then(&o, n, Key::Enter).1, n, "toneless={toneless}");
+        }
+    }
+}
+
+#[test]
+fn shift_letter_starts_the_composition() {
+    let (mut e, mut s) = (engine(), Session::new());
+    assert!(s.would_handle(Key::Char('a'), true));
+    assert!(s.handle_key(&mut e, Key::Char('a'), true));
+    assert_eq!((s.preedit(), s.has_commit()), ("A", false));
+    typ(&mut s, &mut e, "su3"); // Chinese straight after it
+    assert_eq!(s.preedit(), "A你");
+    typ(&mut s, &mut e, "cl3"); // and the cut stays
+    assert_eq!(s.preedit(), "A你好");
+    s.handle_key(&mut e, Key::Enter, false);
+    assert_eq!(s.take_commit(), "A你好");
+    for code in ["mp3", "it3", "b104"] {
+        s.handle_key(&mut e, Key::Char(code.chars().next().unwrap()), true);
+        typ(&mut s, &mut e, &code[1..]);
+        s.handle_key(&mut e, Key::Enter, false);
+        assert!(s.take_commit().eq_ignore_ascii_case(code));
+    }
+    // Without mixed English the letter is left to the application.
+    s.set_options(Options { mixed_english: false, ..Options::default() });
+    assert!(!s.would_handle(Key::Char('a'), true));
 }
 
 #[test]
@@ -61,7 +134,6 @@ fn idle_keys_are_not_handled() {
     assert!(!s.would_handle(Key::Char(' '), false));
     assert!(!s.handle_key(&mut e, Key::Char(' '), false));
     assert!(!s.handle_key(&mut e, Key::Enter, false));
-    assert!(!s.handle_key(&mut e, Key::Char('a'), true)); // Shift+A
     assert!(!s.handle_key(&mut e, Key::Backspace, false));
     assert!(!s.is_composing());
 }
@@ -159,6 +231,8 @@ fn full_width_symbol_keys_are_typed_full_width() {
     // Shift+letters in full-width mode are full-width uppercase letters
     assert!(s.would_handle(Key::Char('a'), true));
     assert!(s.handle_key(&mut e, Key::Char('a'), true));
+    assert_eq!(s.preedit(), "Ａ");
+    s.handle_key(&mut e, Key::Enter, false);
     assert_eq!(s.take_commit(), "Ａ");
     // while composing, a full-width symbol commits the sentence with it
     typ(&mut s, &mut e, "su3cl3");
@@ -226,9 +300,8 @@ fn default_chinese_mode_is_half_width_with_full_width_ctrl_punctuation() {
     // Idle Space is half-width (left to application)
     assert!(!s.would_handle(Key::Char(' '), false));
     assert!(!s.handle_key(&mut e, Key::Char(' '), false));
-    // Direct symbol keys (without auto-pair) and Shift+letters are half-width
+    // Direct symbol keys (without auto-pair) are half-width
     assert!(!s.would_handle(Key::Char(','), true));
-    assert!(!s.would_handle(Key::Char('a'), true));
     // Backtick symbol menu is half-width
     s.handle_key(&mut e, Key::Char('`'), false);
     s.handle_key(&mut e, Key::Char('1'), false);
@@ -514,7 +587,7 @@ fn typing_while_choosing_closes_the_list_and_continues() {
     s.handle_key(&mut e, Key::Down, false);
     s.handle_key(&mut e, Key::Char('u'), false); // not a select key: closes list, starts ㄧ
     assert!(!s.is_choosing());
-    assert!(s.preedit().ends_with('ㄧ'));
+    assert!(s.preedit().ends_with('u'));
 }
 
 #[test]
@@ -1539,8 +1612,8 @@ fn backspace_can_turn_english_back_into_bopomofo() {
     let (mut e, mut s) = (engine(), Session::new());
     typ(&mut s, &mut e, "he"); // ㄘ + ㄍ: two syllables -> English
     assert_eq!(s.preedit(), "he");
-    s.handle_key(&mut e, Key::Backspace, false); // "h" = ㄘ is a syllable again
-    assert_eq!(s.preedit(), "ㄘ");
+    s.handle_key(&mut e, Key::Backspace, false); // "h" = ㄘ can be a syllable again
+    assert_eq!(s.preedit(), "h");
     typ(&mut s, &mut e, "4");
     assert!(!s.preedit().contains('h'));
 }

@@ -135,9 +135,9 @@ fn toneless_basic_sentence_and_live_prefix() {
     let mut eng = build_engine();
     let mut s = toneless_session();
 
-    // Incomplete initial `r` (ㄐ) shows raw Bopomofo until completed.
+    // A lone `r` (ㄐ) shows the letter until another key joins it.
     type_str(&mut s, &mut eng, "r");
-    assert_eq!(s.preedit(), "ㄐ");
+    assert_eq!(s.preedit(), "r");
     type_str(&mut s, &mut eng, "upwu0wu0fucpcl");
     assert_eq!(s.preedit(), "今天天氣很好");
     s.handle_key(&mut eng, Key::Enter, false);
@@ -311,7 +311,7 @@ fn toneless_cursor_navigation_backspace_delete_and_bopomofo_commit() {
     s2.handle_key(&mut eng, Key::Backspace, false); // strips Space (tone 1), leaving `a8` (ㄇㄚ)
     assert!(s2.is_composing());
     s2.handle_key(&mut eng, Key::Backspace, false); // pops `8`, leaving `a` (ㄇ)
-    assert_eq!(s2.preedit(), "ㄇ");
+    assert_eq!(s2.preedit(), "a");
 
     // Up commits raw Bopomofo.
     let mut s3 = toneless_session();
@@ -357,7 +357,6 @@ fn toneless_off_keeps_default_behavior() {
     let mut eng = build_engine();
     let mut s = Session::new();
     assert!(!s.options().toneless);
-    assert!(!s.would_handle(Key::Char('m'), true));
     // With default mixed_english=true and toneless=false, `sucl` without tone stays English.
     type_str(&mut s, &mut eng, "sucl");
     assert_eq!(s.preedit(), "sucl");

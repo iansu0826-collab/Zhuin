@@ -342,7 +342,7 @@ pub unsafe extern "C" fn zhuin_session_xray_json(s: *mut ZhuinSession) -> *const
     })
 }
 
-/// Switch an option by name: "auto_pair", "simplified", "tai" (台 for 臺), "numbers", "numbers_first", "assoc", "emoji",
+/// Switch an option by name: "auto_pair", "simplified", "tai" (台 for 臺), "numbers", "numbers_first", "alnum_first", "assoc", "emoji",
 /// "emoji_unnumbered" (emoji take no select key), "mixed_english", "rerank" (neural reranking of the preedit, see [`start_rerank`]), and the fuzzy sounds "fuzzy_en_eng" (ㄣ/ㄥ), "fuzzy_zh_z" (ㄓ/ㄗ),
 /// "fuzzy_ch_c" (ㄔ/ㄘ), "fuzzy_sh_s" (ㄕ/ㄙ), and "typo_adjacent" (adjacent-key typos: ㄎㄧˇ finds 你).
 /// Returns 1 if the name is known.
@@ -401,6 +401,7 @@ pub unsafe extern "C" fn zhuin_session_set_option(s: *mut ZhuinSession, name: *c
             "tai" => o.tai = on,
             "numbers" => o.numbers = on,
             "numbers_first" => o.numbers_first = on,
+            "alnum_first" => o.alnum_first = on,
             "assoc" => o.assoc = on,
             "emoji" => o.emoji = on,
             "emoji_unnumbered" => o.emoji_unnumbered = on,
@@ -1413,11 +1414,11 @@ mod tests {
             assert_eq!(zhuin_session_composing(s), 0);
             assert!(std::fs::read_to_string(&user).unwrap().contains("你"));
 
-            // Default Chinese mode is half-width: idle Space, Shift+symbols and Shift+letters are left
-            // to the application, while Ctrl Chinese punctuation stays full-width (half_width_full_punct=1).
+            // Default Chinese mode is half-width: idle Space and Shift+symbols are left to the
+            // application, Shift+letters start English, while Ctrl Chinese punctuation stays full-width (half_width_full_punct=1).
             assert_eq!(zhuin_session_would_handle(s, ' ' as u32, 0), 0);
             assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 0), 1);
-            assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 1), 0);
+            assert_eq!(zhuin_session_would_handle(s, 'a' as u32, 1), 1);
             assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 0);
             assert_eq!(zhuin_session_key(s, ',' as u32, 1), 0);
             assert_eq!(zhuin_session_would_handle_ctrl(s, ',' as u32, 0), 1);
@@ -1436,6 +1437,7 @@ mod tests {
             assert_eq!(zhuin_session_key(s, ' ' as u32, 0), 1);
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "\u{3000}");
             assert_eq!(zhuin_session_key(s, 'a' as u32, 1), 1);
+            assert_eq!(zhuin_session_key(s, ZHUIN_KEY_ENTER, 0), 1);
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "Ａ");
             assert_eq!(zhuin_session_key(s, ',' as u32, 1), 1); // full width: Shift+, types ＜
             assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "＜");
@@ -1680,6 +1682,7 @@ mod tests {
                 c"tai",
                 c"numbers",
                 c"numbers_first",
+                c"alnum_first",
                 c"assoc",
                 c"emoji",
                 c"emoji_unnumbered",

@@ -96,6 +96,7 @@ fn random_options(r: &mut Rng) -> Options {
     o.mixed_english = r.chance(80);
     o.numbers = r.chance(80);
     o.numbers_first = r.chance(40);
+    o.alnum_first = r.chance(50);
     o.assoc = r.chance(50);
     o.auto_pair = r.chance(60);
     o.select_to_word = r.chance(50);

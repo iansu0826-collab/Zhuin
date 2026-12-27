@@ -121,7 +121,7 @@ const std::vector<HelpTopic> kTopics = {
      L"` → 上下標與分數：⁰ ¹ ² ³ ₀ ₁ ₂ ½ ¼ ¾ 等。"},
     {kSymbols, L"直接輸入注音符號與聲調",
      L"注音符號 ㄅㄆㄇ ㄏㄏ 聲調 調號 ˇ ˋ ˊ ˙ 符號 ↑ 上 方向鍵 不轉換 raw",
-     L"組字中按 ↑：不轉換，直接送出打的注音（含聲調），例如 su3cl3 ＋ ↑ ＝ ㄋㄧˇㄏㄠˇ、cc ＋ ↑ ＝ ㄏㄏ。\n"
+     L"組字中按 ↑：不轉換，直接送出打的注音（含聲調），例如 su3cl3 ＋ ↑ ＝ ㄋㄧˇㄏㄠˇ、s ＋ ↑ ＝ ㄋ、cc ＋ ↑ ＝ ㄏㄏ。\n"
      L"單獨的注音符號或聲調（ˉ ˊ ˇ ˋ ˙）：` → 注音符號。"},
     {kSymbols, L"快捷文字與代碼",
      L"快捷文字 常用語 片語 代碼 縮寫 地址 簽名 email 自訂符號 quick text phrase abbreviation code",
@@ -140,7 +140,8 @@ const std::vector<HelpTopic> kTopics = {
     {kSpecial, L"中英混打",
      L"英文 英打 混打 中英 單字 hello iphone 大寫 Shift 自動 判斷 漏聲調 english mixed",
      L"中文模式下可以直接打英文：內建 4.6 萬詞英文詞典與字符模型，拼不成注音的字母會自動變成英文（例如 hello、gpt4、pixel4），"
-     L"按空白輸出「單字＋空格」；按 Shift＋字母開始大寫單字（iPhone、eBay、macOS）。\n"
+     L"按空白輸出「單字＋空格」；按 Shift＋字母開始大寫單字（iPhone、eBay、macOS），會先進組字區，按 Enter 送出。\n"
+     L"還沒組成字時，單一字母鍵先當小寫英文：s ＋ Enter ＝ s、s ＋ ↑ ＝ ㄋ；想改成先當注音，到設定「智慧輸入」關閉「單鍵優先輸入英數」。\n"
      L"英文後面直接打中文時，按聲調鍵會切回中文（release對吧、hello是、check一下）；英文後面緊接一聲字按空白時，"
      L"2 鍵與 3 鍵一聲字都會自動拆開（hello天、hello書、iphone機）。打中文漏按聲調（sucl3、rupwu0 ）也會自動救回。\n"
      L"無一聲漢字的短英文（so、go、a、e）按空白自動轉英文；連續打英文時（sign up、oh no、open ai、new ui）也會保持英文。"

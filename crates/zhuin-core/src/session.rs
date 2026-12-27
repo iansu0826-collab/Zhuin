@@ -86,6 +86,10 @@ pub struct Options {
     /// default to digits instead of first-tone Chinese characters (still offered via Down);
     /// digits typed after Chinese syllables (e.g. 上班 `g;410 `) remain Chinese. Off by default.
     pub numbers_first: bool,
+    /// Until keys form a character, a lone letter key (needs `mixed_english`) or digit keys (need
+    /// `numbers`) show and commit as typed: `s` + Enter = s; Up still commits ㄋ. When false they are
+    /// Bopomofo: `s` + Enter = ㄋ, `5` + Enter = 之. Space, the first-tone key, is not affected.
+    pub alnum_first: bool,
     /// After a word is committed, offer the words that usually follow it (picked with Shift+key).
     pub assoc: bool,
     /// Typing an opening bracket also adds the closing one, with the cursor between them.
@@ -121,6 +125,7 @@ impl Default for Options {
             mixed_english: true,
             numbers: true,
             numbers_first: false,
+            alnum_first: true,
             assoc: false, // off by default (switched on in the settings)
             auto_pair: true,
             select_to_word: false,
@@ -491,8 +496,8 @@ struct StreamRunView {
     best: Vec<StreamSegment>,
     /// Where the pieces of `best` end (see [`Pieces`]).
     cuts: Vec<usize>,
-    /// Standalone untoned pure-digit run shown as raw digits in preedit (matching normal-mode Plan A1).
-    raw_digits: Option<String>,
+    /// Standalone untoned digits or a lone letter, shown as typed in the preedit.
+    raw_text: Option<String>,
     cache_key: StreamRunCacheKey,
 }
 
@@ -2966,7 +2971,7 @@ impl Session {
             Key::Char('`') if !shift => true, // opens the symbol menu
             Key::Char(c) => {
                 (!shift && dachen_key(c).is_some())
-                    || (shift && c.is_ascii_alphabetic() && self.opts.toneless && self.opts.mixed_english)
+                    || (shift && c.is_ascii_alphabetic() && self.opts.mixed_english)
                     || (self.opts.full_width && (symbol_key(c, shift).is_some() || (shift && c.is_ascii_alphabetic())))
                     || (!self.opts.full_width && self.opts.auto_pair && symbol_key(c, shift).is_some_and(|ch| {
                         let mut buf = [0u8; 4];
@@ -3300,9 +3305,9 @@ impl Session {
                     }
                     return true;
                 }
-                // Shift+letter starts an English word (capitalised). In toneless mode this also
-                // works when idle so `MacBook` / `Hello` can be typed directly without switching.
-                if shift && c.is_ascii_alphabetic() && self.opts.mixed_english && (composing || self.opts.toneless) {
+                // Shift+letter starts an English word (capitalised), also when idle, so `MacBook` /
+                // `T恤` can be typed directly without switching.
+                if shift && c.is_ascii_alphabetic() && self.opts.mixed_english {
                     let mut word = if self.opts.toneless {
                         self.pending.clear();
                         String::new()
@@ -4422,8 +4427,26 @@ impl Session {
                     && (self.opts.mixed_english
                         || (self.opts.numbers && matches!(self.items.get(i), Some(Item::Eng(t)) if is_number_word(t)))) =>
             {
-                // A student number, room number ... and what follows it.
                 if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
+                    // One capital, then exactly the keys of a syllable: T恤, A你. Settled: the keys
+                    // are not cut again. Digits alone are a code (B104), and one key after a
+                    // capital may be an abbreviation (Mp3).
+                    let mut rest = t.chars();
+                    let capital = rest.next().is_some_and(|x| x.is_ascii_uppercase());
+                    let keys = format!("{}{c}", rest.as_str());
+                    if capital
+                        && self.opts.mixed_english
+                        && keys.len() > 1
+                        && !is_digits(&keys)
+                        && !keys.contains(|x: char| x.is_ascii_uppercase())
+                        && (t.len() > 2 || !eng.is_known_english(&t)) // Mp3
+                        && real_syllable(eng, &keys)
+                    {
+                        self.eng_to_chinese(i, &t[..1], vec![keys], format!("{t}{c}"));
+                        self.eng_tail = None;
+                        return Some(true);
+                    }
+                    // A student number, room number ... and what follows it.
                     let head = code_head(&format!("{t}{c}"));
                     if head > t.len() {
                         if let Some(Item::Eng(t)) = self.items.get_mut(i) {
@@ -4741,13 +4764,28 @@ impl Session {
         self.cursor += 1;
     }
 
-    /// Like [`Session::finalize_pending`], but keys that are only digits (typed without a tone)
-    /// become a number (`5` + Enter -> `5`), and D2 short high-frequency English words typed right
-    /// after an English word (`sign up` + Enter, `oh no` + Enter) stay English.
+    /// The pending keys show and end as the letter / digits typed (see [`Options::alnum_first`]).
+    fn pending_as_typed(&self) -> bool {
+        // `7` alone is only the light-tone mark, never a syllable: always a digit.
+        (self.opts.numbers && is_digits(&self.pending) && (self.opts.alnum_first || self.pending == "7"))
+            || self.lone_letter_as_typed(&self.pending)
+    }
+
+    fn lone_letter_as_typed(&self, keys: &str) -> bool {
+        self.opts.alnum_first && self.opts.mixed_english && keys.len() == 1 && keys.chars().all(|c| c.is_ascii_lowercase())
+    }
+
+    /// Like [`Session::finalize_pending`], but keys kept as typed ([`Session::pending_as_typed`])
+    /// become a number or a letter (`5` + Enter -> `5`), and D2 short high-frequency English words
+    /// typed right after an English word (`sign up` + Enter, `oh no` + Enter) stay English.
     fn finalize_pending_or_number(&mut self, eng: &Engine) {
-        if self.opts.numbers && is_digits(&self.pending) {
+        if self.pending_as_typed() {
             let t = std::mem::take(&mut self.pending);
-            self.to_number(t);
+            if is_digits(&t) {
+                self.to_number(t);
+            } else {
+                self.to_english(t);
+            }
             self.eng_item = None;
         } else if (is_literal_punct(&self.pending)
             && (self.opts.numbers || !self.pending.chars().any(|c| c.is_ascii_digit())))
@@ -4847,7 +4885,7 @@ impl Session {
 
     fn commit_all_ex(&mut self, eng: &mut Engine, exit_nonempty_pair: bool) {
         self.reconverted = None; // committed: Esc on a later composition must not bring it back
-        if self.opts.toneless && self.opts.numbers {
+        if self.opts.toneless && self.opts.numbers && self.opts.alnum_first {
             if let Some((start, digits)) = self.pure_digit_sym_run() {
                 if self.cursor == self.items.len() {
                     self.collapse_syms_to_number(start, digits);
@@ -4938,7 +4976,7 @@ impl Session {
                 }
             }
             for run in &v.stream_runs {
-                if run.raw_digits.is_some() {
+                if run.raw_text.is_some() {
                     continue;
                 }
                 let words: Vec<&str> = run.best.iter().map(|s| s.text.as_str()).collect();
@@ -5302,8 +5340,8 @@ impl Session {
         self.insert_number_candidates(eng, &mut cands, run.first + seg.start, run.first + seg.end, false);
         let here = run.first + seg.start;
         if let Some(Item::Syl(k)) = self.items.get(here).filter(|_| cur_len == 1) {
-            if is_literal_punct(k) {
-                // `.` alone: the mark itself is the second choice
+            if is_literal_punct(k) || (self.lone_letter_as_typed(k) && !cands.iter().any(|c| c.text == *k)) {
+                // `.` or `s` alone: the key itself is the second choice
                 let at = cands.len().min(1);
                 cands.insert(at, Cand { text: k.clone(), len: 1, english: true, number_form: false, emoji: false, back: 0 });
             }
@@ -6042,15 +6080,19 @@ impl Session {
                     }
                     (decoded, vec![tokens.len()])
                 };
-                // Show standalone untoned pure-digit Sym runs as raw digits in preedit (matching
-                // normal-mode Plan A1) until a non-digit key, tone, pin, or candidate menu joins them.
+                // Show standalone untoned pure-digit Sym runs (and a lone letter key) as typed in
+                // the preedit, like `pending_as_typed`, until another key, tone, pin, or candidate
+                // menu joins them.
                 let standalone_run = first == 0
                     || !matches!(self.items.get(first - 1), Some(Item::Syl(_) | Item::Sym(_)));
-                let raw_digits = if self.opts.numbers
-                    && self.pending.is_empty()
-                    && self.choosing.is_none()
-                    && pins.is_empty()
-                    && standalone_run
+                let as_typed = self.pending.is_empty() && self.choosing.is_none() && pins.is_empty() && standalone_run;
+                let raw_text = if let Some(Item::Sym(k)) =
+                    self.items.get(first).filter(|it| as_typed && i == first + 1 && matches!(it, Item::Sym(k) if self.lone_letter_as_typed(k)))
+                {
+                    Some(k.clone())
+                } else if as_typed
+                    && self.opts.numbers
+                    && self.opts.alnum_first
                     && self.items[first..i].iter().all(|it| matches!(it, Item::Sym(k) if sym_is_digit_untoned(k)))
                 {
                     let d: String = self.items[first..i]
@@ -6064,7 +6106,7 @@ impl Session {
                 } else {
                     None
                 };
-                stream_runs.push(StreamRunView { first, tokens, best, cuts, raw_digits, cache_key });
+                stream_runs.push(StreamRunView { first, tokens, best, cuts, raw_text, cache_key });
             } else {
                 i += 1;
             }
@@ -6085,8 +6127,8 @@ impl Session {
             }
         }
         for run in &stream_runs {
-            if let Some(digits) = &run.raw_digits {
-                let text = if self.opts.full_width { to_full_str(digits) } else { digits.clone() };
+            if let Some(raw) = &run.raw_text {
+                let text = if self.opts.full_width { to_full_str(raw) } else { raw.clone() };
                 let end = run.first + run.tokens.len();
                 let syl_ends = (run.first + 1..=end).collect();
                 units.push(Unit { start: run.first, end, text, syl_ends });
@@ -6147,9 +6189,9 @@ impl Session {
             }
         }
         let (before, after) = (self.shown(&before), self.shown(&after));
-        // Plan A: while typing pure top-row digits with `numbers` on, display digits directly
-        // until a non-digit Bopomofo key or tone combines them into a Chinese syllable.
-        let pend = if self.opts.numbers && is_digits(&self.pending) {
+        // Plan A: show digits / a lone letter as typed until another key combines them into a
+        // Chinese syllable.
+        let pend = if self.pending_as_typed() {
             if self.opts.full_width { to_full_str(&self.pending) } else { self.pending.clone() }
         } else {
             keys_to_bopomofo(&self.pending)

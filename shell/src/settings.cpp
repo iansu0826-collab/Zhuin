@@ -130,6 +130,7 @@ ZhuinSettings LoadSettings() {
   s.fontSize = GetInt(L"FontSize", s.fontSize, path);
   s.numbers = GetInt(L"Numbers", 1, path) != 0;
   s.numbersFirst = GetInt(L"NumbersFirst", 0, path) != 0;
+  s.alnumFirst = GetInt(L"AlnumFirst", 1, path) != 0;
   s.lightTone = GetInt(L"LightTone", 1, path) != 0;
   s.toneless = GetInt(L"Toneless", 0, path) != 0;
   s.fuzzyEnEng = GetInt(L"FuzzyEnEng", 0, path) != 0;
@@ -279,6 +280,7 @@ bool SaveSettings(const ZhuinSettings& s) {
   putInt(L"FontSize", s.fontSize);
   putInt(L"Numbers", s.numbers);
   putInt(L"NumbersFirst", s.numbersFirst);
+  putInt(L"AlnumFirst", s.alnumFirst);
   putInt(L"LightTone", s.lightTone);
   putInt(L"Toneless", s.toneless);
   putInt(L"FuzzyEnEng", s.fuzzyEnEng);

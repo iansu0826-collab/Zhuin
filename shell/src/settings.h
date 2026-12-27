@@ -22,6 +22,7 @@ struct ZhuinSettings {
   int fontSize = 14;                       // candidate window font size (pt)
   bool numbers = true;                     // number keys type digits where they cannot be Bopomofo
   bool numbersFirst = false;               // standalone top-row digits + Space prefer digits over 1st-tone Chinese
+  bool alnumFirst = true;                  // keys that form no character yet are letters / digits (off: Bopomofo)
   bool lightTone = true;                   // light-tone syllables may be typed with the character's own tone
   bool toneless = false;                   // toneless Zhuyin mode: omit tone keys with joint symbol-level decoding
   // Fuzzy sounds (off by default): either sound of the pair finds words with the other.
