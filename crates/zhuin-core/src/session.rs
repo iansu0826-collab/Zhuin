@@ -525,8 +525,8 @@ struct PunctMenu {
     sel: usize,
     /// For an English/number item: (index in `cands`, raw keys) of the Bopomofo conversion choice.
     english_keys: Option<(usize, String)>,
-    /// For an English word that ends with keys spelling a first-tone syllable: (index of that
-    /// choice in `cands`, byte position where the syllable starts) — release + ru = release雞.
+    /// For an English word that ends with keys spelling Chinese: (index of that choice in `cands`,
+    /// byte position where the Chinese starts) — release + ru = release雞, carplay + 103 = carplay版.
     english_split: Option<(usize, usize)>,
 }
 
@@ -573,6 +573,9 @@ struct SymbolMenu {
 pub struct Session {
     /// Index of the English item being typed, if any.
     eng_item: Option<usize>,
+    /// The English item whose end is not settled yet: the user has only typed on since, see
+    /// [`Session::settle_english_tail`].
+    eng_tail: Option<usize>,
     punct_menu: Option<PunctMenu>,
     symbols: Option<SymbolMenu>,
     quick_text: Vec<String>,
@@ -1105,6 +1108,10 @@ fn rescue_missed_tone(eng: &Engine, word: &str, terminator: char, on_tone_key: b
         return None;
     }
     let single_multi_word = cand.segments.len() == 1 && cand.segments[0].end == syls.len();
+    // A common English word of two letters, unless the keys make one Chinese word (ai所以, but 模式).
+    if !user_prefers_zh && !single_multi_word && parts[0].len() == 2 && eng.is_common_english(&parts[0], 6) {
+        return None;
+    }
     let avg_score = cand.score / syls.len() as f64;
     let accept = user_prefers_zh
         || (single_multi_word && avg_score > -12.5)
@@ -1321,6 +1328,110 @@ fn trailing_syllable_start(eng: &Engine, word: &str, tone: char) -> Option<usize
         }
     }
     best.map(|(known, _, i)| if known { digit_boundary(eng, word, i, tone) } else { i })
+}
+
+/// A key that ends a syllable: a tone key or Space.
+fn is_tone_key(c: char) -> bool {
+    is_terminator(c) || c == '7'
+}
+
+/// How many syllables typed right after an English run may still move where the English ends.
+const TAIL_SYLLABLES: usize = 4;
+
+/// Words usually followed by a number with three digits (room204), which is then not a syllable.
+const CODE_WORDS: &[&str] = &["room", "rm", "no", "class", "gate", "unit", "bus", "route", "floor", "lab", "page", "vol", "ep", "ch"];
+
+// Weights of `english_head_score` (natural log), tuned with `eval-mixed --after-english` on the PTT
+// clauses and checked on the other two sets.
+const SPELLING_WEIGHT: f64 = 1.3;
+/// A known word scores its frequency tier (1-9) minus this, whatever its spelling.
+const KNOWN_WORD_COST: f64 = 10.0;
+/// A number after a word, and each of its digits (ln 10).
+const NUMBER_COST: f64 = 8.0;
+const DIGIT_COST: f64 = 2.3;
+/// Three digits or more after one of `CODE_WORDS`, or after one or two letters (b103).
+const CODE_WORD_BONUS: f64 = 26.0;
+const SHORT_CODE_BONUS: f64 = 12.0;
+const SPACE_COST: f64 = 2.0;
+const SYMBOL_COST: f64 = 6.0;
+
+/// Natural-log likelihood of typing `head` as English, a version or a code, on the scale of the
+/// language model's scores, so that every way to cut the same keys can be compared.
+fn english_head_score(eng: &Engine, head: &str) -> f64 {
+    let mut score = 0.0;
+    let mut rest = head;
+    let mut last_word = "";
+    while let Some(c) = rest.chars().next() {
+        let kind = |c: char| (c.is_ascii_alphabetic(), c.is_ascii_digit());
+        let len = rest.find(|x| kind(x) != kind(c)).unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(len);
+        if c.is_ascii_alphabetic() {
+            let spelled = SPELLING_WEIGHT * f64::from(crate::english::char_lm_score(run)) * (len + 1) as f64;
+            let known = match eng.mixed_pref(&run.to_ascii_lowercase()) {
+                Some(true) => 9,
+                _ => crate::english::tier(run).unwrap_or(0),
+            };
+            score += if known > 0 && len >= 2 { spelled.max(f64::from(known) - KNOWN_WORD_COST) } else { spelled };
+            last_word = run;
+        } else if c.is_ascii_digit() {
+            score -= NUMBER_COST + DIGIT_COST * len as f64;
+            if len >= 3 {
+                if CODE_WORDS.contains(&last_word.to_ascii_lowercase().as_str()) {
+                    score += CODE_WORD_BONUS;
+                } else if last_word.len() <= 2 {
+                    score += SHORT_CODE_BONUS;
+                }
+            }
+        } else {
+            score -= run.chars().map(|c| if c == ' ' { SPACE_COST } else { SYMBOL_COST }).sum::<f64>();
+        }
+        rest = tail;
+    }
+    score
+}
+
+/// `keys` start with English and end with a finished syllable: the likeliest byte position where the
+/// Chinese starts. Every syllable ends with a tone key or Space, so only the first one is in doubt;
+/// those from `typed` on are syllables already.
+fn english_tail_cut(eng: &Engine, keys: &str, typed: usize) -> Option<usize> {
+    let mut cuts: Vec<(f64, usize, Vec<Syllable>)> = Vec::new(); // score of the English, start, syllables
+    let mut syls: Vec<Syllable> = Vec::new(); // of `keys[end..]`
+    let mut end = keys.len();
+    while end > 0 {
+        let start = keys[..end - 1].rfind(is_tone_key).map_or(0, |i| i + 1);
+        let mut whole = false;
+        for at in (start.max(1)..end - 1).rev() {
+            let k = &keys[at..end];
+            if !k.chars().all(|c| !c.is_ascii_uppercase() && dachen_key(c).is_some()) {
+                break;
+            }
+            // Keys out of order (p53 for 5p3) are a syllable too, but not one to take from a word.
+            let slots: Vec<_> = k.chars().filter_map(key_slot).collect();
+            let good = (at >= typed && at == start) || (slots.is_sorted_by(|a, b| a < b) && real_syllable(eng, k));
+            if good {
+                cuts.push((english_head_score(eng, &keys[..at]), at, std::iter::once(item_syllable(k)).chain(syls.iter().copied()).collect()));
+            }
+            whole = good && at == start;
+        }
+        if !whole {
+            break;
+        }
+        syls.insert(0, item_syllable(&keys[start..end]));
+        end = start;
+    }
+    // Decoding is the slow part, and it only lowers a score: stop when the English alone is worse.
+    cuts.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut best: Option<(f64, usize)> = None;
+    for (head, at, syls) in cuts {
+        if best.is_some_and(|b| head <= b.0) {
+            break;
+        }
+        let Some(zh) = eng.convert(&syls, 1).into_iter().next() else { continue };
+        if best.is_none_or(|b| head + zh.score > b.0) {
+            best = Some((head + zh.score, at));
+        }
+    }
+    best.map(|b| b.1)
 }
 
 /// The character a US-layout key produces with Shift.
@@ -2493,6 +2604,7 @@ impl Session {
         self.symbols = None;
         self.punct_menu = None;
         self.eng_item = None;
+        self.eng_tail = None;
         self.view = None;
     }
 
@@ -2966,6 +3078,10 @@ impl Session {
                 return handled;
             }
         }
+        // Any other key, or a list, means the user has looked at the text: it stays as shown.
+        if shift || !matches!(key, Key::Char(_)) || self.is_choosing() {
+            self.eng_tail = None;
+        }
         let handled = if self.assoc.is_some() {
             self.dispatch_assoc(eng, key, shift)
         } else if self.cand_menu.is_some() {
@@ -2977,7 +3093,9 @@ impl Session {
         } else if self.choosing.is_some() {
             self.dispatch_choosing(eng, key, shift)
         } else {
-            self.dispatch_normal(eng, key, shift)
+            let handled = self.dispatch_normal(eng, key, shift);
+            self.settle_english_tail(eng);
+            handled
         };
         self.update_quick();
         self.refresh(eng);
@@ -4144,6 +4262,7 @@ impl Session {
         self.items.insert(pos, Item::Eng(text));
         self.cursor = pos + 1;
         self.eng_item = Some(pos);
+        self.eng_tail = Some(pos);
     }
 
     /// Like [`Session::to_english`], for a digit run: if the item immediately before the cursor
@@ -4166,10 +4285,15 @@ impl Session {
         self.to_english(text);
     }
 
-    /// Turn the end of English item `i` (from byte `at`) into a first-tone Chinese syllable.
+    /// Turn the end of English item `i` (from byte `at`) into Chinese; without a tone key at the end
+    /// the last syllable has the first tone.
     fn split_english(&mut self, i: usize, word: &str, at: usize) {
-        let w = word.trim_end();
-        self.eng_to_chinese(i, &w[..at], vec![format!("{} ", &w[at..])], format!("{w} "));
+        let mut w = word.trim_end().to_string();
+        if !w.ends_with(is_tone_key) {
+            w.push(' ');
+        }
+        let parts = w[at..].split_inclusive(is_tone_key).map(String::from).collect();
+        self.eng_to_chinese(i, &w[..at], parts, w.clone());
     }
 
     /// Turn English item `i` into `head` (kept as English, may be empty) and Chinese syllables.
@@ -4223,12 +4347,68 @@ impl Session {
         }
     }
 
+    /// A syllable was just finished right after English: cut the keys again where the whole reads
+    /// best. `carplay103` alone is a code, but with `1p3` after it the 103 is 版 (carplay版本).
+    fn settle_english_tail(&mut self, eng: &Engine) {
+        let Some(i) = self.eng_tail else { return };
+        let first = i + 1;
+        if self.opts.toneless || !self.opts.mixed_english || !self.pending.is_empty() || self.cursor <= first {
+            return;
+        }
+        let Some(Item::Eng(head)) = self.items.get(i) else { return };
+        let mut keys = head.clone();
+        let mut typed = head.len();
+        for (n, item) in self.items[first..self.cursor].iter().enumerate() {
+            let Item::Syl(k) = item else { return };
+            keys.push_str(k);
+            // Keys put in order for a cut that may be wrong (excel + g4 read as exce + gl4): as typed.
+            if let Some((.., raw)) = self.raw_keys.iter().find(|r| r.0 == i && r.1 == first + n + 1) {
+                let sorted = |t: &str| {
+                    let mut b = t.as_bytes().to_vec();
+                    b.sort_unstable();
+                    b
+                };
+                if *raw != keys && sorted(raw) == sorted(&keys) {
+                    keys.clone_from(raw);
+                    typed = keys.len();
+                }
+            }
+        }
+        // A word ended with Space on purpose ("app ", "iphone15 ", "room204 ").
+        let word = head.trim_end();
+        if word.len() < head.len()
+            && (eng.is_known_english(word)
+                || eng.is_english_plus_digits(word)
+                || code_head(word) == word.len()
+                || crate::english::looks_like_english_oov(word))
+        {
+            return;
+        }
+        if self.cursor - first > TAIL_SYLLABLES {
+            self.eng_tail = None;
+            return;
+        }
+        if !head.starts_with(|c: char| c.is_ascii_alphabetic()) || self.pins.iter().any(|p| p.end > i && p.start < self.cursor) {
+            return;
+        }
+        let Some(at) = english_tail_cut(eng, &keys, typed).filter(|&at| at != head.len()) else { return };
+        for pos in (first..self.cursor).rev() {
+            self.items.remove(pos);
+            self.pins_remove(pos);
+        }
+        let parts = keys[at..].split_inclusive(is_tone_key).map(String::from).collect();
+        self.eng_to_chinese(i, &keys[..at], parts, keys.clone());
+    }
+
     /// Keys typed while an English word is active. Returns `Some(handled)` when consumed here.
     fn dispatch_english(&mut self, eng: &mut Engine, key: Key, shift: bool) -> Option<bool> {
         let i = self.eng_item?;
         if i + 1 != self.cursor || !matches!(self.items.get(i), Some(Item::Eng(_))) {
             self.eng_item = None;
             return None;
+        }
+        if matches!(key, Key::Char(_)) {
+            self.eng_tail = Some(i);
         }
         match key {
             Key::Char('`') if !shift => {
@@ -4488,10 +4668,14 @@ impl Session {
                 }
             }
         }
-        // the last keys as a first-tone Chinese character (release + ru + Space -> release雞)
+        // the last keys as Chinese: with their tone (carplay + 103 -> carplay版), or a first-tone
+        // character (release + ru + Space -> release雞)
         let mut split = None;
-        if let Some(at) = first_tone_split(eng, &word, 2, false) {
-            let syl = parse_stream(&keys_to_bopomofo(&format!("{} ", &word[at..])), 0);
+        let toned = word.ends_with(is_tone_key) && word.starts_with(|c: char| c.is_ascii_alphabetic());
+        let at = if toned { english_tail_cut(eng, &word, word.len()) } else { first_tone_split(eng, &word, 2, false) };
+        if let Some(at) = at {
+            let end = if toned { "" } else { " " };
+            let syl = parse_stream(&keys_to_bopomofo(&format!("{}{end}", &word[at..])), 0);
             if let Some(c) = eng.convert(&syl, 1).into_iter().next() {
                 split = Some((cands.len(), at));
                 let head = if self.opts.full_width { to_full_str(&word[..at]) } else { word[..at].to_string() };
@@ -4791,6 +4975,15 @@ impl Session {
         if let (Some((idx, at)), Some(c)) = (m.english_split, chosen.as_ref()) {
             if m.cands.get(idx) == Some(c) {
                 if let Some(Item::Eng(t)) = self.items.get(m.item).cloned() {
+                    // The word before it is remembered as English, so the next time it is cut there.
+                    let head = &t[..at];
+                    if t.trim_end().ends_with(is_tone_key)
+                        && head.len() >= 3
+                        && head.chars().all(|c| c.is_ascii_alphabetic())
+                        && !eng.is_known_english(head)
+                    {
+                        eng.record_mixed_pref(&head.to_ascii_lowercase(), true);
+                    }
                     self.split_english(m.item, &t, at);
                 }
                 return;

@@ -2770,3 +2770,57 @@ fn cleared_history_starts_the_next_message_afresh() {
     typ(&mut fresh, &mut e, "su3");
     assert_eq!(s.preedit(), fresh.preedit());
 }
+
+/// The sample engine plus words whose keys are digits: 版 = 103, 版本 = 103 1p3.
+fn engine_with_digit_words() -> Engine {
+    let mut lex = Lexicon::new();
+    lex.load_tsv(BufReader::new(File::open(sample("lexicon.tsv")).unwrap())).unwrap();
+    lex.load_tsv("版\tㄅㄢˇ\t50\n本\tㄅㄣˇ\t50\n版本\tㄅㄢˇ ㄅㄣˇ\t500\n".as_bytes()).unwrap();
+    let lm = train::train(&mut lex, BufReader::new(File::open(sample("corpus.txt")).unwrap())).unwrap();
+    Engine::new(lex, lm)
+}
+
+#[test]
+fn syllables_after_english_settle_where_it_ends() {
+    let (mut e, mut s) = (engine_with_digit_words(), half_keep());
+    typ(&mut s, &mut e, "carplay103");
+    assert_eq!(s.preedit(), "carplay103"); // a code until something says otherwise
+    typ(&mut s, &mut e, "1p3");
+    assert_eq!(s.preedit(), "carplay版本");
+    assert_eq!(s.cursor_utf16(), "carplay版本".encode_utf16().count());
+    // the keys as typed are still offered
+    s.handle_key(&mut e, Key::Home, false);
+    for _ in 0.."carplay".len() {
+        s.handle_key(&mut e, Key::Right, false);
+    }
+    s.handle_key(&mut e, Key::Down, false);
+    let row = s.page_candidates().iter().position(|(_, t)| t == "carplay1031p3");
+    assert!(row.is_some(), "{:?}", s.page_candidates());
+    s.reset();
+    // no letter is taken from the word; a number with Space after it stays one
+    assert_eq!(enter(&mut s, &mut e, "carplayji3"), "carplay我");
+    assert_eq!(enter(&mut s, &mut e, "room103ji3"), "room103我");
+    assert_eq!(enter(&mut s, &mut e, "carplay103 1p3"), "carplay103 本");
+}
+
+#[test]
+fn english_the_user_went_back_to_is_left_alone() {
+    let (mut e, mut s) = (engine_with_digit_words(), half_keep());
+    typ(&mut s, &mut e, "carplay103");
+    s.handle_key(&mut e, Key::Left, false);
+    s.handle_key(&mut e, Key::End, false);
+    typ(&mut s, &mut e, "1p3");
+    assert_eq!(s.preedit(), "carplay103本");
+}
+
+#[test]
+fn english_list_offers_the_word_and_chinese() {
+    let (mut e, mut s) = (engine_with_digit_words(), half_keep());
+    typ(&mut s, &mut e, "carplay103");
+    s.handle_key(&mut e, Key::Down, false);
+    let row = s.page_candidates().iter().position(|(_, t)| t == "carplay版").expect("carplay版 offered");
+    s.select_row(&mut e, row);
+    assert_eq!(s.preedit(), "carplay版");
+    assert_eq!(e.mixed_pref("carplay"), Some(true)); // known from now on
+    assert_eq!(e.mixed_pref("carplay103"), None);
+}

@@ -135,8 +135,9 @@
   - **漏聲調中文自動補救**：打中文漏按聲調鍵或一聲空白（例如 `sucl3`、`rupwu0 `、`5kek7`、`hkg4`、`g.ru `）時，於詞尾邊界以語言模型搭配英文字符模型自動救回「你好」「今天」「這個」「測試」「手機」，同時保護詞典外英文詞（`starlink`、`duckdb`、`pydantic`）。
   - **重疊短英文、連續英文與個人學習**：無真實一聲漢字的短英文字（`a`、`e`、`so`、`go`、`yo`、`sup`、`hk`）按空白直接轉英文；前一個詞是空白結尾的英文時，後接高頻短英文（`sign up`、`oh no`、`hello i am up`、`open ai`、`new ui`、`linux vm`）也會連續保持英文，按下聲調鍵或接一般中文詞（`hello 你好`、`iphone 機`）則自動回到中文。單打與一聲漢字重疊的短英文（`i`、`no`、`up`、`ai`、`ui`、`vm`、`su`（妮）等）按 ↓ 出現在候選清單，選用過會升至第 1 候補位；按 ↓ 改回注音或送出 3 字母以上的詞典外英文詞也會記入個人偏好（私密欄位不記錄）。
   - **學號、編號與檔案類型**（0.21.5 起）：字母加 3 位以上數字或 3 位以上的數字（`b12345678`、`410512345`、`room204`）視為代號，不會被讀成注音，後面可直接接中文（`b12345678同學`）；`md2;304` ＝ `md檔案`。英文按鍵若被轉成中文，按 ↓ 清單會列出原本打的按鍵，選了就變回英文。
+  - **英數後的中文依後文判斷**：英文後面的按鍵可能是數字也可能是注音（`103`＝版），繼續打字時會依後面最多四個音節重新決定英文到哪裡結束：`carplay103` 先當代號，接著打「本」就變成「carplay版本」；`gpt5版本`、`win11版本`、`carplay我` 同理，`room204是`、`b12345678同學` 仍保留代號。移動游標、按退格或開過清單後就不再變動。只打到 `carplay103` 時，按 ↓ 可直接選「carplay版」，選過會記住這個英文字。英文後先按空白再打中文也可以。
   - **網址／Email／登入欄位自動切英文**：透過 Windows TSF `InputScope` 偵測網址列、Email、登入帳號與完整檔案路徑欄位，自動暫時切為英文輸入（單按 `Shift` 仍可臨時切回中文，離開該欄位即自動恢復原模式，不影響各程式記憶）。
-  - 實測（[mixed_english.tsv](data/regress/mixed_english.tsv)）：373 筆中英混打、連續英文、漏聲調、學號與數字＋量詞測試 **99.73%**（372/373）；46,717 個英文單字 **99.85%** 自動保留（含候選 **99.89%**）；純中文 PTT／八卦板／Dcard 共 6,000 句（52,167 個音節）**0 誤判**（0.21.2 補上「妮」的 ㄋㄧ 讀音後，`su`＋空白不再被當成英文）。
+  - 實測（[mixed_english.tsv](data/regress/mixed_english.tsv)）：385 筆中英混打、連續英文、漏聲調、學號與數字＋量詞測試 **99.74%**（384/385）；46,717 個英文單字 **99.85%** 自動保留（含候選 **99.89%**）；純中文 PTT／八卦板／Dcard 共 6,000 句（52,167 個音節）**0 誤判**（0.21.2 補上「妮」的 ㄋㄧ 讀音後，`su`＋空白不再被當成英文）。
 - **數字**（預設開啟，0.19.3 再強化）：大千的數字列也是注音鍵（1 ㄅ、2 ㄉ、5 ㄓ、8 ㄚ、9 ㄞ、0 ㄢ；3 4 6 7 是聲調），判斷規則：
   - 按下第一排數字鍵時（包含一般模式與「免打聲調輸入」模式），組字區會先顯示數字，一旦補上第 2–4 排注音鍵或合法聲調便立刻轉成中文（`1`→`1j` ㄅㄨ→`1j4` 不）；單獨按 `3`、`4`、`6`、`7` 直接出數字（`7a8` 前綴輕聲仍有效）。
   - 拼不成一個音節的連續數字（`2025`、`100`、`3.14`、`1.5`、`2.5`、`1,000`、`1,300`、`753`、`784`、`10204`）→ 半形數字（關閉中英混打時小數點與千分位同樣有效，且保護合法音節 `2.`＝都、`5.`＝周）；開頭撞上聲調鍵的純數字（`1043`、`944`、`10424`、`1045`＋Enter、`2840`＋Enter）會自動回併為完整數字；數字後直接打中文按聲調鍵切回中文（`2025年`、`100元`）。
@@ -374,7 +375,7 @@ target/release/zhuin train --lexicon data/sample/lexicon.tsv --corpus data/sampl
 # 評測；--order 1|2|3 選語言模型階數（預設 3），--no-tone 省略聲調，--toneless-stream 端到端無空白符號流評測
 target/release/zhuin eval --model model --test data/sample/test.tsv --verbose
 # 中英混打評測（可同時測純中文誤判率與英文單字保留率）
-target/release/zhuin eval-mixed --model model --test data/regress/mixed_english.tsv --zh-test data/forum/ptt.tsv
+target/release/zhuin eval-mixed --model model --test data/regress/mixed_english.tsv --zh-test data/forum/ptt.tsv --after-english data/forum/ptt.tsv
 # 轉換（大千鍵盤按鍵或直接給注音；加 --toneless 啟用符號級免聲調解碼）
 target/release/zhuin convert --model model --keys "su3cl3"
 target/release/zhuin convert --model model --keys "gjiap" --toneless

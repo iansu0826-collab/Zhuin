@@ -31,6 +31,8 @@ target/release/zhuin eval --model <model> --test data/forum/ptt.tsv             
 target/release/zhuin eval-mixed --model <model> --test data/regress/mixed_english.tsv --zh-test data/forum/ptt.tsv --verbose
 ```
 
+`mixed_english.tsv` 是逐條規則的回歸測試，接近滿分不代表「英數後接中文」沒問題（詞庫外英文、英文＋數字後接數字鍵開頭的音節幾乎沒有涵蓋）；改這類規則時另跑 `--after-english data/forum/<集>.tsv`（多種英數前文 × 句首 1–6 個音節；權重用 ptt 調、另兩集驗收）。`--en-words` 加三份 `--zh-test` 約需兩分鐘，可分開同時跑。
+
 `data/sample/test.tsv` 與訓練語料重疊，不能當準確率。各版數字與量測方式記在 `docs/BASELINE.md`；模型訓練流程見 `docs/DATA.md`、`tools/distill/README.md`。
 
 Windows 外殼與 MSI（需要 MSVC、CMake、.NET SDK；WiX 由腳本安裝）：
@@ -55,7 +57,7 @@ cmake -S shell -B build/x64 -A x64; cmake --build build/x64 --config Release
 - 緩衝區是 `items: Vec<Item>`：`Syl`（一個音節的**原始按鍵**，如 `"su3"`）、`Sym`（免打聲調模式的單一注音鍵）、`Eng`（英文**和數字**）、`Punct`；未完成的按鍵在 `pending`。使用者選過的字是 `pins`，被轉換掉的原始按鍵留在 `raw_keys` 供 ↓ 清單還原。改動 `items` 時要同步呼叫 `pins_insert`／`pins_remove`。
 - 大千鍵盤的數字列同時是注音（1ㄅ 2ㄉ 5ㄓ 8ㄚ 9ㄞ 0ㄢ）與聲調（3 4 6 7），所以「注音／英文／數字」是逐鍵猜測、事後改判的，分散在三處：
   1. `type_key`：按鍵無法構成一個音節時，`pending` 轉成 `Item::Eng`（`to_english`／`to_number`）；關閉中英混打時則直接切成新音節（數字＋量詞改由 `number_before_measure` 處理；`7` 當輕聲前綴或數字由 `seven_before_measure` 判斷，兩種模式都會經過）。
-  2. `dispatch_english`：正在打 `Eng` 時，聲調鍵或空白觸發改判。順序是：代碼／3 位以上數字（`code_head`）→ 數字＋量詞（`number_measure_split`，`10ek4`＝10個）→ 重複鍵與多按鄰鍵 → 漏聲調救回（`rescue_missed_tone`，整串變中文）→ 只切出最後一個音節（`trailing_syllable_start`、一聲用 `first_tone_split`）。**先成立者勝**，調整規則時要看前面的步驟會不會先攔截。
+  2. `dispatch_english`：正在打 `Eng` 時，聲調鍵或空白觸發改判。順序是：代碼／3 位以上數字（`code_head`）→ 數字＋量詞（`number_measure_split`，`10ek4`＝10個）→ 重複鍵與多按鄰鍵 → 漏聲調救回（`rescue_missed_tone`，整串變中文）→ 只切出最後一個音節（`trailing_syllable_start`、一聲用 `first_tone_split`）。**先成立者勝**，調整規則時要看前面的步驟會不會先攔截。之後每完成一個音節，`settle_english_tail` 會把英文與後面最多 4 個音節的按鍵重切一次（`english_head_score`＋語言模型分數最高者），所以 `carplay103` 再打 `1p3` 會變「carplay版本」；非打字按鍵或開清單（`eng_tail = None`）後不再重切。
   3. `dispatch_normal` 的空白分支與 `finalize_pending_or_number`（Enter、方向鍵、標點）：決定剩下的 `pending` 是數字還是注音。
 - 免打聲調模式走另一條路（`type_key_toneless`、`space_toneless`、引擎的 `convert_stream_*`），一般模式的修正通常要另外檢查這條路。
 

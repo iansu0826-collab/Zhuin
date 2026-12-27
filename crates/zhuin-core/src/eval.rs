@@ -540,6 +540,63 @@ pub fn evaluate_zh_false_english(engine: &mut Engine, cases: &[Case], verbose: b
     (sents, bad_sents, syls, bad_chars)
 }
 
+/// English words, versions and codes typed right before Chinese, by kind. `我` (ji3) comes before the
+/// capitalised ones: with nothing composed, Shift+letter goes to the application.
+const HEADS_BEFORE_CHINESE: &[(&str, &[&str])] = &[
+    ("known", &["app", "word", "youtube", "google", "excel", "line", "server", "email"]),
+    ("known_num", &["win11", "iphone15", "gpt5", "ps5", "ios18", "covid19", "word2"]),
+    ("oov", &["carplay", "notion", "threads", "chatgpt", "airpods", "vscode", "shopee", "ubereats"]),
+    ("oov_num", &["airpods4", "macbook14", "rtx4090", "s24", "a18"]),
+    ("short", &["ai", "ui", "pc", "usb", "ptt", "nba", "ntu", "api"]),
+    ("caps", &["ji3CarPlay", "ji3AirPods", "ji3GPT5", "ji3USB", "ji3iPhone15", "ji3Win11"]),
+    ("code", &["room204", "room103", "b103", "b12345678", "cs103", "class204", "h264"]),
+    ("space", &["app ", "carplay ", "iphone15 ", "room204 ", "threads "]),
+];
+
+/// Type each of [`HEADS_BEFORE_CHINESE`] directly followed by the first one to six syllables (in
+/// turn) of up to `limit` clauses: a case passes when the head is kept and every syllable became one character.
+/// (The head and the clause must be right; which homophone is chosen is not checked.)
+pub fn evaluate_after_english(engine: &mut Engine, cases: &[Case], limit: usize, verbose: bool) -> MixedReport {
+    let mut run = |keys: &str| {
+        let mut s = crate::Session::new();
+        type_keys(&mut s, engine, keys);
+        s.handle_key(engine, crate::Key::Enter, false);
+        s.take_commit()
+    };
+    let chinese = |t: &str, n: usize| t.chars().count() == n && !t.contains(|c: char| c.is_ascii());
+    let step = cases.len().div_ceil(limit.max(1)).max(1);
+    let clauses: Vec<(usize, String)> = cases
+        .iter()
+        .step_by(step)
+        .filter(|c| !c.reading.is_empty())
+        .enumerate()
+        .map(|(i, c)| {
+            let r = &c.reading[..c.reading.len().min(i % 6 + 1)];
+            (r.len(), r.iter().map(|&s| crate::keyboard::syllable_keys(s)).collect::<String>())
+        })
+        .filter(|(n, k)| chinese(&run(k), *n))
+        .collect();
+    let mut rep = MixedReport::default();
+    for (kind, heads) in HEADS_BEFORE_CHINESE {
+        for head in *heads {
+            let kept = head.strip_prefix("ji3").map_or(head.to_string(), |h| format!("我{h}"));
+            let mut passed = 0;
+            for (n, keys) in &clauses {
+                let got = run(&format!("{head}{keys}"));
+                if got.strip_prefix(kept.as_str()).is_some_and(|rest| chinese(rest, *n)) {
+                    passed += 1;
+                } else if verbose {
+                    println!("MISS  [{kind}] keys={:?} got: {got:?}", format!("{head}{keys}"));
+                }
+            }
+            rep.total += clauses.len();
+            rep.passed += passed;
+            rep.categories.push(CategoryStats { category: format!("{kind} {head}"), total: clauses.len(), passed });
+        }
+    }
+    rep
+}
+
 /// Measure English word preservation on a list of lowercase English words typed with Space.
 /// Returns `(total, exact_match, stayed_english_or_cand)`.
 pub fn evaluate_en_wordlist(engine: &mut Engine, words: &[String], verbose: bool) -> (usize, usize, usize) {

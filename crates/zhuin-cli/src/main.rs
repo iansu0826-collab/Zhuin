@@ -21,7 +21,7 @@ USAGE:
   zhuin count-words --words <file> --corpus <segmented text>...   (occurrences, single or adjacent tokens joined)
   zhuin eval    --model <dir> --test <test.tsv> [--order 1|2|3] [--no-tone | --toneless-stream] [--gamma G] [--gamma-short G] [--start-mix M] [--nbest N] [--strict-light] [--tai] [--typo [--typo-penalty P] [--typo-penalty-invalid P]] [--inject-typos R [--seed N]] [--rerank <dir> [--rerank-weight W] [--rerank-nbest N] [--rerank-nbest-toneless N] [--rerank-pool N] [--rerank-refine N] [--rerank-steps N]] [--split-context] [--by-key] [--verbose]
                 (third column of the test file: the text before the cursor; --split-context: convert the second half of each clause of 10+ characters after its first half)
-  zhuin eval-mixed --model <dir> [--test <mixed.tsv>] [--zh-test <zh.tsv>...] [--en-words <words.txt> [--en-top N]] [--verbose]
+  zhuin eval-mixed --model <dir> [--test <mixed.tsv>] [--zh-test <zh.tsv>...] [--after-english <zh.tsv>...] [--en-words <words.txt> [--en-top N]] [--verbose]
   zhuin candidates --model <dir> --keys <dachen keys> [--toneless]   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--toneless] [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
   zhuin prune   --model <dir> --out <out.bin> [--bigram-min N] [--trigram-min N]   (compact pruned model.bin for WASM/web)
@@ -386,6 +386,11 @@ fn main() -> std::io::Result<()> {
                     "== Pure Chinese false-English ({zp}) ==\n  sentences: {bad_s} / {sents} ({:.3}%), ascii chars: {bad_c} / {syls} syls",
                     if sents == 0 { 0.0 } else { 100.0 * bad_s as f64 / sents as f64 }
                 );
+            }
+            for zp in flags(rest, "--after-english") {
+                let cases = load_cases(BufReader::new(File::open(&zp)?))?;
+                let rep = zhuin_core::eval::evaluate_after_english(&mut engine, &cases, 200, verbose);
+                println!("== Chinese right after English ({zp}) ==\n{rep}");
             }
             if let Some(ep) = flag(rest, "--en-words") {
                 let top = flag(rest, "--en-top").and_then(|s| s.parse::<usize>().ok()).unwrap_or(5000);

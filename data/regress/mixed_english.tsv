@@ -409,3 +409,16 @@ num_measure	284ru8 	大家
 num_measure	10g4	辦事
 num_measure	7ek4	7個
 num_measure	7wu0 	7天
+# --- 16. Chinese right after English or a version, settled by the syllables that follow ---
+en_zh_settled	carplay1031p3	carplay版本
+en_zh_settled	gpt51031p3	gpt5版本
+en_zh_settled	win111031p3	win11版本
+en_zh_settled	carplayji3	carplay我
+en_zh_settled	threadssu3cl3	threads你好
+en_zh_settled	excelg4	excel是
+en_zh_settled	room204g4	room204是
+en_zh_settled	room204ji3	room204我
+en_zh_settled	room204 su3cl3	room204 你好
+en_zh_settled	carplay103	carplay103
+en_zh_settled	app su3cl3	app 你好
+en_zh_settled	iphone15 su3cl3ji3	iphone15 你好我
