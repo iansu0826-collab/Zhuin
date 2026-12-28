@@ -87,9 +87,10 @@ pub struct Options {
     /// default to digits instead of first-tone Chinese characters (still offered via Down);
     /// digits typed after Chinese syllables (e.g. 上班 `g;410 `) remain Chinese. Off by default.
     pub numbers_first: bool,
-    /// Until keys form a character, a lone letter key (needs `mixed_english`) or digit keys (need
-    /// `numbers`) show and commit as typed: `s` + Enter = s; Up still commits ㄋ. When false they are
-    /// Bopomofo: `s` + Enter = ㄋ, `5` + Enter = 之. Space, the first-tone key, is not affected.
+    /// Until keys form a character, a lone letter key (needs `mixed_english`), digit keys (need
+    /// `numbers`) or a lone punctuation key show and commit as typed: `s` + Enter = s; Up still
+    /// commits ㄋ. When false they are Bopomofo: `s` + Enter = ㄋ, `5` + Enter = 之, and `.` shows ㄡ
+    /// (Enter still commits the mark). Space, the first-tone key, is not affected.
     pub alnum_first: bool,
     /// After a word is committed, offer the words that usually follow it (picked with Shift+key).
     pub assoc: bool,
@@ -4568,7 +4569,14 @@ impl Session {
                         }
                         self.eng_item = None;
                     } else {
-                        t.push(if shift { shifted(c) } else { c });
+                        let typed = if shift { shifted(c) } else { c };
+                        let percent = typed == '%' && is_number_word(t);
+                        t.push(typed);
+                        if percent {
+                            // A percentage is complete: what follows starts afresh (100%正確).
+                            self.eng_item = None;
+                            self.eng_tail = None;
+                        }
                     }
                 }
                 self.join_code(i);
@@ -4725,15 +4733,17 @@ impl Session {
         self.cursor += 1;
     }
 
-    /// The pending keys show and end as the letter / digits typed (see [`Options::alnum_first`]).
+    /// The pending keys show and end as the letter, digits or mark typed (see [`Options::alnum_first`]).
     fn pending_as_typed(&self) -> bool {
         // `7` alone is only the light-tone mark, never a syllable: always a digit.
         (self.opts.numbers && is_digits(&self.pending) && (self.opts.alnum_first || self.pending == "7"))
-            || self.lone_letter_as_typed(&self.pending)
+            || self.lone_key_as_typed(&self.pending)
     }
 
-    fn lone_letter_as_typed(&self, keys: &str) -> bool {
-        self.opts.alnum_first && self.opts.mixed_english && keys.len() == 1 && keys.chars().all(|c| c.is_ascii_lowercase())
+    fn lone_key_as_typed(&self, keys: &str) -> bool {
+        self.opts.alnum_first
+            && keys.len() == 1
+            && keys.chars().all(|c| is_punct_key(c) || (self.opts.mixed_english && c.is_ascii_lowercase()))
     }
 
     /// Like [`Session::finalize_pending`], but keys kept as typed ([`Session::pending_as_typed`])
@@ -5300,7 +5310,7 @@ impl Session {
         self.insert_number_candidates(eng, &mut cands, run.first + seg.start, run.first + seg.end, false);
         let here = run.first + seg.start;
         if let Some(Item::Syl(k)) = self.items.get(here).filter(|_| cur_len == 1) {
-            if is_literal_punct(k) || (self.lone_letter_as_typed(k) && !cands.iter().any(|c| c.text == *k)) {
+            if is_literal_punct(k) || (self.lone_key_as_typed(k) && !cands.iter().any(|c| c.text == *k)) {
                 // `.` or `s` alone: the key itself is the second choice
                 let at = cands.len().min(1);
                 cands.insert(at, Cand { text: k.clone(), len: 1, english: true, number_form: false, emoji: false, back: 0 });
@@ -5985,14 +5995,14 @@ impl Session {
                     }
                     words
                 });
-                // Show standalone untoned pure-digit Sym runs (and a lone letter key) as typed in
+                // Show standalone untoned pure-digit Sym runs (and a lone letter or punctuation key) as typed in
                 // the preedit, like `pending_as_typed`, until another key, tone, pin, or candidate
                 // menu joins them.
                 let standalone_run = first == 0
                     || !matches!(self.items.get(first - 1), Some(Item::Syl(_) | Item::Sym(_)));
                 let as_typed = self.pending.is_empty() && self.choosing.is_none() && !has_pins && standalone_run;
                 run.raw_text = if let Some(Item::Sym(k)) =
-                    self.items.get(first).filter(|it| as_typed && i == first + 1 && matches!(it, Item::Sym(k) if self.lone_letter_as_typed(k)))
+                    self.items.get(first).filter(|it| as_typed && i == first + 1 && matches!(it, Item::Sym(k) if self.lone_key_as_typed(k)))
                 {
                     Some(k.clone())
                 } else if as_typed
@@ -6094,7 +6104,7 @@ impl Session {
             }
         }
         let (before, after) = (self.shown(&before), self.shown(&after));
-        // Plan A: show digits / a lone letter as typed until another key combines them into a
+        // Plan A: show digits / a lone letter or mark as typed until another key combines them into a
         // Chinese syllable.
         let pend = if self.pending_as_typed() {
             if self.opts.full_width { to_full_str(&self.pending) } else { self.pending.clone() }

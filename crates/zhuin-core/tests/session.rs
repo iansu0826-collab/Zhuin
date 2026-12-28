@@ -78,6 +78,57 @@ fn a_lone_key_is_a_letter_or_digit_until_it_forms_a_character() {
 }
 
 #[test]
+fn a_lone_punctuation_key_is_the_mark_until_it_forms_a_character() {
+    for toneless in [false, true] {
+        let o = Options { toneless, ..Options::default() };
+        for (key, bopomofo) in [(",", "ㄝ"), (".", "ㄡ"), ("/", "ㄥ"), (";", "ㄤ"), ("-", "ㄦ")] {
+            assert_eq!(shown_then(&o, key, Key::Enter), (key.into(), key.into()), "toneless={toneless}");
+            assert_eq!(shown_then(&o, key, Key::Up), (key.into(), bopomofo.into()), "toneless={toneless}");
+            // Not a letter: mixed English does not matter.
+            let no_english = Options { mixed_english: false, ..o.clone() };
+            assert_eq!(shown_then(&no_english, key, Key::Enter).0, key, "toneless={toneless}");
+            let bopomofo_first = Options { alnum_first: false, ..o.clone() };
+            let (shown, commit) = shown_then(&bopomofo_first, key, Key::Enter);
+            assert!(!shown.is_ascii(), "{shown} toneless={toneless}");
+            assert_eq!(commit, key, "toneless={toneless}");
+        }
+        let full = Options { full_width: true, ..o };
+        assert_eq!(shown_then(&full, ".", Key::Enter), ("．".into(), "．".into()));
+    }
+    let o = Options::default();
+    assert_eq!(shown_then(&o, "su3.", Key::Enter), ("你.".into(), "你.".into()));
+    assert_eq!(shown_then(&o, "s.", Key::Enter).0, "ㄋㄡ"); // with another key it is Bopomofo
+}
+
+#[test]
+fn chinese_follows_a_percentage_without_a_space() {
+    for toneless in [false, true] {
+        let o = Options { toneless, commit_on_punct: false, ..Options::default() };
+        for number in ["100", "3.5", "1,000", "50"] {
+            let (mut e, mut s) = (engine(), Session::new());
+            s.set_options(o.clone());
+            typ(&mut s, &mut e, number);
+            s.handle_key(&mut e, Key::Char('5'), true); // %
+            typ(&mut s, &mut e, "su3cl3");
+            assert_eq!(s.preedit(), format!("{number}%你好"), "toneless={toneless}");
+            s.handle_key(&mut e, Key::Enter, false);
+            assert_eq!(s.take_commit(), format!("{number}%你好"), "toneless={toneless}");
+        }
+        // Digits after it stay digits, and Backspace takes the sign off the number.
+        let (mut e, mut s) = (engine(), Session::new());
+        s.set_options(o.clone());
+        typ(&mut s, &mut e, "100");
+        s.handle_key(&mut e, Key::Char('5'), true);
+        typ(&mut s, &mut e, "200");
+        assert_eq!(s.preedit(), "100%200", "toneless={toneless}");
+        for _ in 0..4 {
+            s.handle_key(&mut e, Key::Backspace, false);
+        }
+        assert_eq!(s.preedit(), "100", "toneless={toneless}");
+    }
+}
+
+#[test]
 fn bopomofo_first_keeps_a_lone_key_bopomofo() {
     for toneless in [false, true] {
         let o = Options { alnum_first: false, toneless, ..Options::default() };
