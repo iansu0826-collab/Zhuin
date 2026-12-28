@@ -217,15 +217,6 @@ void SettingsUI::RefreshSettingsLayout() {
   ClampScroll();
 }
 
-void SettingsUI::EnsureSystemTheme() const {
-  if (sysThemeValid_) return;
-  sysHighContrast_ = IsHighContrastOn();
-  sysDark_ = ReadUserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
-  sysAccent_ = ReadUserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
-  sysThemeValid_ = true;
-}
-
-
 void SettingsUI::SetSize(float wDip, float hDip) {
   w_ = wDip;
   h_ = hDip;
@@ -246,54 +237,6 @@ void SettingsUI::SetPage(int page) {
   hoverItem_ = -1;
   choiceItem_ = -1;
   Layout();
-}
-
-int SettingsUI::EffectivePalette() const {
-  if (s_.uiPalette == 0) return s_.palette;  // as the candidate window
-  return s_.uiPalette - 1;                   // 1 Windows -> 0, 2 paper -> 1, ...
-}
-
-COLORREF SettingsUI::EffectiveAccent() const {
-  if (s_.uiAccent == 0)  // as the candidate window
-    return s_.accent == 7 ? s_.accentCustom : kAccentChoices[std::clamp(s_.accent, 0, 6)];
-  if (s_.uiAccent == 1) return CLR_INVALID;
-  if (s_.uiAccent == 8) return s_.uiAccentCustom;
-  return kAccentChoices[std::clamp(s_.uiAccent - 1, 0, 6)];
-}
-
-int SettingsUI::EffectiveShade() const { return s_.uiAccent == 0 ? s_.accentShade : s_.uiAccentShade; }
-
-COLORREF SettingsUI::SwatchColor(const Item& it, int code) const {
-  EnsureSystemTheme();
-  const COLORREF system = sysAccent_;
-  if (code == kSwatchWindows) return system;
-  if (code == kSwatchCustom) return it.customGet ? it.customGet(s_) : system;
-  if (code == kSwatchSame) {  // the candidate window's accent, shade included
-    COLORREF c = s_.accent == 7 ? s_.accentCustom : kAccentChoices[std::clamp(s_.accent, 0, 6)];
-    CandidateWindow::PresetColors pr;
-    if (c == CLR_INVALID) c = CandidateWindow::Preset(s_.palette, &pr) ? pr.accent : system;
-    return ShadeColor(c, s_.accentShade);
-  }
-  return kAccentChoices[std::clamp(code, 0, 6)];
-}
-
-std::wstring SettingsUI::SwatchName(int code) const {
-  static const wchar_t* const names[] = {L"", L"藍", L"青", L"綠", L"橙", L"紅", L"紫"};
-  if (code == kSwatchWindows) return L"跟隨 Windows";
-  if (code == kSwatchSame) return L"和候選字視窗相同";
-  if (code == kSwatchCustom) return L"自訂";
-  return code >= 1 && code <= 6 ? names[code] : L"";
-}
-
-int SettingsUI::SwatchAt(const Item& it, float x, float y) const {
-  const Rect& k = it.control;
-  if (y < k.top - 4 || y >= k.bottom + 4) return -1;
-  const float d = k.bottom - k.top, gap = 8;
-  for (size_t j = 0; j < it.swatches.size(); ++j) {
-    const float left = k.left + (d + gap) * static_cast<float>(j);
-    if (x >= left - gap / 2 && x < left + d + gap / 2) return static_cast<int>(j);
-  }
-  return -1;
 }
 
 SettingsUI::Action SettingsUI::PickSwatch(int index, int swatch) {
@@ -324,12 +267,6 @@ void SettingsUI::SetPickedColor(COLORREF c) {
   Layout();
 }
 
-bool SettingsUI::AnimationsOn() const {
-  BOOL on = TRUE;
-  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
-  return animate_ && s_.animations && on;
-}
-
 bool SettingsUI::Animating() const {
   return Progress(pageStart_, kPageMs) < 1 || Progress(navStart_, kNavMs) < 1 || Progress(toggleStart_, kToggleMs) < 1;
 }
@@ -338,22 +275,6 @@ float SettingsUI::NavHighlightTop() const {
   const float target = navTop_ + navItemH_ * static_cast<float>(page_);
   const float e = EaseOut(Progress(navStart_, kNavMs));
   return navFrom_ + (target - navFrom_) * e;
-}
-
-bool SettingsUI::UsesPreset() const {
-  EnsureSystemTheme();
-  CandidateWindow::PresetColors pr;
-  return !(s_.theme == 0 && sysHighContrast_) && CandidateWindow::Preset(EffectivePalette(), &pr);
-}
-
-bool SettingsUI::Dark() const {
-  EnsureSystemTheme();
-  if (sysHighContrast_ && s_.theme == 0) return false;
-  CandidateWindow::PresetColors pr;
-  if (CandidateWindow::Preset(EffectivePalette(), &pr)) return pr.dark;
-  if (s_.theme == 1) return false;
-  if (s_.theme == 2) return true;
-  return sysDark_;
 }
 
 SettingsUI::Palette SettingsUI::Colors() const {
@@ -1280,7 +1201,7 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
         for (size_t j = 0; j < it.swatches.size(); ++j) {
           const int code = it.swatches[j];
           const float cx = k.left + (d + gap) * static_cast<float>(j) + d / 2, cy = (k.top + k.bottom) / 2;
-          const COLORREF sc = SwatchColor(it, code);
+          const COLORREF sc = SwatchColor(it.customGet, code);
           const bool chosen = static_cast<int>(j) == sel, over = hot && hoverSwatch_ == static_cast<int>(j);
           const float r0 = d / 2 - (chosen ? 3.0f : over ? 0.5f : 1.5f);
           brush->SetColor(Color(sc));
@@ -1428,7 +1349,7 @@ bool SettingsUI::MouseMove(float x, float y) {
         continue;
       }
       if (it.kind == Kind::Swatches) {
-        const int sw = SwatchAt(it, x, cy);
+        const int sw = SwatchAt(it.control, it.swatches.size(), x, cy);
         if (sw >= 0) {
           item = static_cast<int>(i);
           swatch = sw;

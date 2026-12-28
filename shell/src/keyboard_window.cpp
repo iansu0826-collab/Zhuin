@@ -97,20 +97,6 @@ void PushKeyEvent(std::vector<INPUT>& in, WORD vk, bool up) {
   in.push_back(i);
 }
 
-std::wstring ExeDirectory() {
-  std::vector<wchar_t> buf(MAX_PATH);
-  for (;;) {
-    DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
-    if (n == 0) return {};
-    if (n < buf.size()) {
-      std::wstring p(buf.data(), n);
-      size_t slash = p.find_last_of(L"\\/");
-      return slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
-    }
-    if (buf.size() >= 32768) return {};
-    buf.resize(buf.size() * 2);
-  }
-}
 
 void EnsureTargetSize(ID2D1Factory* d2d, HWND hwnd, ID2D1HwndRenderTarget*& rt, ID2D1SolidColorBrush*& brush,
                       bool& rtAlpha, UINT32& rtW, UINT32& rtH, unsigned& rtDpi, bool backdrop, unsigned dpi) {
@@ -1361,7 +1347,7 @@ void KeyboardWindow::OpenSettingsApp() {
     SetForegroundWindow(w);
     return;
   }
-  const std::wstring dir = ExeDirectory();
+  const std::wstring dir = ModuleFolder(nullptr);
   if (dir.empty()) return;
   const std::wstring exe = dir + L"\\zhuin_settings.exe";
   if (GetFileAttributesW(exe.c_str()) != INVALID_FILE_ATTRIBUTES) {

@@ -4,6 +4,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
+#include "ui_util.h"
 
 // Diagnostic log, off unless settings.ini has Trace=1: one line per event, appended to
 // zhuin-trace.log in the temporary folder of the process (for a sandboxed program that is
@@ -11,36 +12,6 @@
 inline std::atomic<bool>& TraceOn() {
   static std::atomic<bool> on{false};
   return on;
-}
-
-// Never write diagnostic logs to %TEMP% from elevated or SYSTEM processes (prevents symlink/junction
-// file-clobbering attacks across privilege boundaries).
-inline bool TraceAllowedInProcess() {
-  static const bool allowed = []() -> bool {
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
-    bool privileged = false;
-    TOKEN_ELEVATION elev = {};
-    DWORD sz = sizeof(elev);
-    if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated) {
-      privileged = true;
-    }
-    if (!privileged) {
-      BYTE sidBuf[SECURITY_MAX_SID_SIZE];
-      DWORD sidSize = sizeof(sidBuf);
-      if (CreateWellKnownSid(WinLocalSystemSid, nullptr, sidBuf, &sidSize)) {
-        BYTE userBuf[256];
-        DWORD userSz = sizeof(userBuf);
-        if (GetTokenInformation(tok, TokenUser, userBuf, sizeof(userBuf), &userSz)) {
-          auto* tu = reinterpret_cast<TOKEN_USER*>(userBuf);
-          if (tu->User.Sid && EqualSid(tu->User.Sid, sidBuf)) privileged = true;
-        }
-      }
-    }
-    CloseHandle(tok);
-    return !privileged;
-  }();
-  return allowed;
 }
 
 // Milliseconds with a fraction, for durations in the log (GetTickCount steps by about 16 ms).
@@ -52,7 +23,8 @@ inline double TraceMs() {
 }
 
 inline void Trace(const wchar_t* fmt, ...) {
-  if (!TraceOn().load(std::memory_order_relaxed) || !TraceAllowedInProcess()) return;
+  // Never into %TEMP% from elevated or SYSTEM processes (a link planted there could redirect the write).
+  if (!TraceOn().load(std::memory_order_relaxed) || ProcessPrivileged()) return;
   wchar_t msg[600];
   va_list args;
   va_start(args, fmt);

@@ -1,4 +1,5 @@
 #include "globals.h"
+#include "ui_util.h"
 #include <new>
 #include <vector>
 
@@ -13,20 +14,7 @@ const GUID c_guidDisplayAttrWord = {0x3c8e5a21, 0x7d4f, 0x4b6a, {0x9e, 0x13, 0x5
 
 const GUID c_guidLangBarItem = {0x8b2e7a41, 0x3c5d, 0x4e0f, {0x9a, 0x61, 0xd4, 0x07, 0x2f, 0x93, 0xb5, 0x1c}};
 
-std::wstring ModuleDir() {
-  std::vector<wchar_t> buf(MAX_PATH);
-  for (;;) {
-    DWORD n = GetModuleFileNameW(g_hInst, buf.data(), static_cast<DWORD>(buf.size()));
-    if (n == 0) return {};
-    if (n < buf.size()) {
-      std::wstring p(buf.data(), n);
-      size_t slash = p.find_last_of(L"\\/");
-      return slash == std::wstring::npos ? std::wstring() : p.substr(0, slash);
-    }
-    if (buf.size() >= 32768) return {};
-    buf.resize(buf.size() * 2);
-  }
-}
+std::wstring ModuleDir() { return ModuleFolder(g_hInst); }
 
 namespace {
 

@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write   # the build job publishes the compiled binaries to the windows-build branch
+  contents: read   # only the publish job may write
 
 jobs:
   build:
@@ -96,7 +96,7 @@ jobs:
           $tip = (Get-ItemProperty 'Registry::HKEY_CLASSES_ROOT\CLSID\{6365A6CA-0250-43D3-9E36-62347A588B14}\InprocServer32').'(default)'
           ./shell/installer/typing-test.ps1 -Settings "$(Split-Path $tip)\zhuin_settings.exe" -Out dist/preview -Shot dist/preview/typing-failed.png -UpgradeMsi build/Zhuin-sample-model-next.msi
       - name: Developer tools (dumpbin)
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756   # v1
       - name: Show DLL dependencies (must be system DLLs only)
         shell: pwsh
         run: |
@@ -112,11 +112,23 @@ jobs:
             if ($net -ne ($f.Name -eq 'zhuin_update.exe')) { throw "$($f.FullName): network functions: $net" }
           }
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}   # also after a failed test: its screenshots
+        with:
+          name: zhuin-windows
+          path: dist
+
+  publish:
+    needs: build
+    if: github.event_name == 'push' && !cancelled()   # also after a failed test: its screenshots
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
         with:
           name: zhuin-windows
           path: dist
       - name: Publish binaries to the windows-build branch (so MSIs can also be built on Linux)
-        if: github.event_name == 'push' && !cancelled()   # also after a failed test: its screenshots
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'windows-build'

@@ -1,5 +1,6 @@
 #include "settings.h"
 #include "trace.h"
+#include "ui_util.h"
 #include <algorithm>
 #include <atomic>
 #include <climits>
@@ -14,16 +15,6 @@ bool InAppContainer() {
     return GetTokenInformation(GetCurrentProcessToken(), TokenIsAppContainer, &is, sizeof(is), &len) && is != 0;
   }();
   return sandboxed;
-}
-
-std::wstring SystemExePath(const wchar_t* name) {
-  wchar_t sys[MAX_PATH] = {};
-  UINT n = GetSystemDirectoryW(sys, MAX_PATH);
-  if (n == 0 || n >= MAX_PATH) return name ? std::wstring(name) : std::wstring();
-  std::wstring p(sys, n);
-  if (!p.empty() && p.back() != L'\\') p += L'\\';
-  if (name) p += name;
-  return p;
 }
 
 std::wstring UserDataDir() {
@@ -107,85 +98,101 @@ static int GetInt(const wchar_t* key, int def, const std::wstring& path) {
   return static_cast<int>(GetPrivateProfileIntW(L"Zhuin", key, def, path.c_str()));
 }
 
+// Every setting but the select keys: its name in settings.ini and, for a number, its limits. The
+// default is the member's initial value. "StartFullWidthZh" and "Associations": earlier versions
+// saved "StartFullWidth" and "Assoc" as 1, which must not count.
+template <class Settings, class Visit>
+static void VisitSettings(Settings& s, Visit v) {
+  v(L"PerPage", s.perPage);
+  v(L"CommitOnPunct", s.commitOnPunct);
+  v(L"ChinesePunct", s.chinesePunct);
+  v(L"StartChinese", s.startChinese);
+  v(L"StartFullWidthZh", s.startFullWidth);
+  v(L"HalfWidthFullPunct", s.halfWidthFullPunct);
+  v(L"StartFullWidthEnglish", s.startFullWidthEnglish);
+  v(L"Learn", s.learn);
+  v(L"AppWords", s.appWords);
+  v(L"Emoji", s.emoji);
+  v(L"MixedEnglish", s.mixedEnglish);
+  v(L"FontSize", s.fontSize);
+  v(L"Numbers", s.numbers);
+  v(L"NumbersFirst", s.numbersFirst);
+  v(L"AlnumFirst", s.alnumFirst);
+  v(L"LightTone", s.lightTone);
+  v(L"Toneless", s.toneless);
+  v(L"FuzzyEnEng", s.fuzzyEnEng);
+  v(L"FuzzyZhZ", s.fuzzyZhZ);
+  v(L"FuzzyChC", s.fuzzyChC);
+  v(L"FuzzyShS", s.fuzzyShS);
+  v(L"TypoAdjacent", s.typoAdjacent);
+  v(L"Associations", s.assoc);
+  v(L"AutoPair", s.autoPair);
+  v(L"SelectToWord", s.selectToWord);
+  v(L"Tai", s.tai);
+  v(L"Rerank", s.rerank);
+  v(L"Simplified", s.simplified);
+  v(L"AppModes", s.appModes);
+  v(L"ReloadLearning", s.reloadLearning);
+  v(L"Layout", s.layout);
+  v(L"Theme", s.theme);
+  v(L"ShowReading", s.showReading);
+  v(L"Groups", s.groups);
+  v(L"Markers", s.markers);
+  v(L"Zoom", s.zoom);
+  v(L"Mica", s.mica);
+  v(L"UiPalette", s.uiPalette, 0, 4);
+  v(L"UiAccent", s.uiAccent, 0, 8);
+  v(L"UiAccentCustom", s.uiAccentCustom);
+  v(L"UiAccentShade", s.uiAccentShade, -50, 50);
+  v(L"Density", s.density, 0, 2);
+  v(L"Palette", s.palette, 0, 3);
+  v(L"Accent", s.accent, 0, 7);
+  v(L"AccentCustom", s.accentCustom);
+  v(L"AccentShade", s.accentShade, -50, 50);
+  v(L"Acrylic", s.acrylic);
+  v(L"Opacity", s.opacity, 30, 100);
+  v(L"Animations", s.animations);
+  v(L"CandFont", s.candFont, 0, 2);
+  v(L"ReadFont", s.readFont, 0, 2);
+  v(L"EmojiUnnumbered", s.emojiUnnumbered);
+  v(L"TouchKeyboardAuto", s.touchKeyboardAuto);
+  v(L"TouchKeyboardFab", s.touchKeyboardFab);
+  v(L"TouchKeyboardExpanded", s.touchKeyboardExpanded);
+  v(L"TouchKeyboardScale", s.touchKeyboardScale, 70, 150);
+  v(L"TouchKeyboardPreview", s.touchKeyboardPreview);
+  v(L"TouchKeyboardHotkey", s.touchKeyboardHotkey);
+  v(L"KeyboardX", s.keyboardX);
+  v(L"KeyboardY", s.keyboardY);
+  v(L"FabEdge", s.fabEdge);
+  v(L"FabY", s.fabY);
+  v(L"ResetPicks", s.resetPicks);
+  v(L"ResetSentences", s.resetSentences);
+}
+
+namespace {
+struct ReadSetting {
+  const std::wstring& path;
+  int Get(const wchar_t* key, int def) const { return GetInt(key, def, path); }
+  void operator()(const wchar_t* key, bool& x) const { x = Get(key, x) != 0; }
+  void operator()(const wchar_t* key, COLORREF& x) const { x = static_cast<COLORREF>(Get(key, static_cast<int>(x))) & 0xFFFFFF; }
+  void operator()(const wchar_t* key, int& x, int lo = INT_MIN, int hi = INT_MAX) const { x = std::clamp(Get(key, x), lo, hi); }
+};
+}  // namespace
+
 ZhuinSettings LoadSettings() {
   ZhuinSettings s;
-  std::wstring path = SettingsPath();
+  const std::wstring path = SettingsPath();
   wchar_t keys[32] = {};
   GetPrivateProfileStringW(L"Zhuin", L"SelectKeys", s.selectKeys.c_str(), keys, 32, path.c_str());
-  s.selectKeys = keys;
-  if (s.selectKeys.empty()) s.selectKeys = L"123456789";
-  s.perPage = GetInt(L"PerPage", s.perPage, path);
-  s.commitOnPunct = GetInt(L"CommitOnPunct", 1, path) != 0;
-  s.chinesePunct = GetInt(L"ChinesePunct", 1, path) != 0;
-  s.startChinese = GetInt(L"StartChinese", 1, path) != 0;
-  // "StartFullWidthZh" (not the old "StartFullWidth", saved as 1 by earlier versions): half-width by default.
-  s.startFullWidth = GetInt(L"StartFullWidthZh", 0, path) != 0;
-  s.halfWidthFullPunct = GetInt(L"HalfWidthFullPunct", 1, path) != 0;
-  s.startFullWidthEnglish = GetInt(L"StartFullWidthEnglish", 0, path) != 0;
-  s.learn = GetInt(L"Learn", 1, path) != 0;
-  s.appWords = GetInt(L"AppWords", 1, path) != 0;
+  if (keys[0]) s.selectKeys = keys;
   TraceOn() = GetInt(L"Trace", 0, path) != 0;
-  s.emoji = GetInt(L"Emoji", 1, path) != 0;
-  s.mixedEnglish = GetInt(L"MixedEnglish", 1, path) != 0;
-  s.fontSize = GetInt(L"FontSize", s.fontSize, path);
-  s.numbers = GetInt(L"Numbers", 1, path) != 0;
-  s.numbersFirst = GetInt(L"NumbersFirst", 0, path) != 0;
-  s.alnumFirst = GetInt(L"AlnumFirst", 1, path) != 0;
-  s.lightTone = GetInt(L"LightTone", 1, path) != 0;
-  s.toneless = GetInt(L"Toneless", 0, path) != 0;
-  s.fuzzyEnEng = GetInt(L"FuzzyEnEng", 0, path) != 0;
-  s.fuzzyZhZ = GetInt(L"FuzzyZhZ", 0, path) != 0;
-  s.fuzzyChC = GetInt(L"FuzzyChC", 0, path) != 0;
-  s.fuzzyShS = GetInt(L"FuzzyShS", 0, path) != 0;
-  s.typoAdjacent = GetInt(L"TypoAdjacent", 1, path) != 0;
-  // "Associations" (not the old "Assoc", saved as 1 by earlier versions): off unless switched on again.
-  s.assoc = GetInt(L"Associations", 0, path) != 0;
-  s.autoPair = GetInt(L"AutoPair", 1, path) != 0;
-  s.selectToWord = GetInt(L"SelectToWord", 1, path) != 0;
-  s.tai = GetInt(L"Tai", 1, path) != 0;
-  s.rerank = GetInt(L"Rerank", 1, path) != 0;
-  s.simplified = GetInt(L"Simplified", 0, path) != 0;
-  s.appModes = GetInt(L"AppModes", 1, path) != 0;
-  s.reloadLearning = GetInt(L"ReloadLearning", 0, path);
-  s.layout = GetInt(L"Layout", 0, path) == 1 ? 1 : 0;
-  s.theme = GetInt(L"Theme", 0, path);
+  VisitSettings(s, ReadSetting{path});
+  // A value outside these means the default, not the nearest one.
+  if (s.layout != 1) s.layout = 0;
   if (s.theme < 0 || s.theme > 2) s.theme = 0;
-  s.showReading = GetInt(L"ShowReading", 1, path) != 0;
-  s.groups = GetInt(L"Groups", 1, path) != 0;
-  s.markers = GetInt(L"Markers", 1, path) != 0;
-  s.zoom = GetInt(L"Zoom", 1, path) != 0;
-  s.mica = GetInt(L"Mica", 1, path) != 0;
-  s.uiPalette = std::clamp(GetInt(L"UiPalette", 0, path), 0, 4);
-  s.uiAccent = std::clamp(GetInt(L"UiAccent", 0, path), 0, 8);
-  s.uiAccentCustom = static_cast<COLORREF>(GetInt(L"UiAccentCustom", static_cast<int>(s.uiAccentCustom), path)) & 0xFFFFFF;
-  s.uiAccentShade = std::clamp(GetInt(L"UiAccentShade", 0, path), -50, 50);
-  s.density = std::clamp(GetInt(L"Density", 0, path), 0, 2);
-  s.palette = std::clamp(GetInt(L"Palette", 0, path), 0, 3);
-  s.accent = std::clamp(GetInt(L"Accent", 0, path), 0, 7);
-  s.accentCustom = static_cast<COLORREF>(GetInt(L"AccentCustom", static_cast<int>(s.accentCustom), path)) & 0xFFFFFF;
-  s.accentShade = std::clamp(GetInt(L"AccentShade", 0, path), -50, 50);
-  s.acrylic = GetInt(L"Acrylic", 1, path) != 0;
-  s.opacity = std::clamp(GetInt(L"Opacity", 80, path), 30, 100);
-  s.animations = GetInt(L"Animations", 1, path) != 0;
-  s.candFont = std::clamp(GetInt(L"CandFont", 0, path), 0, 2);
-  s.readFont = std::clamp(GetInt(L"ReadFont", 0, path), 0, 2);
-  s.emojiUnnumbered = GetInt(L"EmojiUnnumbered", 1, path) != 0;
-  s.touchKeyboardAuto = GetInt(L"TouchKeyboardAuto", 0, path) != 0;
-  s.touchKeyboardFab = GetInt(L"TouchKeyboardFab", 0, path) != 0;
-  s.touchKeyboardExpanded = GetInt(L"TouchKeyboardExpanded", 0, path) != 0;
-  s.touchKeyboardScale = std::clamp(GetInt(L"TouchKeyboardScale", 100, path), 70, 150);
-  s.touchKeyboardPreview = GetInt(L"TouchKeyboardPreview", 1, path) != 0;
-  s.touchKeyboardHotkey = GetInt(L"TouchKeyboardHotkey", 1, path) != 0;
-  s.keyboardX = GetInt(L"KeyboardX", -1, path);
-  s.keyboardY = GetInt(L"KeyboardY", -1, path);
-  s.fabEdge = GetInt(L"FabEdge", 1, path) == 0 ? 0 : 1;
-  s.fabY = GetInt(L"FabY", -1, path);
-  s.resetPicks = GetInt(L"ResetPicks", 0, path);
-  s.resetSentences = GetInt(L"ResetSentences", 0, path);
-  if (s.perPage < 3) s.perPage = 3;
-  if (s.perPage > static_cast<int>(s.selectKeys.size())) s.perPage = static_cast<int>(s.selectKeys.size());
-  if (s.fontSize < 10) s.fontSize = 10;
-  if (s.fontSize > 36) s.fontSize = 36;
+  if (s.fabEdge != 0) s.fabEdge = 1;
+  s.perPage = std::min(std::max(s.perPage, 3), static_cast<int>(s.selectKeys.size()));
+  s.fontSize = std::clamp(s.fontSize, 10, 36);
   return s;
 }
 
@@ -222,30 +229,6 @@ CandidateWindow::Style CandidateStyle(const ZhuinSettings& s) {
   return st;
 }
 
-static bool WriteBytesAtomic(const std::wstring& path, const void* data, size_t size) {
-  static std::atomic<unsigned> seq{0};
-  const DWORD pid = GetCurrentProcessId();
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    const std::wstring tmp = path + L".tmp" + std::to_wstring(pid) + L"_" + std::to_wstring(seq.fetch_add(1));
-    HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-      if (GetLastError() == ERROR_FILE_EXISTS) continue;
-      return false;
-    }
-    DWORD written = 0;
-    const BOOL ok = size == 0 || (WriteFile(h, data, static_cast<DWORD>(size), &written, nullptr) && written == size);
-    CloseHandle(h);
-    if (!ok) {
-      DeleteFileW(tmp.c_str());
-      return false;
-    }
-    if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
-    DeleteFileW(tmp.c_str());
-    return false;
-  }
-  return false;
-}
-
 bool SaveSettings(const ZhuinSettings& s) {
   const std::wstring path = SettingsPath();
   if (path.empty()) return false;
@@ -265,71 +248,8 @@ bool SaveSettings(const ZhuinSettings& s) {
     ini += L"\r\n";
   };
   putStr(L"SelectKeys", s.selectKeys);
-  putInt(L"PerPage", s.perPage);
-  putInt(L"CommitOnPunct", s.commitOnPunct);
-  putInt(L"ChinesePunct", s.chinesePunct);
-  putInt(L"StartChinese", s.startChinese);
-  putInt(L"StartFullWidthZh", s.startFullWidth);
-  putInt(L"HalfWidthFullPunct", s.halfWidthFullPunct);
-  putInt(L"StartFullWidthEnglish", s.startFullWidthEnglish);
-  putInt(L"Learn", s.learn);
-  putInt(L"AppWords", s.appWords);
   if (traceVal != 0) putInt(L"Trace", traceVal);
-  putInt(L"Emoji", s.emoji);
-  putInt(L"MixedEnglish", s.mixedEnglish);
-  putInt(L"FontSize", s.fontSize);
-  putInt(L"Numbers", s.numbers);
-  putInt(L"NumbersFirst", s.numbersFirst);
-  putInt(L"AlnumFirst", s.alnumFirst);
-  putInt(L"LightTone", s.lightTone);
-  putInt(L"Toneless", s.toneless);
-  putInt(L"FuzzyEnEng", s.fuzzyEnEng);
-  putInt(L"FuzzyZhZ", s.fuzzyZhZ);
-  putInt(L"FuzzyChC", s.fuzzyChC);
-  putInt(L"FuzzyShS", s.fuzzyShS);
-  putInt(L"TypoAdjacent", s.typoAdjacent);
-  putInt(L"Associations", s.assoc);
-  putInt(L"AutoPair", s.autoPair);
-  putInt(L"SelectToWord", s.selectToWord);
-  putInt(L"Tai", s.tai);
-  putInt(L"Rerank", s.rerank);
-  putInt(L"Simplified", s.simplified);
-  putInt(L"AppModes", s.appModes);
-  putInt(L"ReloadLearning", s.reloadLearning);
-  putInt(L"Layout", s.layout);
-  putInt(L"Theme", s.theme);
-  putInt(L"ShowReading", s.showReading);
-  putInt(L"Groups", s.groups);
-  putInt(L"Markers", s.markers);
-  putInt(L"Zoom", s.zoom);
-  putInt(L"Mica", s.mica);
-  putInt(L"UiPalette", s.uiPalette);
-  putInt(L"UiAccent", s.uiAccent);
-  putInt(L"UiAccentCustom", static_cast<int>(s.uiAccentCustom));
-  putInt(L"UiAccentShade", s.uiAccentShade);
-  putInt(L"Density", s.density);
-  putInt(L"Palette", s.palette);
-  putInt(L"Accent", s.accent);
-  putInt(L"AccentCustom", static_cast<int>(s.accentCustom));
-  putInt(L"AccentShade", s.accentShade);
-  putInt(L"Acrylic", s.acrylic);
-  putInt(L"Opacity", s.opacity);
-  putInt(L"Animations", s.animations);
-  putInt(L"CandFont", s.candFont);
-  putInt(L"ReadFont", s.readFont);
-  putInt(L"EmojiUnnumbered", s.emojiUnnumbered);
-  putInt(L"TouchKeyboardAuto", s.touchKeyboardAuto);
-  putInt(L"TouchKeyboardFab", s.touchKeyboardFab);
-  putInt(L"TouchKeyboardExpanded", s.touchKeyboardExpanded);
-  putInt(L"TouchKeyboardScale", s.touchKeyboardScale);
-  putInt(L"TouchKeyboardPreview", s.touchKeyboardPreview);
-  putInt(L"TouchKeyboardHotkey", s.touchKeyboardHotkey);
-  putInt(L"KeyboardX", s.keyboardX);
-  putInt(L"KeyboardY", s.keyboardY);
-  putInt(L"FabEdge", s.fabEdge);
-  putInt(L"FabY", s.fabY);
-  putInt(L"ResetPicks", s.resetPicks);
-  putInt(L"ResetSentences", s.resetSentences);
+  VisitSettings(s, [&](const wchar_t* k, auto x, int = 0, int = 0) { putInt(k, static_cast<int>(x)); });
 
   bool asciiOnly = true;
   for (wchar_t c : ini) {
@@ -342,13 +262,13 @@ bool SaveSettings(const ZhuinSettings& s) {
     std::string ascii;
     ascii.reserve(ini.size());
     for (wchar_t c : ini) ascii.push_back(static_cast<char>(c));
-    return WriteBytesAtomic(path, ascii.data(), ascii.size());
+    return WriteFileAtomic(path, ascii.data(), ascii.size());
   }
   std::wstring withBom;
   withBom.reserve(ini.size() + 1);
   withBom.push_back(0xFEFF);
   withBom.append(ini);
-  return WriteBytesAtomic(path, withBom.data(), withBom.size() * sizeof(wchar_t));
+  return WriteFileAtomic(path, withBom.data(), withBom.size() * sizeof(wchar_t));
 }
 
 unsigned long long FileStamp(const std::wstring& path) {
@@ -451,7 +371,7 @@ static bool WriteUtf8(const std::wstring& path, const std::wstring& text, bool a
   if (len < 0) return false;
   std::string bytes(static_cast<size_t>(len), '\0');
   if (len > 0) WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), &bytes[0], len, nullptr, nullptr);
-  if (!append) return WriteBytesAtomic(path, bytes.data(), bytes.size());
+  if (!append) return WriteFileAtomic(path, bytes.data(), bytes.size());
   HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) return false;
   DWORD written = 0;

@@ -22,15 +22,6 @@ bool DirExistsW(const std::wstring& p) {
   return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
-std::wstring ExeDir() {
-  wchar_t buf[MAX_PATH * 2] = {};
-  DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH * 2);
-  if (n == 0) return L".";
-  std::wstring s(buf, n);
-  size_t slash = s.find_last_of(L"\\/");
-  return slash == std::wstring::npos ? L"." : s.substr(0, slash);
-}
-
 // Minimal JSON string/number/array helpers tailored to zhuin_session_xray_json output.
 std::string JsonExtractString(const std::string& j, const std::string& key, size_t from = 0) {
   std::string pat = "\"" + key + "\":\"";
@@ -130,7 +121,7 @@ struct XRayFfi {
   std::wstring status;
 
   bool Init() {
-    std::wstring dir = ExeDir();
+    std::wstring dir = ModuleFolder(nullptr);
     std::vector<std::wstring> dllCands = {
         dir + L"\\zhuin_ffi.dll",
         dir + L"\\..\\..\\target\\release\\zhuin_ffi.dll",

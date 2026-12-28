@@ -148,9 +148,16 @@ mod pool {
                 let _l = sh.lock.lock().unwrap_or_else(|e| e.into_inner());
                 sh.cv.notify_all();
             }
+            // Waits also when `f(0)` panics: the workers still use `f` and what it borrows.
+            let _wait = WaitAll(sh, self.workers.len());
             f(0);
-            let n = self.workers.len();
-            while sh.done.load(Acquire) < n {
+        }
+    }
+
+    struct WaitAll<'a>(&'a Shared, usize);
+    impl Drop for WaitAll<'_> {
+        fn drop(&mut self) {
+            while self.0.done.load(Acquire) < self.1 {
                 std::hint::spin_loop();
             }
         }
@@ -592,9 +599,6 @@ fn parse_vocab_tsv(text: &str, vocab_size: usize) -> Result<(HashMap<char, u16>,
     Ok((vocab, id_to_char))
 }
 
-fn is_han_char(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
-}
 
 impl ZlmScorer {
     /// Load a `ZLM1` model + `vocab.tsv` text from in-memory bytes (works on native and `wasm32`).
@@ -933,7 +937,7 @@ impl ZlmScorer {
         let mut best: Vec<(char, f64)> = Vec::with_capacity(top_k + 1);
         for (id, &logit) in s.logits.iter().enumerate() {
             let Some(ch) = self.id_to_char[id] else { continue };
-            if !is_han_char(ch) {
+            if !crate::engine::is_han_bmp(ch) {
                 continue;
             }
             let lp = logit as f64 - lse;
@@ -2157,6 +2161,21 @@ unsafe fn qrows_avx2_i8(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panic_on_the_calling_thread_waits_for_the_workers() {
+        let pool = pool::Pool::new(3).expect("pool");
+        let finished = std::sync::atomic::AtomicUsize::new(0);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.run(&|t| {
+                assert_ne!(t, 0, "expected in this test");
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }));
+        assert!(r.is_err());
+        assert_eq!(finished.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
     use std::io::Write;
 
     fn write_aligned(buf: &mut Vec<u8>, bytes: &[u8]) {

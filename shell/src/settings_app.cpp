@@ -113,16 +113,6 @@ bool ActivateZhuinProfile() {
   return SUCCEEDED(hr);
 }
 
-bool IsProcessElevated() {
-  HANDLE tok = nullptr;
-  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return true;
-  TOKEN_ELEVATION elev = {};
-  DWORD sz = sizeof(elev);
-  const bool elevated = GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated != 0;
-  CloseHandle(tok);
-  return elevated;
-}
-
 void MarkWindowPrivate(HWND hwnd) {
   HMODULE m = LoadLibraryExW(L"msctf.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   if (!m) return;
@@ -243,7 +233,7 @@ std::wstring CommandLineOf(DWORD pid) {
 // Asks a program to close as with its X button (WM_CLOSE to its windows), waits for it, and
 // starts it again with the same command line. False if it did not close (or could not start).
 bool CloseAndRestart(const RM_UNIQUE_PROCESS& procInfo, const std::wstring& path) {
-  if (path.empty() || IsProcessElevated()) return false;  // never relaunch user apps from an elevated token
+  if (path.empty() || ProcessPrivileged()) return false;  // never relaunch user apps from an elevated token
   const DWORD pid = procInfo.dwProcessId;
   HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, pid);
   if (!proc) return false;
@@ -470,7 +460,7 @@ void RestartProgramsUsingOldVersion(std::wstring installDir, std::wstring keepDi
       choices.push_back({shown, path, p.Process, true});
     } else if (wcscmp(kind, L"manual") == 0 && !dup) {
       // Non-Windows windowed apps with known path can be offered unchecked; Windows/elevated apps are named only.
-      if (!path.empty() && !startsWith(path, winDir) && !IsProcessElevated() &&
+      if (!path.empty() && !startsWith(path, winDir) && !ProcessPrivileged() &&
           (p.ApplicationType == RmMainWindow || p.ApplicationType == RmOtherWindow))
         choices.push_back({shown, path, p.Process, false});
       else add(manualNames, shown);
@@ -683,11 +673,7 @@ void ApplyWindowTheme(HWND hwnd, bool isDark) {
     Flush flush = nullptr;
   } uxFns = [] {
     UxFns f;
-    OSVERSIONINFOW os = {sizeof(os)};
-    using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
-    auto getVersion = reinterpret_cast<RtlGetVersion>(
-        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
-    if (getVersion && getVersion(&os) == 0 && os.dwMajorVersion >= 10 && os.dwBuildNumber >= 18362) {
+    if (WindowsBuildNumber() >= 18362) {
       HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
       if (ux) {
         f.setMode = reinterpret_cast<SetMode>(reinterpret_cast<void*>(GetProcAddress(ux, MAKEINTRESOURCEA(135))));
@@ -702,17 +688,6 @@ void ApplyWindowTheme(HWND hwnd, bool isDark) {
 
 void ApplyTheme(HWND hwnd) { ApplyWindowTheme(hwnd, g_ui->Dark()); }
 
-DWORD WindowsBuild() {
-  static const DWORD build = [] {
-    OSVERSIONINFOW os = {sizeof(os), 0, 0, 0, 0, {}};
-    using RtlGetVersion = LONG(WINAPI*)(OSVERSIONINFOW*);
-    auto getVersion = reinterpret_cast<RtlGetVersion>(
-        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion")));
-    return getVersion && getVersion(&os) == 0 ? os.dwBuildNumber : 0ul;
-  }();
-  return build;
-}
-
 // Mica (Windows 11 22H2+): the system backdrop shows through a transparent client area.
 bool ApplyWindowBackdrop(HWND hwnd, bool wantMica, bool* micaFlag, ID2D1HwndRenderTarget** rt) {
   struct Margins {
@@ -723,7 +698,7 @@ bool ApplyWindowBackdrop(HWND hwnd, bool wantMica, bool* micaFlag, ID2D1HwndRend
   static HMODULE dwm = LoadLibraryExW(L"dwmapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   static Extend extend = dwm ? reinterpret_cast<Extend>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmExtendFrameIntoClientArea"))) : nullptr;
   static SetAttr setAttr = dwm ? reinterpret_cast<SetAttr>(reinterpret_cast<void*>(GetProcAddress(dwm, "DwmSetWindowAttribute"))) : nullptr;
-  bool want = wantMica && WindowsBuild() >= 22621 && extend && setAttr;
+  bool want = wantMica && WindowsBuildNumber() >= 22621 && extend && setAttr;
   if (want) {
     const Margins all = {-1, -1, -1, -1};
     const int mainWindow = 2;  // DWMSBT_MAINWINDOW

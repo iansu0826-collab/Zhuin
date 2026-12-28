@@ -5,9 +5,6 @@ use crate::lm::{Lm, LmBuilder, Prune};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead};
 
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF)
-}
 
 /// Train from a plain-text corpus (one paragraph/sentence per line).
 ///
@@ -79,10 +76,10 @@ pub fn join_tokens<'t>(tokens: &[&'t str], join: &HashSet<String>) -> Vec<std::b
     let mut i = 0;
     while i < tokens.len() {
         let mut step = 1;
-        if tokens[i].chars().all(is_cjk) {
+        if tokens[i].chars().all(crate::engine::is_han_bmp) {
             let mut k = JOIN_MAX_TOKENS.min(tokens.len() - i);
             while k >= 2 {
-                if tokens[i..i + k].iter().all(|t| t.chars().all(is_cjk)) {
+                if tokens[i..i + k].iter().all(|t| t.chars().all(crate::engine::is_han_bmp)) {
                     let w: String = tokens[i..i + k].concat();
                     if join.contains(&w) {
                         out.push(std::borrow::Cow::Owned(w));
@@ -175,13 +172,13 @@ pub fn train_ext<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune, prior: 
             for t in tokens {
                 let mut cs = t.chars();
                 if let (Some(c), None, true) = (cs.next(), cs.next(), merge.is_some()) {
-                    if is_cjk(c) {
+                    if crate::engine::is_han_bmp(c) {
                         run.push(c);
                         continue;
                     }
                 }
                 flush(lex, &mut run, &mut toks);
-                if !t.chars().all(is_cjk) {
+                if !t.chars().all(crate::engine::is_han_bmp) {
                     if !toks.is_empty() {
                         handle_clause(std::mem::take(&mut toks));
                     }
@@ -198,7 +195,7 @@ pub fn train_ext<R: BufRead>(lex: &mut Lexicon, corpus: R, prune: Prune, prior: 
         } else {
             let mut clause = String::new();
             for c in line.chars().chain(std::iter::once('\n')) {
-                if is_cjk(c) {
+                if crate::engine::is_han_bmp(c) {
                     clause.push(c);
                 } else if !clause.is_empty() {
                     let toks = lex.segment(&clause);

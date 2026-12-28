@@ -6,6 +6,7 @@ use crate::lexicon::{Lexicon, BOS, UNK};
 use crate::lm::Lm;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
+use std::ops::Range;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -113,8 +114,14 @@ impl Default for Context {
     }
 }
 
-fn is_han(c: char) -> bool {
+pub(crate) fn is_han(c: char) -> bool {
     matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF)
+}
+
+/// [`is_han`] without the characters beyond the basic plane: what the training corpus and the
+/// neural model's vocabulary are limited to.
+pub(crate) fn is_han_bmp(c: char) -> bool {
+    is_han(c) && c <= '\u{ffff}'
 }
 
 /// Fuzzy sounds: ㄣ/ㄥ, ㄓ/ㄗ, ㄔ/ㄘ, ㄕ/ㄙ.
@@ -194,6 +201,10 @@ pub struct Segment {
     pub unk: bool,
     /// A word matched through an adjacent-key typo of a real syllable (ㄌㄧˇ read as ㄋㄧˇ).
     pub typo: bool,
+    /// Toneless streams only (`start` and `end` are then token positions, else syllables): the
+    /// syllables read, one per character for normal lexicon words, and the token each ends at.
+    pub syls: Vec<Syllable>,
+    pub syl_ends: Vec<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -286,27 +297,12 @@ pub fn bopomofo_to_stream_tokens(s: &str) -> Vec<StreamToken> {
     out
 }
 
-/// A decoded word segment inside a [`StreamCandidate`], indexed by token offsets `[start, end)`.
-#[derive(Clone, Debug)]
-pub struct StreamSegment {
-    pub start: usize,
-    pub end: usize,
-    pub text: String,
-    /// Decoded syllables covered by this segment (one per character for normal lexicon words).
-    pub syls: Vec<Syllable>,
-    /// Token end index (exclusive, in `[start + 1 ..= end]`) of each syllable in `syls`.
-    pub syl_ends: Vec<usize>,
-    /// True when no lexicon word matched and raw Bopomofo is shown.
-    pub unk: bool,
-    pub typo: bool,
-}
-
-#[derive(Clone, Debug)]
-pub struct StreamCandidate {
-    pub text: String,
-    pub segments: Vec<StreamSegment>,
-    pub score: f64,
-}
+/// `(start, end, text)`: the input there is exactly this word.
+type Pin = (usize, usize, String);
+/// `(start, end, word id)`: a word that may not be used there.
+type Exclude = (usize, usize, u32);
+/// `(start, end, text, learned)`: where a user word, or one chosen from the list before, matches.
+type UserSpan = (usize, usize, String, bool);
 
 /// Cap on non-user single-character nodes per untoned syllable edge during symbol-level decoding,
 /// keeping beam search fast while `stream_word_candidates` still exposes the full lexicon.
@@ -320,18 +316,8 @@ struct SylEdge {
     syl: Syllable,
 }
 
-struct StreamNode {
-    start: usize,
-    end: usize,
-    word: u32,
-    emit: f64,
-    text: Option<String>,
-    custom: bool,
-    chain: Option<Vec<u32>>,
-    syls: Vec<Syllable>,
-    syl_ends: Vec<usize>,
-}
-
+/// A word (or raw symbols) that may stand at `[start, end)` of the input.
+#[derive(Clone, Default)]
 struct Node {
     start: usize,
     end: usize,
@@ -345,6 +331,9 @@ struct Node {
     chain: Option<Vec<u32>>,
     /// Matched through an adjacent-key typo of a real syllable.
     typo: bool,
+    /// Toneless streams only: the syllables read, and the token each ends at.
+    syls: Vec<Syllable>,
+    syl_ends: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -365,6 +354,41 @@ const ALT_MARGIN: f64 = crate::rerank::MAX_LOSS;
 const ALT_MAX: usize = 32;
 /// Different segmentations can give the same text: how many paths may be looked at per text asked for.
 const MAX_PATHS: usize = 16;
+
+/// User words, then learned words: longest first, then left to right; at most a few of each.
+fn order_spans(mut out: Vec<UserSpan>, mut learned: Vec<UserSpan>) -> Vec<UserSpan> {
+    out.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+    out.dedup();
+    out.truncate(MAX_USER_SPANS);
+    if !learned.is_empty() {
+        learned.retain(|span| !out.iter().any(|o| o.0 == span.0 && o.1 == span.1 && o.2 == span.2));
+        learned.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
+        learned.truncate(MAX_USER_SPANS);
+        out.extend(learned);
+    }
+    out
+}
+
+/// The word before `h` and its own word; before the first word, those of the context.
+fn last_two(nodes: &[Node], ctx: &Context, hyps: &[Hyp], h: u32) -> (u32, u32) {
+    let word = |h: u32| {
+        if h == NO_NODE {
+            return ctx.u;
+        }
+        let node = hyps[h as usize].node;
+        if node == NO_NODE { ctx.v } else { nodes[node as usize].word }
+    };
+    (word(hyps[h as usize].prev), word(h))
+}
+
+/// For each of the `n + 1` positions, the nodes that start there.
+fn nodes_by_start(nodes: &[Node], n: usize) -> Vec<Vec<u32>> {
+    let mut starts = vec![Vec::new(); n + 1];
+    for (i, nd) in nodes.iter().enumerate() {
+        starts[nd.start].push(i as u32);
+    }
+    starts
+}
 
 /// Prune the hypotheses that end at one position. Those with the same last two words (`state`)
 /// get the same scores for whatever follows, so only the best of them is searched on; the others
@@ -467,7 +491,7 @@ const STREAM_BEAM_CACHE_SIZE: usize = 64;
 /// (about 40 bytes each, so a few MB at most, also in 32-bit processes).
 const STREAM_BEAM_CACHE_ITEMS: usize = 160_000;
 
-/// Everything about a [`StreamNode`] that the beam search reads, so two lattices can be
+/// Everything about a [`Node`] that the beam search reads, so two lattices can be
 /// compared node by node (text, chain and syllables folded into a hash).
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StreamNodeSig {
@@ -480,7 +504,7 @@ struct StreamNodeSig {
 }
 
 impl StreamNodeSig {
-    fn of(nd: &StreamNode) -> Self {
+    fn of(nd: &Node) -> Self {
         use std::hash::{Hash, Hasher};
         let mut h = crate::fxhash::FxHasher::default();
         nd.text.hash(&mut h);
@@ -603,6 +627,22 @@ pub const MAX_MIXED_PREFS: usize = 5_000;
 /// Bonus (ln) for a measure word right after a number.
 const MEASURE_BONUS: f64 = 6.5;
 
+/// The lines of a user file without the line feed. A line that is not UTF-8 (a damaged file) is
+/// skipped, so that it does not cost the user the rest of the file.
+pub fn utf8_lines<R: BufRead>(r: R) -> impl Iterator<Item = io::Result<String>> {
+    r.split(b'\n').filter_map(|l| l.map(|b| String::from_utf8(b).ok()).transpose())
+}
+
+/// Keep the `max` entries with the highest counts (ties: smaller key first).
+fn keep_top<K: Ord + std::hash::Hash>(counts: &mut HashMap<K, u32>, max: usize) {
+    if counts.len() > max {
+        let mut all: Vec<(K, u32)> = counts.drain().collect();
+        all.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+        all.truncate(max);
+        counts.extend(all);
+    }
+}
+
 pub struct Engine {
     pub lex: Lexicon,
     pub lm: Lm,
@@ -645,7 +685,9 @@ pub struct Engine {
     unsaved_last_choice: Vec<(u16, String)>,
     /// Words of two or more characters the user chose from the list, keyed by toned reading
     /// (in toned mode) or toneless reading (in toneless mode / legacy files).
-    last_words: HashMap<Vec<u16>, String>,
+    last_words: HashMap<Vec<u16>, (String, u64)>,
+    /// Counts insertions into `last_words` (the number beside each text): the oldest go first.
+    last_word_seq: u64,
     /// Reference-counted set of texts present in `last_words` for O(1) rerank lookup.
     last_word_text_counts: HashMap<String, u32>,
     unsaved_last_words: Vec<(Vec<u16>, String)>,
@@ -719,6 +761,7 @@ impl Engine {
             last_choice: HashMap::new(),
             unsaved_last_choice: Vec::new(),
             last_words: HashMap::new(),
+            last_word_seq: 0,
             last_word_text_counts: HashMap::new(),
             unsaved_last_words: Vec::new(),
             mixed_prefs: HashMap::new(),
@@ -764,7 +807,7 @@ impl Engine {
         let mut best = match self.rerank.get().filter(|_| self.use_rerank) {
             Some(r) if input.len() >= 2 => {
                 let mut out = self.convert_in_context(input, r.search_size(r.nbest), pins, after_number, ctx);
-                self.rerank_candidates_in_context_for_input(&mut out, &ctx.neural, Some(input));
+                self.rerank_candidates_with(&mut out, &ctx.neural, Some(input), None);
                 out.into_iter().next()
             }
             _ => self.convert_in_context(input, 1, pins, after_number, ctx).into_iter().next(),
@@ -804,7 +847,8 @@ impl Engine {
             self.opts.prior_gamma
         };
 
-        let Some(del_cand) = self.decode_with_gamma(&full_del, 1, &[], &[], after_number, ctx, Some(gamma)).into_iter().next() else {
+        let decode = |syls: &[Syllable]| self.decode(syls.len(), self.build_nodes(syls, Some(gamma)), 1, &[], &[], after_number, ctx);
+        let Some(del_cand) = decode(&full_del).into_iter().next() else {
             return false;
         };
         if del_cand.segments.iter().any(|s| s.unk) {
@@ -813,7 +857,7 @@ impl Engine {
         if !keep_syls.iter().all(|&s| self.is_valid_syllable(s)) {
             return true;
         }
-        let Some(keep_cand) = self.decode_with_gamma(&full_keep, 1, &[], &[], after_number, ctx, Some(gamma)).into_iter().next() else {
+        let Some(keep_cand) = decode(&full_keep).into_iter().next() else {
             return true;
         };
         if keep_cand.segments.iter().any(|s| s.end > prefix.len() && s.unk) {
@@ -838,10 +882,10 @@ impl Engine {
     /// characters of preceding text. Only candidates that keep every built-in word, user word and
     /// word chosen from the list in the first one compete; the others move behind them.
     pub fn rerank_candidates_in_context(&self, cands: &mut Vec<Candidate>, prefix: &str) {
-        self.rerank_candidates_in_context_for_input(cands, prefix, None);
+        self.rerank_candidates_with(cands, prefix, None, None);
     }
 
-    fn rerank_candidates_in_context_for_input(&self, cands: &mut Vec<Candidate>, prefix: &str, input: Option<&[Syllable]>) {
+    fn rerank_candidates_with(&self, cands: &mut Vec<Candidate>, prefix: &str, input: Option<&[Syllable]>, limit: Option<usize>) {
         let Some(r) = self.rerank.get() else { return };
         if cands.len() < 2 {
             return;
@@ -855,6 +899,7 @@ impl Engine {
                     || self.user_word_texts.contains(&g.text)
                     || (check_last
                         && match input {
+                            _ if !g.syls.is_empty() => self.last_word(&g.syls) == Some(g.text.as_str()),
                             Some(inp) if g.end <= inp.len() => self.last_word(&inp[g.start..g.end]) == Some(g.text.as_str()),
                             _ => self.last_word_text_counts.contains_key(&g.text),
                         })
@@ -878,7 +923,7 @@ impl Engine {
             }
         }
         let first = allowed[0].text.clone();
-        r.reorder_with_prefix(prefix, &mut allowed);
+        r.reorder_with_prefix_limit(prefix, &mut allowed, limit.unwrap_or(r.nbest));
         // 他／她／它 are told apart by meaning, not by what the model saw most (encyclopedia and
         // news text, where 它 is common): a change of only those keeps the n-gram choice
         // (he or she is then decided by who is mentioned before, see `fix_pronouns`).
@@ -946,13 +991,6 @@ impl Engine {
         }
     }
 
-    /// [`Engine::fix_pronouns`] for a toneless conversion.
-    pub fn fix_stream_pronouns(&self, cand: &mut StreamCandidate, before: &str, pins: &[(usize, usize, String)]) {
-        if self.fix_pronouns(before, pins, cand.segments.iter_mut().map(|g| (g.start, g.end, &mut g.text))) {
-            cand.text = cand.segments.iter().map(|g| g.text.as_str()).collect();
-        }
-    }
-
     fn build_nodes(&self, input: &[Syllable], gamma_override: Option<f64>) -> Vec<Node> {
         let n = input.len();
         let gamma = gamma_override.unwrap_or(if n <= self.opts.short_len {
@@ -989,6 +1027,7 @@ impl Engine {
                             custom: false,
                             chain,
                             typo,
+                            ..Node::default()
                         });
                     }
                 }
@@ -1000,9 +1039,7 @@ impl Engine {
                 word: UNK,
                 emit: -self.opts.unk_penalty,
                 text: Some(input[s].to_string()),
-                custom: false,
-                chain: None,
-                typo: false,
+                ..Node::default()
             });
         }
         nodes
@@ -1031,79 +1068,83 @@ impl Engine {
         &self,
         input: &[Syllable],
         n_best: usize,
-        pins: &[(usize, usize, String)],
+        pins: &[Pin],
         after_number: bool,
         ctx: &Context,
     ) -> Vec<Candidate> {
-        let out = self.decode(input, n_best, pins, &[], after_number, ctx);
-        if (self.user_entries.is_empty() && (self.last_words.is_empty() || !self.learning || !self.use_last_words)) || out.is_empty() {
-            return out;
+        let nodes = self.build_nodes(input, None);
+        self.prefer_user_words(nodes, self.user_spans(input), n_best, pins, ctx, |nodes, n, pins, excludes| {
+            self.decode(input.len(), nodes, n, pins, excludes, after_number, ctx)
+        })
+    }
+
+    /// Decode, then put user words and learned words first: wherever one of `spans` matches the
+    /// syllables it is used, unless the sentence around it (not how common the other word is) asks
+    /// for something else (see USER_CONTEXT_MARGIN). Decided the same way whether the search chose
+    /// it or not. `decode(nodes, how many, pins, excludes)` searches the lattice.
+    fn prefer_user_words(
+        &self,
+        nodes: Vec<Node>,
+        spans: Vec<UserSpan>,
+        n_best: usize,
+        pins: &[Pin],
+        ctx: &Context,
+        decode: impl Fn(Vec<Node>, usize, &[Pin], &[Exclude]) -> Vec<Candidate>,
+    ) -> Vec<Candidate> {
+        if spans.is_empty() {
+            return decode(nodes, n_best, pins, &[]);
         }
-        // User words come first: wherever one matches the syllables it is used, unless the
-        // sentence around it (not how common the other word is) asks for something else (see
-        // USER_CONTEXT_MARGIN). Decided the same way whether the search chose it or not.
+        let mut best = decode(nodes.clone(), n_best, pins, &[]);
+        if best.is_empty() {
+            return best;
+        }
         let mut pins = pins.to_vec();
-        let mut excludes: Vec<(usize, usize, u32)> = Vec::new();
-        let mut best = out;
+        let mut excludes: Vec<Exclude> = Vec::new();
         let mut changed = false;
-        for (start, end, text, learned) in self.user_spans(input) {
+        for (start, end, text, learned) in spans {
             if pins.iter().any(|(ps, pe, _)| *ps < end && start < *pe) {
                 continue; // the user chose something there
             }
             let Some(wid) = self.lex.word_id(&text) else { continue };
             let top = &best[0];
-            if learned {
-                // A word chosen from the list before: used when it costs the sentence little
-                // (another homophone), not against what the rest of the sentence clearly says.
-                if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
-                    continue;
-                }
-                let mut with = pins.clone();
-                with.push((start, end, text.clone()));
-                let Some(forced) = self.decode(input, 1, &with, &excludes, after_number, ctx).into_iter().next() else { continue };
-                if top.score - forced.score < self.opts.learned_max_loss {
-                    pins = with;
-                    changed = true;
-                    best = vec![forced];
-                }
+            let chosen = top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text);
+            if chosen && learned {
                 continue;
             }
-            if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
-                // Chosen: keep it unless the context asks for the best choice without it.
-                let mut ex = excludes.clone();
+            // Search again without it where it was chosen, with it where it was not.
+            let (mut with, mut ex) = (pins.clone(), excludes.clone());
+            if chosen {
                 ex.push((start, end, wid));
-                let Some(alt) = self.decode(input, 1, &pins, &ex, after_number, ctx).into_iter().next() else { continue };
-                if alt.text == top.text {
-                    continue;
-                }
-                let context = self.context_support(&alt, start, end, ctx) - self.context_support(top, start, end, ctx);
-                if context >= self.opts.user_margin {
-                    excludes = ex;
-                    changed = true;
-                    best = vec![alt];
-                }
             } else {
-                // Not chosen: use it unless the context asks for what was chosen.
-                let mut with = pins.clone();
-                with.push((start, end, text.clone()));
-                let Some(forced) = self.decode(input, 1, &with, &excludes, after_number, ctx).into_iter().next() else { continue };
-                if forced.text == top.text {
-                    continue;
+                with.push((start, end, text));
+            }
+            let Some(other) = decode(nodes.clone(), 1, &with, &ex).into_iter().next() else { continue };
+            let switch = if learned {
+                // A word chosen from the list before: used when it costs the sentence little
+                // (another homophone), not against what the rest of the sentence clearly says.
+                top.score - other.score < self.opts.learned_max_loss
+            } else if other.text == top.text {
+                false
+            } else {
+                let support = |c: &Candidate| self.context_support(c, start, end, ctx);
+                if chosen {
+                    support(&other) - support(top) >= self.opts.user_margin // the context asks for the other
+                } else {
+                    support(top) - support(&other) < self.opts.user_margin // the context does not ask for `top`
                 }
-                let context = self.context_support(top, start, end, ctx) - self.context_support(&forced, start, end, ctx);
-                if context < self.opts.user_margin {
-                    pins = with;
-                    changed = true;
-                    best = vec![forced];
-                }
+            };
+            if switch {
+                pins = with;
+                excludes = ex;
+                changed = true;
+                best = vec![other];
             }
         }
         if changed {
-            let mut again = self.decode(input, n_best, &pins, &excludes, after_number, ctx);
-            if again.is_empty() {
-                again = best;
+            let again = decode(nodes, n_best, &pins, &excludes);
+            if !again.is_empty() {
+                return again;
             }
-            return again;
         }
         best // unchanged: the original n-best list
     }
@@ -1136,9 +1177,12 @@ impl Engine {
 
     /// Where user words match the syllables exactly: (start, end, text), longest first, then
     /// left to right; at most a few.
-    fn user_spans(&self, input: &[Syllable]) -> Vec<(usize, usize, String, bool)> {
+    fn user_spans(&self, input: &[Syllable]) -> Vec<UserSpan> {
         let mut out = Vec::new();
         let want_learned = self.learning && self.use_last_words && !self.last_words.is_empty();
+        if self.user_entries.is_empty() && !want_learned {
+            return Vec::new();
+        }
         let mut learned = Vec::new();
         for s in 0..input.len() {
             for (len, eid, penalty) in self.matches_at(input, s) {
@@ -1162,46 +1206,21 @@ impl Engine {
                 }
             }
         }
-        out.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
-        out.dedup();
-        out.truncate(MAX_USER_SPANS);
-        if !learned.is_empty() {
-            learned.retain(|span| !out.iter().any(|o| o.0 == span.0 && o.1 == span.1 && o.2 == span.2));
-            learned.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
-            learned.truncate(MAX_USER_SPANS);
-            out.extend(learned);
-        }
-        out
+        order_spans(out, learned)
     }
 
-    /// The search. `excludes`: (start, end, word) that may not be used there.
-    fn decode(
+    /// Restrict the lattice of an input of `n` units: `excludes` may not be used, each pin is the only
+    /// word where it is. After a typed number a measure word at the start is preferred. `reading`
+    /// gives the syllables (and their ends) of a pin that is not in the lattice.
+    fn constrain(
         &self,
-        input: &[Syllable],
-        n_best: usize,
-        pins: &[(usize, usize, String)],
-        excludes: &[(usize, usize, u32)],
+        nodes: &mut Vec<Node>,
+        n: usize,
+        pins: &[Pin],
+        excludes: &[Exclude],
         after_number: bool,
-        ctx: &Context,
-    ) -> Vec<Candidate> {
-        self.decode_with_gamma(input, n_best, pins, excludes, after_number, ctx, None)
-    }
-
-    fn decode_with_gamma(
-        &self,
-        input: &[Syllable],
-        n_best: usize,
-        pins: &[(usize, usize, String)],
-        excludes: &[(usize, usize, u32)],
-        after_number: bool,
-        ctx: &Context,
-        gamma_override: Option<f64>,
-    ) -> Vec<Candidate> {
-        let n = input.len();
-        if n == 0 || n_best == 0 {
-            return Vec::new();
-        }
-        let mut nodes = self.build_nodes(input, gamma_override);
+        reading: impl Fn(usize, usize) -> (Vec<Syllable>, Vec<usize>),
+    ) {
         if !excludes.is_empty() {
             nodes.retain(|nd| nd.text.is_some() || !excludes.iter().any(|&(s, e, w)| nd.start == s && nd.end == e && nd.word == w));
         }
@@ -1212,94 +1231,118 @@ impl Engine {
                 }
             }
         }
-        if !pins.is_empty() {
-            nodes.retain(|nd| {
-                pins.iter().all(|(ps, pe, pt)| {
-                    let overlap = nd.start < *pe && *ps < nd.end;
-                    if !overlap {
-                        return true;
-                    }
-                    let text = nd.text.as_deref().unwrap_or_else(|| self.lex.word_str(nd.word));
-                    nd.start == *ps && nd.end == *pe && text == pt && nd.text.is_none()
-                })
-            });
-            // A pin whose text is not a lexicon word for that span (an emoji, say) becomes its own node.
-            for (ps, pe, pt) in pins {
-                let have = nodes.iter().any(|nd| nd.start == *ps && nd.end == *pe);
-                if !have && *pe <= n && ps < pe {
-                    let wid = self.lex.word_id(pt).unwrap_or(UNK);
-                    nodes.push(Node { start: *ps, end: *pe, word: wid, emit: 0.0, text: Some(pt.clone()), custom: true, chain: None, typo: false });
-                }
+        if pins.is_empty() {
+            return;
+        }
+        nodes.retain(|nd| {
+            pins.iter().all(|(ps, pe, pt)| {
+                let overlap = nd.start < *pe && *ps < nd.end;
+                !overlap || (nd.start == *ps && nd.end == *pe && nd.text.is_none() && self.lex.word_str(nd.word) == pt)
+            })
+        });
+        // A pin whose text is not a lexicon word for that span (an emoji, say) becomes its own node.
+        for (ps, pe, pt) in pins {
+            let have = nodes.iter().any(|nd| nd.start == *ps && nd.end == *pe);
+            if !have && *pe <= n && ps < pe {
+                let (syls, syl_ends) = reading(*ps, *pe);
+                let word = self.lex.word_id(pt).unwrap_or(UNK);
+                nodes.push(Node { start: *ps, end: *pe, word, text: Some(pt.clone()), custom: true, syls, syl_ends, ..Node::default() });
             }
         }
-        let mut starts: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
-        for (i, nd) in nodes.iter().enumerate() {
-            starts[nd.start].push(i as u32);
-        }
+    }
 
-        let mut hyps: Vec<Hyp> = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE, alt: NO_NODE }];
-        let mut beams: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
-        beams[0].push(0);
-
-        // Before the first word: the context (two words back is ctx.0, the last word ctx.1).
-        let word_of = |hyps: &[Hyp], h: u32| -> u32 {
-            if h == NO_NODE {
-                return ctx.u;
-            }
-            let nd = hyps[h as usize].node;
-            if nd == NO_NODE { ctx.v } else { nodes[nd as usize].word }
-        };
-        // (two-words-back, last word) of a hypothesis
-        let ctx_of = |hyps: &[Hyp], h: u32| -> (u32, u32) {
-            let prev = hyps[h as usize].prev;
-            (word_of(hyps, prev), word_of(hyps, h))
-        };
-
-        for pos in 0..=n {
-            let list = std::mem::take(&mut beams[pos]);
-            let list = merge_states(&mut hyps, list, self.opts.beam, ctx_of);
-            if pos == n {
-                beams[pos] = list;
-                break;
-            }
-            for &h in &list {
-                let hy = hyps[h as usize];
-                let (pw2, pw1) = ctx_of(&hyps, h);
-                for &ni in &starts[pos] {
-                    let nd = &nodes[ni as usize];
-                    let lm = match &nd.chain {
-                        Some(chars) => self.user_lm(pw2, pw1, nd.word, chars),
-                        None if pos == 0 => self.lm_first(ctx, nd.word, n == 1),
-                        None => self.lm.log_prob(pw2, pw1, nd.word),
-                    };
-                    let score = hy.score + lm + nd.emit;
-                    let id = hyps.len() as u32;
-                    hyps.push(Hyp { score, node: ni, prev: h, alt: NO_NODE });
-                    beams[nd.end].push(id);
-                }
+    /// Continue the hypotheses `list`, which end at `pos`, with each of the nodes `next` starting
+    /// there. `p1`: [`Lm::p1`] of every node's word. `lone`: one syllable is all that is typed.
+    #[allow(clippy::too_many_arguments)]
+    fn expand(
+        &self,
+        nodes: &[Node],
+        p1: &[f64],
+        ctx: &Context,
+        lone: bool,
+        pos: usize,
+        list: &[u32],
+        next: &[u32],
+        hyps: &mut Vec<Hyp>,
+        beams: &mut [Vec<u32>],
+    ) {
+        let n = beams.len() - 1;
+        for &h in list {
+            let before = hyps[h as usize].score;
+            let (u, v) = last_two(nodes, ctx, hyps, h);
+            let history = self.lm.history(u, v);
+            for &ni in next {
+                let nd = &nodes[ni as usize];
+                let lm = match &nd.chain {
+                    Some(chars) => self.user_lm(u, v, nd.word, chars),
+                    None if pos == 0 => self.lm_first(ctx, nd.word, lone && nd.end == n),
+                    None => self.lm.log_prob_in(&history, nd.word, p1[ni as usize]),
+                };
+                beams[nd.end].push(hyps.len() as u32);
+                hyps.push(Hyp { score: before + lm + nd.emit, node: ni, prev: h, alt: NO_NODE });
             }
         }
+    }
 
+    /// The `n_best` best different texts of a finished search whose last position holds `ends`.
+    fn candidates(&self, nodes: &[Node], hyps: &[Hyp], ends: &[u32], n_best: usize) -> Vec<Candidate> {
         let mut out: Vec<Candidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let word = |i: u32| nodes[i as usize].text.as_deref().unwrap_or_else(|| self.lex.word_str(nodes[i as usize].word));
         let mut paths = 0;
-        k_best(&hyps, &beams[n], |path, score| {
+        k_best(hyps, ends, |path, score| {
             let text: String = path.iter().map(|&i| word(i)).collect();
             if seen.insert(text.clone()) {
-                let segments = path
-                    .iter()
-                    .map(|&i| {
-                        let nd = &nodes[i as usize];
-                        Segment { start: nd.start, end: nd.end, text: word(i).to_string(), unk: nd.text.is_some() && !nd.custom, typo: nd.typo }
-                    })
-                    .collect();
-                out.push(Candidate { text, segments, score });
+                let segment = |&i: &u32| {
+                    let nd = &nodes[i as usize];
+                    Segment {
+                        start: nd.start,
+                        end: nd.end,
+                        text: word(i).to_string(),
+                        unk: nd.text.is_some() && !nd.custom,
+                        typo: nd.typo,
+                        syls: nd.syls.clone(),
+                        syl_ends: nd.syl_ends.clone(),
+                    }
+                };
+                out.push(Candidate { segments: path.iter().map(segment).collect(), text, score });
             }
             paths += 1;
             out.len() < n_best && paths < n_best * MAX_PATHS
         });
         out
+    }
+
+    /// The search over the lattice `nodes` of `n` syllables.
+    #[allow(clippy::too_many_arguments)]
+    fn decode(
+        &self,
+        n: usize,
+        mut nodes: Vec<Node>,
+        n_best: usize,
+        pins: &[Pin],
+        excludes: &[Exclude],
+        after_number: bool,
+        ctx: &Context,
+    ) -> Vec<Candidate> {
+        if n == 0 || n_best == 0 {
+            return Vec::new();
+        }
+        self.constrain(&mut nodes, n, pins, excludes, after_number, |_, _| Default::default());
+        let starts = nodes_by_start(&nodes, n);
+        let p1: Vec<f64> = nodes.iter().map(|nd| self.lm.p1(nd.word)).collect();
+        let mut hyps: Vec<Hyp> = vec![Hyp { score: 0.0, node: NO_NODE, prev: NO_NODE, alt: NO_NODE }];
+        let mut beams: Vec<Vec<u32>> = vec![Vec::new(); n + 1];
+        beams[0].push(0);
+        for pos in 0..=n {
+            let list = std::mem::take(&mut beams[pos]);
+            let list = merge_states(&mut hyps, list, self.opts.beam, |hyps, h| last_two(&nodes, ctx, hyps, h));
+            if pos == n {
+                return self.candidates(&nodes, &hyps, &list, n_best);
+            }
+            self.expand(&nodes, &p1, ctx, n == 1, pos, &list, &starts[pos], &mut hyps, &mut beams);
+        }
+        unreachable!("the loop ends at the last position")
     }
 
     /// Lexicon words that start at syllable `start` (every length), scored in
@@ -1467,7 +1510,7 @@ impl Engine {
         let lone_typo = if input.len() <= self.opts.short_len { self.opts.typo_penalty * self.opts.prior_gamma_short } else { 0.0 };
         // Toneless spellings of the span so far, with their cost (fuzzy sounds, a typo) and
         // whether a typo was used.
-        let mut keys: Vec<(Vec<u16>, f64, bool, bool)> = vec![(Vec::new(), 0.0, false, false)];
+        let mut keys: Vec<(Vec<u16>, Range<usize>, f64, bool, bool)> = vec![(Vec::new(), self.lex.all(), 0.0, false, false)];
         for len in 1..=max {
             let typed = input[s + len - 1];
             let real = self.is_valid_syllable(typed);
@@ -1487,7 +1530,7 @@ impl Engine {
                 alts.extend(self.typo_alts(typed).into_iter().map(|a| (a, cost, true)));
             }
             let mut next = Vec::with_capacity(keys.len() * alts.len());
-            'grow: for (k, cost, typo, real_typo) in &keys {
+            'grow: for (k, range, cost, typo, real_typo) in &keys {
                 for (a, c, t) in &alts {
                     if *t && *typo {
                         continue; // one typo per word
@@ -1497,8 +1540,8 @@ impl Engine {
                     }
                     let mut k2 = k.clone();
                     k2.push(a.toneless().raw());
-                    if self.lex.has_prefix(&k2) {
-                        next.push((k2, cost + c, *typo || *t, *real_typo || (*t && real)));
+                    if let Some(range) = self.lex.narrow(range, &k2) {
+                        next.push((k2, range, cost + c, *typo || *t, *real_typo || (*t && real)));
                     }
                 }
             }
@@ -1506,8 +1549,8 @@ impl Engine {
                 break; // no word continues any spelling of this span
             }
             keys = next;
-            for (key, cost, _, real_typo) in &keys {
-                for &eid in self.lex.lookup_cow(key).iter() {
+            for (key, range, cost, _, real_typo) in &keys {
+                for &eid in self.lex.exact(range, key).iter() {
                     if self.hidden_entries.contains(&self.lex.entry(eid).source(eid)) {
                         continue;
                     }
@@ -2051,7 +2094,7 @@ impl Engine {
     /// character. Lines already loaded are skipped. Returns (added, rejected).
     pub fn load_user_words<R: BufRead>(&mut self, r: R) -> io::Result<(usize, usize)> {
         let (mut added, mut rejected) = (0, 0);
-        for line in r.lines() {
+        for line in utf8_lines(r) {
             let line = line?;
             let t = line.trim().trim_start_matches('\u{feff}');
             if t.is_empty() || t.starts_with('#') {
@@ -2115,6 +2158,10 @@ impl Engine {
     /// learned before (n-gram overlay, pick counts) is ignored until it is turned back on.
     /// User-defined words are not affected.
     pub fn set_learning(&mut self, on: bool) {
+        // The shell sets this before every key: only a real change may drop the decode caches.
+        if self.learning == on && self.lm.use_overlay == on {
+            return;
+        }
         self.learning = on;
         self.lm.use_overlay = on;
         self.bump_gen();
@@ -2133,10 +2180,7 @@ impl Engine {
         self.unsaved_picks.push(text.to_string());
         self.bump_gen();
         if self.picks.len() > MAX_PICKS + 1024 {
-            let mut all: Vec<(String, u32)> = self.picks.drain().collect();
-            all.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-            all.truncate(MAX_PICKS);
-            self.picks = all.into_iter().collect();
+            keep_top(&mut self.picks, MAX_PICKS);
         }
     }
     pub fn pick_count(&self, text: &str) -> u32 {
@@ -2174,7 +2218,7 @@ impl Engine {
             self.last_choice.remove(&k);
             self.unsaved_last_choice.push((k, String::new())); // an empty text removes the entry
         }
-        let keys: Vec<Vec<u16>> = self.last_words.iter().filter(|(_, t)| t.as_str() == text).map(|(k, _)| k.clone()).collect();
+        let keys: Vec<Vec<u16>> = self.last_words.iter().filter(|(_, (t, _))| t == text).map(|(k, _)| k.clone()).collect();
         for k in keys {
             self.remove_last_word_key(&k);
             self.unsaved_last_words.push((k, String::new()));
@@ -2201,7 +2245,8 @@ impl Engine {
     }
 
     fn insert_last_word_key(&mut self, key: Vec<u16>, text: String) {
-        if let Some(old) = self.last_words.insert(key, text.clone()) {
+        self.last_word_seq += 1;
+        if let Some((old, _)) = self.last_words.insert(key, (text.clone(), self.last_word_seq)) {
             if let Some(c) = self.last_word_text_counts.get_mut(&old) {
                 *c = c.saturating_sub(1);
                 if *c == 0 {
@@ -2211,19 +2256,19 @@ impl Engine {
         }
         *self.last_word_text_counts.entry(text).or_default() += 1;
         if self.last_words.len() > MAX_LAST_WORDS + 1024 {
-            let mut all: Vec<(Vec<u16>, String)> = self.last_words.drain().collect();
-            all.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut all: Vec<(Vec<u16>, (String, u64))> = self.last_words.drain().collect();
+            all.sort_by_key(|(_, (_, seq))| std::cmp::Reverse(*seq));
             all.truncate(MAX_LAST_WORDS);
             self.last_word_text_counts.clear();
-            for (k, v) in all {
-                *self.last_word_text_counts.entry(v.clone()).or_default() += 1;
-                self.last_words.insert(k, v);
+            for (_, (text, _)) in &all {
+                *self.last_word_text_counts.entry(text.clone()).or_default() += 1;
             }
+            self.last_words.extend(all);
         }
     }
 
     fn remove_last_word_key(&mut self, key: &[u16]) {
-        if let Some(old) = self.last_words.remove(key) {
+        if let Some((old, _)) = self.last_words.remove(key) {
             if let Some(c) = self.last_word_text_counts.get_mut(&old) {
                 *c = c.saturating_sub(1);
                 if *c == 0 {
@@ -2263,7 +2308,7 @@ impl Engine {
         } else {
             syls.iter().map(|s| s.toneless().raw()).collect()
         };
-        if self.last_words.get(&key).map(|t| t.as_str()) == Some(text) {
+        if self.last_words.get(&key).map(|(t, _)| t.as_str()) == Some(text) {
             return;
         }
         self.insert_last_word_key(key.clone(), text.to_string());
@@ -2278,12 +2323,12 @@ impl Engine {
         }
         if syls.iter().all(|s| s.tone() != 0) {
             let toned: Vec<u16> = syls.iter().map(|s| s.raw()).collect();
-            if let Some(t) = self.last_words.get(&toned) {
+            if let Some((t, _)) = self.last_words.get(&toned) {
                 return Some(t.as_str());
             }
         }
         let toneless: Vec<u16> = syls.iter().map(|s| s.toneless().raw()).collect();
-        self.last_words.get(&toneless).map(|s| s.as_str())
+        self.last_words.get(&toneless).map(|(t, _)| t.as_str())
     }
 
     /// Remember a user's mixed Chinese-English preference or personal English word (F1):
@@ -2365,7 +2410,7 @@ impl Engine {
         for (k, t) in all {
             writeln!(w, "{k}\t{t}")?;
         }
-        let mut words: Vec<_> = self.last_words.iter().map(|(k, t)| (word_key(k), t)).collect();
+        let mut words: Vec<_> = self.last_words.iter().map(|(k, (t, _))| (word_key(k), t)).collect();
         words.sort();
         for (k, t) in words {
             writeln!(w, "{k}\t{t}")?;
@@ -2383,7 +2428,7 @@ impl Engine {
     /// Load last-choice records; later lines win. Returns the number of lines read.
     pub fn load_last_choices<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
         let mut n = 0;
-        for line in r.lines() {
+        for line in utf8_lines(r) {
             let line = line?;
             if let Some((k, t)) = line.trim_end_matches(['\r', '\n']).split_once('\t') {
                 if let Some(mk) = k.strip_prefix("en:") {
@@ -2444,7 +2489,7 @@ impl Engine {
     /// a line `<TAB>text` forgets the text. Returns the number of lines read.
     pub fn load_picks<R: BufRead>(&mut self, r: R) -> io::Result<usize> {
         let mut lines = 0;
-        for line in r.lines() {
+        for line in utf8_lines(r) {
             let line = line?;
             let t = line.trim_end_matches(['\r', '\n']);
             if t.is_empty() {
@@ -2462,12 +2507,7 @@ impl Engine {
                 *e = e.saturating_add(n);
             }
         }
-        if self.picks.len() > MAX_PICKS {
-            let mut all: Vec<(String, u32)> = self.picks.drain().collect();
-            all.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-            all.truncate(MAX_PICKS);
-            self.picks = all.into_iter().collect();
-        }
+        keep_top(&mut self.picks, MAX_PICKS);
         if lines > 0 {
             self.bump_gen();
         }
@@ -2514,10 +2554,7 @@ impl Engine {
             }
         }
         if self.user_counts.len() > MAX_USER_TRIGRAMS + 1024 {
-            let mut all: Vec<((String, String, String), u32)> = self.user_counts.drain().collect();
-            all.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-            all.truncate(MAX_USER_TRIGRAMS);
-            self.user_counts = all.into_iter().collect();
+            keep_top(&mut self.user_counts, MAX_USER_TRIGRAMS);
             self.rebuild_overlay();
         }
         self.bump_gen();
@@ -2563,7 +2600,7 @@ impl Engine {
         let mut lines = 0;
         let mut counts: HashMap<(String, String, String), u32> = HashMap::new();
         let mut forgotten: Vec<String> = Vec::new();
-        for line in r.lines() {
+        for line in utf8_lines(r) {
             let line = line?;
             let mut it = line.trim_end_matches('\r').split('\t');
             let (Some(a), Some(b), Some(c)) = (it.next(), it.next(), it.next()) else { continue };
@@ -2589,12 +2626,8 @@ impl Engine {
                 self.rebuild_overlay();
             }
         }
-        let mut all: Vec<_> = counts.into_iter().collect();
-        if all.len() > MAX_USER_TRIGRAMS {
-            all.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-            all.truncate(MAX_USER_TRIGRAMS);
-        }
-        for (k, n) in all {
+        keep_top(&mut counts, MAX_USER_TRIGRAMS);
+        for (k, n) in counts {
             let (Some(ia), Some(ib), Some(ic)) = (self.lex.word_id(&k.0), self.lex.word_id(&k.1), self.lex.word_id(&k.2)) else {
                 continue;
             };
@@ -2605,10 +2638,7 @@ impl Engine {
             }
         }
         if self.user_counts.len() > MAX_USER_TRIGRAMS {
-            let mut merged: Vec<((String, String, String), u32)> = self.user_counts.drain().collect();
-            merged.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-            merged.truncate(MAX_USER_TRIGRAMS);
-            self.user_counts = merged.into_iter().collect();
+            keep_top(&mut self.user_counts, MAX_USER_TRIGRAMS);
             self.rebuild_overlay();
         }
         self.bump_gen();
@@ -2699,14 +2729,14 @@ impl Engine {
         let max_depth = self.lex.max_len();
         // Explore exact (non-fuzzy) paths first via BFS queue so fuzzy alternatives can never
         // exhaust `MAX_STREAM_PATHS` before exact dictionary words are found.
-        // Queue items: (position, toneless key, typed syllables, their ends, cost, typo used).
-        type Item = (usize, Vec<u16>, Vec<Syllable>, Vec<usize>, f64, bool);
+        // Queue items: (position, toneless key, where it is in the lexicon, typed syllables, their ends, cost, typo used).
+        type Item = (usize, Vec<u16>, Range<usize>, Vec<Syllable>, Vec<usize>, f64, bool);
         let mut exact_q: std::collections::VecDeque<Item> = std::collections::VecDeque::new();
         let mut fuzzy_q: std::collections::VecDeque<Item> = std::collections::VecDeque::new();
-        exact_q.push_back((start, Vec::new(), Vec::new(), Vec::new(), 0.0, false));
+        exact_q.push_back((start, Vec::new(), self.lex.all(), Vec::new(), Vec::new(), 0.0, false));
         let mut explored = 0usize;
 
-        while let Some((pos, key, syls, ends, cost, typo_used)) = exact_q.pop_front().or_else(|| fuzzy_q.pop_front()) {
+        while let Some((pos, key, range, syls, ends, cost, typo_used)) = exact_q.pop_front().or_else(|| fuzzy_q.pop_front()) {
             if pos >= dag.len() {
                 continue;
             }
@@ -2732,9 +2762,7 @@ impl Engine {
                     let mut next_key = Vec::with_capacity(key.len() + 1);
                     next_key.extend_from_slice(&key);
                     next_key.push(alt.toneless().raw());
-                    if !self.lex.has_prefix(&next_key) {
-                        continue;
-                    }
+                    let Some(next_range) = self.lex.narrow(&range, &next_key) else { continue };
                     explored += 1;
                     let mut next_syls = Vec::with_capacity(syls.len() + 1);
                     next_syls.extend_from_slice(&syls);
@@ -2745,7 +2773,7 @@ impl Engine {
                     let next_cost = cost + fcost;
                     let slen = next_syls.len();
 
-                    let eids = self.lex.lookup_cow(&next_key);
+                    let eids = self.lex.exact(&next_range, &next_key);
                     if !eids.is_empty() {
                         let mut matched: Vec<(u32, f64)> = Vec::new();
                         for &eid in eids.iter() {
@@ -2807,7 +2835,7 @@ impl Engine {
                     }
 
                     if slen < max_depth && edge.end < dag.len() {
-                        let item = (edge.end, next_key, next_syls, next_ends, next_cost, typo_used || is_typo);
+                        let item = (edge.end, next_key, next_range, next_syls, next_ends, next_cost, typo_used || is_typo);
                         if next_cost == 0.0 {
                             exact_q.push_back(item);
                         } else {
@@ -2826,7 +2854,7 @@ impl Engine {
         dag: &[Vec<SylEdge>],
         after_number: bool,
         gamma_override: Option<f64>,
-    ) -> Vec<StreamNode> {
+    ) -> Vec<Node> {
         let m = tokens.len();
         let min_syls = Self::min_stream_syllables(dag);
         let gamma = gamma_override.unwrap_or(if min_syls <= self.opts.short_len {
@@ -2834,7 +2862,7 @@ impl Engine {
         } else {
             self.opts.prior_gamma
         });
-        let mut nodes: Vec<StreamNode> = Vec::new();
+        let mut nodes: Vec<Node> = Vec::new();
         for s in 0..m {
             // Deduplicate identical (end, word) keeping the highest emit score.
             let mut best_for: HashMap<(usize, u32), usize> = HashMap::new();
@@ -2852,7 +2880,7 @@ impl Engine {
                 } else {
                     let idx = nodes.len();
                     best_for.insert((end, e.word), idx);
-                    nodes.push(StreamNode {
+                    nodes.push(Node {
                         start: s,
                         end,
                         word: e.word,
@@ -2862,6 +2890,7 @@ impl Engine {
                         chain,
                         syls,
                         syl_ends,
+                        typo: false,
                     });
                 }
             }
@@ -2869,16 +2898,15 @@ impl Engine {
             let mut parts = [0u8; 3];
             parts[tokens[s].slot as usize] = tokens[s].val;
             let raw_tone = if tokens[s].suffix_tone != 0 { tokens[s].suffix_tone } else { tokens[s].prefix_tone };
-            nodes.push(StreamNode {
+            nodes.push(Node {
                 start: s,
                 end: s + 1,
                 word: UNK,
                 emit: -self.opts.unk_penalty,
                 text: Some(tokens[s].display_str()),
-                custom: false,
-                chain: None,
                 syls: vec![Syllable::from_parts(parts[0], parts[1], parts[2], raw_tone)],
                 syl_ends: vec![s + 1],
+                ..Node::default()
             });
         }
         nodes
@@ -2910,9 +2938,12 @@ impl Engine {
         None
     }
 
-    fn user_spans_stream(&self, dag: &[Vec<SylEdge>]) -> Vec<(usize, usize, String, bool)> {
+    fn user_spans_stream(&self, dag: &[Vec<SylEdge>]) -> Vec<UserSpan> {
         let mut out = Vec::new();
         let want_learned = self.learning && self.use_last_words && !self.last_words.is_empty();
+        if self.user_entries.is_empty() && !want_learned {
+            return Vec::new();
+        }
         let mut learned = Vec::new();
         for s in 0..dag.len() {
             for (end, eid, penalty, syls, _) in self.matches_at_stream(dag, s, false, true) {
@@ -2936,36 +2967,7 @@ impl Engine {
                 }
             }
         }
-        out.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
-        out.dedup();
-        out.truncate(MAX_USER_SPANS);
-        if !learned.is_empty() {
-            learned.retain(|span| !out.iter().any(|o| o.0 == span.0 && o.1 == span.1 && o.2 == span.2));
-            learned.sort_by(|a, b| (b.1 - b.0).cmp(&(a.1 - a.0)).then(a.0.cmp(&b.0)));
-            learned.truncate(MAX_USER_SPANS);
-            out.extend(learned);
-        }
-        out
-    }
-
-    fn context_support_stream(&self, cand: &StreamCandidate, start: usize, end: usize, ctx: &Context) -> f64 {
-        let (mut u, mut v) = ctx.pair();
-        let (mut total, mut after) = (0.0, 0);
-        for g in &cand.segments {
-            let w = self.lex.word_id(&g.text).filter(|&id| id > UNK).unwrap_or(UNK);
-            if g.start <= start && g.end > start {
-                let neutral = (u, v) == (BOS, BOS) || w == UNK || (self.is_user_word(&g.text) && self.lm.count(w) < USER_SEEN_COUNT);
-                if !neutral {
-                    total += self.lm.log_prob_unboosted(u, v, w) - self.lm.log_freq(w);
-                }
-            } else if g.start >= end && after < 2 {
-                total += self.lm.log_prob_unboosted(u, v, w);
-                after += 1;
-            }
-            u = v;
-            v = w;
-        }
-        total
+        order_spans(out, learned)
     }
 
     /// Find the cached beam search that can be resumed furthest for `tokens`: the position `p`
@@ -3075,80 +3077,28 @@ impl Engine {
         }
     }
 
+    /// [`Engine::decode`] for a toneless stream, resumed from a cached search where possible.
+    #[allow(clippy::too_many_arguments)]
     fn decode_stream(
         &self,
         tokens: &[StreamToken],
         dag: &[Vec<SylEdge>],
+        mut nodes: Vec<Node>,
         n_best: usize,
         pins: &[(usize, usize, String)],
         excludes: &[(usize, usize, u32)],
         after_number: bool,
         ctx: &Context,
-        gamma_override: Option<f64>,
-    ) -> Vec<StreamCandidate> {
+    ) -> Vec<Candidate> {
         let m = tokens.len();
         if m == 0 || n_best == 0 {
             return Vec::new();
         }
-        let mut nodes = self.build_stream_nodes(tokens, dag, after_number, gamma_override);
-        if !excludes.is_empty() {
-            nodes.retain(|nd| nd.text.is_some() || !excludes.iter().any(|&(s, e, w)| nd.start == s && nd.end == e && nd.word == w));
-        }
-        if after_number {
-            for nd in nodes.iter_mut().filter(|nd| nd.start == 0 && nd.text.is_none()) {
-                if MEASURE_WORDS.contains(&self.lex.word_str(nd.word)) {
-                    nd.emit += MEASURE_BONUS;
-                }
-            }
-        }
-        if !pins.is_empty() {
-            nodes.retain(|nd| {
-                pins.iter().all(|(ps, pe, pt)| {
-                    let overlap = nd.start < *pe && *ps < nd.end;
-                    if !overlap {
-                        return true;
-                    }
-                    let text = nd.text.as_deref().unwrap_or_else(|| self.lex.word_str(nd.word));
-                    nd.start == *ps && nd.end == *pe && text == pt && nd.text.is_none()
-                })
-            });
-            for (ps, pe, pt) in pins {
-                let have = nodes.iter().any(|nd| nd.start == *ps && nd.end == *pe);
-                if !have && *pe <= m && ps < pe {
-                    let wid = self.lex.word_id(pt).unwrap_or(UNK);
-                    let (syls, syl_ends) = Self::find_dag_path(dag, *ps, *pe)
-                        .unwrap_or_else(|| (Vec::new(), vec![*pe]));
-                    nodes.push(StreamNode {
-                        start: *ps,
-                        end: *pe,
-                        word: wid,
-                        emit: 0.0,
-                        text: Some(pt.clone()),
-                        custom: true,
-                        chain: None,
-                        syls,
-                        syl_ends,
-                    });
-                }
-            }
-        }
-
-        let mut starts: Vec<Vec<u32>> = vec![Vec::new(); m + 1];
-        for (i, nd) in nodes.iter().enumerate() {
-            starts[nd.start].push(i as u32);
-        }
-
-        let word_of = |hyps: &[Hyp], h: u32| -> u32 {
-            if h == NO_NODE {
-                return ctx.u;
-            }
-            let nd = hyps[h as usize].node;
-            if nd == NO_NODE { ctx.v } else { nodes[nd as usize].word }
-        };
-        let ctx_of = |hyps: &[Hyp], h: u32| -> (u32, u32) {
-            let prev = hyps[h as usize].prev;
-            (word_of(hyps, prev), word_of(hyps, h))
-        };
+        self.constrain(&mut nodes, m, pins, excludes, after_number, |from, to| {
+            Self::find_dag_path(dag, from, to).unwrap_or_else(|| (Vec::new(), vec![to]))
+        });
+        let starts = nodes_by_start(&nodes, m);
+        let p1: Vec<f64> = nodes.iter().map(|nd| self.lm.p1(nd.word)).collect();
 
         let is_lone = Self::min_stream_syllables(dag) == 1 && m <= 3;
 
@@ -3178,22 +3128,7 @@ impl Engine {
                 if far.is_empty() {
                     continue;
                 }
-                for &h in list {
-                    let hy = hyps[h as usize];
-                    let (pw2, pw1) = ctx_of(&hyps, h);
-                    for &ni in &far {
-                        let nd = &nodes[ni as usize];
-                        let lm = match &nd.chain {
-                            Some(chars) => self.user_lm(pw2, pw1, nd.word, chars),
-                            None if pos == 0 => self.lm_first(ctx, nd.word, is_lone && nd.end == m),
-                            None => self.lm.log_prob(pw2, pw1, nd.word),
-                        };
-                        let score = hy.score + lm + nd.emit;
-                        let id = hyps.len() as u32;
-                        hyps.push(Hyp { score, node: ni, prev: h, alt: NO_NODE });
-                        beams[nd.end].push(id);
-                    }
-                }
+                self.expand(&nodes, &p1, ctx, is_lone, pos, list, &far, &mut hyps, &mut beams);
             }
             first_pos = p;
         } else {
@@ -3202,7 +3137,7 @@ impl Engine {
 
         for pos in first_pos..=m {
             let list = std::mem::take(&mut beams[pos]);
-            let list = merge_states(&mut hyps, list, self.opts.beam, ctx_of);
+            let list = merge_states(&mut hyps, list, self.opts.beam, |hyps, h| last_two(&nodes, ctx, hyps, h));
             if pos == m {
                 beams[pos] = list;
                 break;
@@ -3210,56 +3145,14 @@ impl Engine {
             if use_cache {
                 kept.push(list.clone());
             }
-            for &h in &list {
-                let hy = hyps[h as usize];
-                let (pw2, pw1) = ctx_of(&hyps, h);
-                for &ni in &starts[pos] {
-                    let nd = &nodes[ni as usize];
-                    let lm = match &nd.chain {
-                        Some(chars) => self.user_lm(pw2, pw1, nd.word, chars),
-                        None if pos == 0 => self.lm_first(ctx, nd.word, is_lone && nd.end == m),
-                        None => self.lm.log_prob(pw2, pw1, nd.word),
-                    };
-                    let score = hy.score + lm + nd.emit;
-                    let id = hyps.len() as u32;
-                    hyps.push(Hyp { score, node: ni, prev: h, alt: NO_NODE });
-                    beams[nd.end].push(id);
-                }
-            }
+            self.expand(&nodes, &p1, ctx, is_lone, pos, &list, &starts[pos], &mut hyps, &mut beams);
         }
 
         if use_cache {
             self.stream_beam_store(tokens, sigs, opts_key, ctx, joins_key, &hyps, kept);
         }
 
-        let mut out: Vec<StreamCandidate> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
-        let word = |i: u32| nodes[i as usize].text.as_deref().unwrap_or_else(|| self.lex.word_str(nodes[i as usize].word));
-        let mut paths = 0;
-        k_best(&hyps, &beams[m], |path, score| {
-            let text: String = path.iter().map(|&i| word(i)).collect();
-            if seen.insert(text.clone()) {
-                let segments = path
-                    .iter()
-                    .map(|&i| {
-                        let nd = &nodes[i as usize];
-                        StreamSegment {
-                            start: nd.start,
-                            end: nd.end,
-                            text: word(i).to_string(),
-                            syls: nd.syls.clone(),
-                            syl_ends: nd.syl_ends.clone(),
-                            unk: nd.text.is_some() && !nd.custom,
-                            typo: false,
-                        }
-                    })
-                    .collect();
-                out.push(StreamCandidate { text, segments, score });
-            }
-            paths += 1;
-            out.len() < n_best && paths < n_best * MAX_PATHS
-        });
-        out
+        self.candidates(&nodes, &hyps, &beams[m], n_best)
     }
 
     fn convert_stream_raw(
@@ -3270,78 +3163,12 @@ impl Engine {
         after_number: bool,
         ctx: &Context,
         gamma_override: Option<f64>,
-    ) -> Vec<StreamCandidate> {
+    ) -> Vec<Candidate> {
         let dag = self.build_syllable_dag(tokens);
-        let out = self.decode_stream(tokens, &dag, n_best, pins, &[], after_number, ctx, gamma_override);
-        if (self.user_entries.is_empty() && (self.last_words.is_empty() || !self.learning || !self.use_last_words)) || out.is_empty() {
-            return out;
-        }
-        let mut pins = pins.to_vec();
-        let mut excludes: Vec<(usize, usize, u32)> = Vec::new();
-        let mut best = out;
-        let mut changed = false;
-        for (start, end, text, learned) in self.user_spans_stream(&dag) {
-            if pins.iter().any(|(ps, pe, _)| *ps < end && start < *pe) {
-                continue;
-            }
-            let Some(wid) = self.lex.word_id(&text) else { continue };
-            let top = &best[0];
-            if learned {
-                if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
-                    continue;
-                }
-                let mut with = pins.clone();
-                with.push((start, end, text.clone()));
-                let Some(forced) = self.decode_stream(tokens, &dag, 1, &with, &excludes, after_number, ctx, gamma_override).into_iter().next() else {
-                    continue;
-                };
-                if top.score - forced.score < self.opts.learned_max_loss {
-                    pins = with;
-                    changed = true;
-                    best = vec![forced];
-                }
-                continue;
-            }
-            if top.segments.iter().any(|g| g.start == start && g.end == end && g.text == text) {
-                let mut ex = excludes.clone();
-                ex.push((start, end, wid));
-                let Some(alt) = self.decode_stream(tokens, &dag, 1, &pins, &ex, after_number, ctx, gamma_override).into_iter().next() else {
-                    continue;
-                };
-                if alt.text == top.text {
-                    continue;
-                }
-                let context = self.context_support_stream(&alt, start, end, ctx) - self.context_support_stream(top, start, end, ctx);
-                if context >= self.opts.user_margin {
-                    excludes = ex;
-                    changed = true;
-                    best = vec![alt];
-                }
-            } else {
-                let mut with = pins.clone();
-                with.push((start, end, text.clone()));
-                let Some(forced) = self.decode_stream(tokens, &dag, 1, &with, &excludes, after_number, ctx, gamma_override).into_iter().next() else {
-                    continue;
-                };
-                if forced.text == top.text {
-                    continue;
-                }
-                let context = self.context_support_stream(top, start, end, ctx) - self.context_support_stream(&forced, start, end, ctx);
-                if context < self.opts.user_margin {
-                    pins = with;
-                    changed = true;
-                    best = vec![forced];
-                }
-            }
-        }
-        if changed {
-            let mut again = self.decode_stream(tokens, &dag, n_best, &pins, &excludes, after_number, ctx, gamma_override);
-            if again.is_empty() {
-                again = best;
-            }
-            return again;
-        }
-        best
+        let nodes = self.build_stream_nodes(tokens, &dag, after_number, gamma_override);
+        self.prefer_user_words(nodes, self.user_spans_stream(&dag), n_best, pins, ctx, |nodes, n, pins, excludes| {
+            self.decode_stream(tokens, &dag, nodes, n, pins, excludes, after_number, ctx)
+        })
     }
 
     /// Jointly segment and convert a raw Bopomofo symbol stream `tokens` into up to `n_best`
@@ -3355,7 +3182,7 @@ impl Engine {
         pins: &[(usize, usize, String)],
         after_number: bool,
         ctx: &Context,
-    ) -> Vec<StreamCandidate> {
+    ) -> Vec<Candidate> {
         let base_cands = self.convert_stream_raw(tokens, n_best, pins, after_number, ctx, None);
         if tokens.len() < 2 || base_cands.is_empty() {
             return base_cands;
@@ -3388,7 +3215,7 @@ impl Engine {
         let mut token_spans: Vec<(usize, usize)> = (0..tokens.len()).map(|i| (i, i + 1)).collect();
         let mut cur_pins = pins.to_vec();
         let mut removed_any = false;
-        let mut cached_top: Option<StreamCandidate> = Some(base_cands[0].clone());
+        let mut cached_top: Option<Candidate> = Some(base_cands[0].clone());
 
         for _ in 0..4 {
             if cur_tokens.len() < 2 {
@@ -3478,7 +3305,7 @@ impl Engine {
             };
 
             let mut best_choice: Option<(usize, MergeDir, f64)> = None;
-            let mut prev_trial: Option<(Vec<StreamToken>, Vec<(usize, usize, String)>, Option<StreamCandidate>)> = None;
+            let mut prev_trial: Option<(Vec<StreamToken>, Vec<(usize, usize, String)>, Option<Candidate>)> = None;
             for &(idx, kind, merge_dir) in &suspects {
                 let merged_word = base_cmp
                     .segments
@@ -3623,53 +3450,9 @@ impl Engine {
         out
     }
 
-    /// Rerank an n-best list of [`StreamCandidate`]s with the neural model (same protection rules
-    /// as [`Engine::rerank_candidates_in_context`]).
-    pub fn rerank_stream_candidates_in_context(&self, cands: &mut Vec<StreamCandidate>, prefix: &str, limit: usize) {
-        let Some(r) = self.rerank.get() else { return };
-        if cands.len() < 2 {
-            return;
-        }
-        let check_last = self.learning && self.use_last_words;
-        let keep: Vec<(usize, usize, String)> = cands[0]
-            .segments
-            .iter()
-            .filter(|g| {
-                self.rerank_keep.contains(&g.text)
-                    || self.user_word_texts.contains(&g.text)
-                    || (check_last && self.last_word(&g.syls) == Some(g.text.as_str()))
-            })
-            .map(|g| (g.start, g.end, g.text.clone()))
-            .collect();
-        let ok = |c: &StreamCandidate| {
-            keep.iter().all(|(a, b, t)| c.segments.iter().any(|g| g.start == *a && g.end == *b && g.text == *t))
-        };
-        let mut allowed = Vec::with_capacity(cands.len());
-        let mut rest = Vec::new();
-        for (i, c) in cands.drain(..).enumerate() {
-            if i == 0 || ok(&c) {
-                allowed.push(c);
-            } else {
-                rest.push(c);
-            }
-        }
-        let first = allowed[0].text.clone();
-        let mut proxy: Vec<Candidate> = allowed
-            .iter()
-            .map(|c| Candidate { text: c.text.clone(), segments: Vec::new(), score: c.score })
-            .collect();
-        r.reorder_with_prefix_limit(prefix, &mut proxy, limit);
-        let mut by_text: HashMap<String, StreamCandidate> = allowed.into_iter().map(|c| (c.text.clone(), c)).collect();
-        let mut ordered: Vec<StreamCandidate> = proxy.into_iter().filter_map(|p| by_text.remove(&p.text)).collect();
-        let pron = |t: &str| t.chars().map(|c| if c == '她' || c == '它' { '他' } else { c }).collect::<String>();
-        if ordered.len() >= 2 && ordered[0].text != first && pron(&ordered[0].text) == pron(&first) {
-            if let Some(i) = ordered.iter().position(|c| c.text == first) {
-                let c = ordered.remove(i);
-                ordered.insert(0, c);
-            }
-        }
-        ordered.extend(rest);
-        *cands = ordered;
+    /// [`Engine::rerank_candidates_in_context`], rescoring up to `limit` candidates.
+    pub fn rerank_stream_candidates_in_context(&self, cands: &mut Vec<Candidate>, prefix: &str, limit: usize) {
+        self.rerank_candidates_with(cands, prefix, None, Some(limit));
     }
 
     /// Best conversion of a raw Bopomofo symbol stream `tokens`, with neural reranking when
@@ -3680,7 +3463,7 @@ impl Engine {
         pins: &[(usize, usize, String)],
         after_number: bool,
         ctx: &Context,
-    ) -> Option<StreamCandidate> {
+    ) -> Option<Candidate> {
         let mut best = match self.rerank.get().filter(|_| self.use_rerank) {
             Some(r) if tokens.len() >= 2 => {
                 let limit = r.nbest_toneless;
@@ -3693,7 +3476,7 @@ impl Engine {
             _ => self.convert_stream_in_context(tokens, 1, pins, after_number, ctx).into_iter().next(),
         }?;
         if best.text.chars().count() >= 2 {
-            self.fix_stream_pronouns(&mut best, &ctx.neural, pins);
+            self.fix_candidate_pronouns(&mut best, &ctx.neural, pins);
         }
         Some(best)
     }

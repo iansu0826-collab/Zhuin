@@ -460,6 +460,14 @@ function syncOptions() {
   callStr(wasm.set_context, document.getElementById("ctxInput").value + committed);
 }
 
+// Typed text goes in as text, never as HTML.
+function span(cls, text) {
+  const s = document.createElement("span");
+  s.className = cls;
+  s.textContent = text;
+  return s;
+}
+
 function renderState(elapsedMs) {
   if (!wasm) return;
   const t0 = performance.now();
@@ -488,7 +496,7 @@ function renderState(elapsedMs) {
     st.candidates.forEach((c, idx) => {
       const el = document.createElement("div");
       el.className = "cand-item" + (idx === st.selected ? " sel" : "");
-      el.innerHTML = `<span class="num">${c.label}</span>${c.text}`;
+      el.append(span("num", c.label), c.text);
       el.onclick = () => {
         const s0 = performance.now();
         wasm.select_row(idx);
@@ -535,7 +543,7 @@ function renderState(elapsedMs) {
     x.ngram_top.forEach((r, i) => {
       const div = document.createElement("div");
       div.className = "rank-row" + (i === 0 ? " top1" : "");
-      div.innerHTML = `<span>#${i + 1} ${r.text}</span><span class="score">${r.score.toFixed(2)}</span>`;
+      div.append(span("", `#${i + 1} ${r.text}`), span("score", r.score.toFixed(2)));
       ngEl.appendChild(div);
     });
   }
@@ -549,7 +557,7 @@ function renderState(elapsedMs) {
       const isFlippedTop = i === 0 && x.flipped;
       const div = document.createElement("div");
       div.className = "rank-row" + (isFlippedTop ? " flipped" : i === 0 ? " top1" : "");
-      div.innerHTML = `<span>#${i + 1} ${r.text}</span><span class="score">${r.score.toFixed(2)} (NN ${r.neural.toFixed(1)})</span>`;
+      div.append(span("", `#${i + 1} ${r.text}`), span("score", `${r.score.toFixed(2)} (NN ${r.neural.toFixed(1)})`));
       nnEl.appendChild(div);
     });
   }

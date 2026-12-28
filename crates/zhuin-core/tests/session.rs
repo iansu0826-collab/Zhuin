@@ -2897,3 +2897,38 @@ fn english_list_offers_the_word_and_chinese() {
     assert_eq!(e.mixed_pref("carplay"), Some(true)); // known from now on
     assert_eq!(e.mixed_pref("carplay103"), None);
 }
+
+#[test]
+fn a_damaged_line_does_not_lose_the_learning_file() {
+    let mut e = engine();
+    let mut file = "<s>\t<s>\t我們\t5\n".as_bytes().to_vec();
+    file.extend(b"\xff\xfe\n");
+    file.extend("<s>\t我們\t你\t2\r\n".as_bytes());
+    assert_eq!(e.load_user(&file[..]).unwrap(), 2);
+    assert_eq!(e.user_sequences(), 2);
+    assert_eq!(e.load_picks(&b"\xff\n\xe4\xbd\xa0\t3\n"[..]).unwrap(), 1);
+    assert_eq!(e.pick_count("你"), 3);
+}
+
+#[test]
+fn the_oldest_learned_words_are_dropped_first() {
+    let mut e = engine();
+    let old: String = (0..zhuin_core::engine::MAX_LAST_WORDS as u32 + 1024).map(|i| format!("{},{}\t你好\n", 1 + i / 100, 1 + i % 100)).collect();
+    e.load_last_choices(old.as_bytes()).unwrap();
+    e.load_last_choices("60000,60000\t好你\n".as_bytes()).unwrap();
+    let mut out = Vec::new();
+    e.save_last_choices(&mut out).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(e.last_choices_len(), zhuin_core::engine::MAX_LAST_WORDS);
+    assert!(out.contains("60000,60000\t") && !out.contains("\n1,2\t"));
+}
+
+#[test]
+fn setting_the_same_learning_state_keeps_the_caches() {
+    let mut e = engine();
+    let gen = e.mutation_gen();
+    e.set_learning(true);
+    assert_eq!(e.mutation_gen(), gen);
+    e.set_learning(false);
+    assert_ne!(e.mutation_gen(), gen);
+}

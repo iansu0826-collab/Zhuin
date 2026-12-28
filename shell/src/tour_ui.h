@@ -4,7 +4,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include "settings.h"
+#include "ui_theme.h"
 
 struct ID2D1RenderTarget;
 struct IDWriteFactory;
@@ -15,7 +15,7 @@ class CandidateWindow;
 // a step-progress rail on the left, a hero banner + live RichEdit TSF playground + quick settings
 // cards on the right, a live candidate-window preview on step 6, and a settings guide on step 7.
 // Every preference change is saved immediately so users can test the effect right in the box above.
-class TourUI {
+class TourUI : public ThemedUI {
  public:
   enum class Action {
     None,
@@ -35,24 +35,14 @@ class TourUI {
   // Key combinations a practice step can ask for (reported by the settings program's keyboard hook).
   enum class Combo { None, ShiftTap, WinSpace, CtrlAltR, Down, CtrlComma };
 
-  struct Rect {
-    float left = 0, top = 0, right = 0, bottom = 0;
-    bool Contains(float x, float y) const { return x >= left && x < right && y >= top && y < bottom; }
-  };
 
   TourUI();
   ~TourUI();
 
   bool Init();  // DirectWrite; false if unavailable
-  ZhuinSettings& Settings() { return s_; }
   void ReloadSettings();
-  void InvalidateTheme() { sysThemeValid_ = false; }
   void SetVersion(std::wstring version);
   void SetSize(float wDip, float hDip);
-  void SetMica(bool on) { mica_ = on; }
-  void SetAnimate(bool on) { animate_ = on; }
-  bool Dark() const;
-  bool UsesPreset() const;
   bool RefreshTextScale();
   float BodySize() const { return 15.0f * ts_; }
   void EditColors(COLORREF* bg, COLORREF* text) const;
@@ -97,7 +87,6 @@ class TourUI {
 
  private:
   enum class ItemKind { Header, Toggle, Choice, Slider, Swatches, Button, GuideCard };
-  static constexpr int kSwatchWindows = -1, kSwatchCustom = -3;
 
   struct ShortcutTip {
     std::vector<std::wstring> keys;  // e.g. {L"Ctrl", L"Alt", L"R"} or {L"←", L"→", L"↓"}
@@ -152,7 +141,6 @@ class TourUI {
   bool CreateFormats();
   void ReleaseFormats();
   void BuildSteps();
-  void EnsureSystemTheme() const;
   void Layout();
   Palette Colors() const;
   float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const;
@@ -160,14 +148,7 @@ class TourUI {
   float ItemTextRight(const Item& it) const;
   float ContentHeight() const;
   void ClampScroll();
-  bool AnimationsOn() const;
   float RailHighlightTop() const;
-  int EffectivePalette() const;
-  COLORREF EffectiveAccent() const;
-  int EffectiveShade() const;
-  COLORREF SwatchColor(const Item& it, int code) const;
-  std::wstring SwatchName(int code) const;
-  int SwatchAt(const Item& it, float x, float y) const;
   Action PickSwatch(int index, int swatch);
   bool SliderAt(int index, float x);
   Action ActivateItem(int index);
@@ -177,7 +158,6 @@ class TourUI {
   int MaxReachableStep() const;
   float GoalChipWidth(const std::wstring& label) const;
 
-  ZhuinSettings s_;
   std::vector<StepDef> steps_;
   std::vector<bool> completed_;
   std::vector<bool> textGoal_, keyGoal_;
@@ -185,12 +165,6 @@ class TourUI {
   int step_ = 0;
   float w_ = 1020, h_ = 700, scroll_ = 0;
   float ts_ = 1.0f;
-  bool animate_ = true;
-  bool mica_ = false;
-  mutable bool sysThemeValid_ = false;
-  mutable bool sysDark_ = false;
-  mutable bool sysHighContrast_ = false;
-  mutable COLORREF sysAccent_ = RGB(0, 103, 192);
   float previewW_ = 0, previewH_ = 0;
   bool imeActive_ = false;
   bool defaultDone_ = false;

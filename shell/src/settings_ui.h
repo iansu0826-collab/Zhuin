@@ -4,7 +4,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include "settings.h"
+#include "ui_theme.h"
 #include "update_core.h"
 
 struct ID2D1RenderTarget;
@@ -18,7 +18,7 @@ class CandidateWindow;
 // Colours follow Windows or one of the candidate window's palettes and accents. Every change is
 // saved at once. Text follows the Windows "Text size" accessibility setting. The window
 // (settings_app.cpp) forwards input here and performs the actions it returns.
-class SettingsUI {
+class SettingsUI : public ThemedUI {
  public:
   enum class Action {
     None,
@@ -48,16 +48,11 @@ class SettingsUI {
     InstallUpdate,
     UpdateNotes,    // open the release's web page
   };
-  struct Rect {
-    float left = 0, top = 0, right = 0, bottom = 0;
-    bool Contains(float x, float y) const { return x >= left && x < right && y >= top && y < bottom; }
-  };
 
   SettingsUI();
   ~SettingsUI();
   bool Init();  // DirectWrite; false if unavailable
 
-  ZhuinSettings& Settings() { return s_; }
   void SetSize(float wDip, float hDip);
   void SetAboutInfo(std::wstring version, std::wstring model, std::wstring userDir);
   // Software update page: the user's choice (saved apart from the other settings) and what
@@ -75,10 +70,6 @@ class SettingsUI {
   void SetLearningStats(size_t picks, size_t sentences);
   void SetWordsAndStats(std::vector<UserWord> words, size_t picks, size_t sentences);
   void RefreshSettingsLayout();
-  void InvalidateTheme() { sysThemeValid_ = false; }
-  void SetMica(bool on) { mica_ = on; }  // the window has a Mica backdrop: draw a transparent background
-  bool Dark() const;                     // the theme in use (title bar, Mica tint)
-  bool UsesPreset() const;               // a fixed palette (paper, deep sea, vivid): drawn opaque, no Mica
   bool RefreshTextScale();               // re-read Windows' text size; true if it changed
   void SetTextScale(float t);            // for previews
   float BodySize() const { return 15 * ts_; }  // DIPs, for the edit boxes
@@ -96,7 +87,6 @@ class SettingsUI {
   // The custom accent colour the swatch row asked to change (Action::PickColor), and the result.
   COLORREF PickColorCurrent() const;
   void SetPickedColor(COLORREF c);
-  void SetAnimate(bool on) { animate_ = on; }  // off for still pictures (the preview tool)
   bool MouseLeave();
   bool Wheel(int delta);
   Action Click(float x, float y);
@@ -122,8 +112,6 @@ class SettingsUI {
 
  private:
   enum class Kind { Header, Toggle, Choice, Slider, Swatches, Button, Info, Preview, Form, Search, Help };
-  // Swatches: an accent colour per swatch, or one of these.
-  static constexpr int kSwatchWindows = -1, kSwatchSame = -2, kSwatchCustom = -3;
   struct Item {
     Kind kind;
     std::wstring title, desc;
@@ -157,7 +145,6 @@ class SettingsUI {
   void BuildPages();
   void RebuildHelpPage();
   std::vector<Item> UpdateItems();
-  void EnsureSystemTheme() const;
   void Layout();
   Palette Colors() const;
   float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const;
@@ -171,18 +158,10 @@ class SettingsUI {
   static bool Grouped(const Item& it);  // drawn in a group with the cards next to it
   bool SliderAt(int item, float x);    // set a slider's value from the mouse position; true if it changed
   bool StepSlider(int item, int dir);  // keyboard: one step
-  int EffectivePalette() const;        // 0 Windows, 1.. kPresets of the candidate window
-  int EffectiveShade() const;          // the settings window accent's shade
-  COLORREF SwatchColor(const Item& it, int code) const;
-  std::wstring SwatchName(int code) const;
-  int SwatchAt(const Item& it, float x, float y) const;  // the swatch under the mouse, -1 none
   Action PickSwatch(int item, int swatch);
   // animations (times in ms, 0 = not running)
-  bool AnimationsOn() const;
   float NavHighlightTop() const;       // where the current page's highlight is drawn now
-  COLORREF EffectiveAccent() const;    // CLR_INVALID: the Windows / palette accent
 
-  ZhuinSettings s_;
   UpdatePrefs upd_;
   UpdateView updView_;
   std::vector<PageDef> pages_;
@@ -201,12 +180,6 @@ class SettingsUI {
   double pageStart_ = 0, navStart_ = 0, toggleStart_ = 0;
   float navFrom_ = 0;       // highlight top when the page changed
   int toggleItem_ = -1;     // switch that is moving
-  bool animate_ = true;
-  bool mica_ = false;
-  mutable bool sysThemeValid_ = false;
-  mutable bool sysDark_ = false;
-  mutable bool sysHighContrast_ = false;
-  mutable COLORREF sysAccent_ = RGB(0, 103, 192);
   float previewW_ = 0, previewH_ = 0;
   std::wstring actionData_;
   std::wstring version_, model_, userDir_;

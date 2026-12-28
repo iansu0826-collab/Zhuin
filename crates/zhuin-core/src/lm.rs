@@ -127,6 +127,16 @@ struct Ctx3 {
     types: f32,
 }
 
+/// What the model knows about the two words before a position ([`Lm::history`]): looked up once
+/// for all the words tried after them.
+pub struct History {
+    u: u32,
+    v: u32,
+    ctx2: Ctx2,
+    ctx3: Ctx3,
+    tri: (usize, usize),
+}
+
 /// User-learning deltas applied on top of the immutable base model.
 #[derive(Default)]
 struct Overlay {
@@ -582,7 +592,8 @@ impl Lm {
         }
     }
 
-    fn p1(&self, w: u32) -> f64 {
+    /// P(w) whatever precedes it, for [`Lm::log_prob_in`].
+    pub fn p1(&self, w: u32) -> f64 {
         self.p1b(w, true)
     }
 
@@ -597,11 +608,15 @@ impl Lm {
         if p.is_finite() && p > 0.0 { p } else { 1e-30 }
     }
 
-    fn p2_cont(&self, v: u32, w: u32, boost: bool) -> f64 {
-        let p1 = self.p1b(w, boost);
-        let cx = self.ctx2(v);
+    pub fn history(&self, u: u32, v: u32) -> History {
+        let (ctx3, from, to) = self.ctx3(u, v);
+        History { u, v, ctx2: self.ctx2(v), ctx3, tri: (from, to) }
+    }
+
+    fn p2_cont(&self, h: &History, w: u32, p1: f64) -> f64 {
+        let cx = h.ctx2;
         if cx.cont_tot > 0.0 {
-            let cont = self.bi(v, w).cont as f64;
+            let cont = self.bi(h.v, w).cont as f64;
             let d = self.d2c;
             ((cont - d).max(0.0) + d * cx.types as f64 * p1) / cx.cont_tot as f64
         } else {
@@ -621,15 +636,11 @@ impl Lm {
         }
     }
 
-    fn p3(&self, u: u32, v: u32, w: u32) -> f64 {
-        self.p3b(u, v, w, true)
-    }
-
-    fn p3b(&self, u: u32, v: u32, w: u32, boost: bool) -> f64 {
-        let lower = self.p2_cont(v, w, boost);
-        let (cx, ts, te) = self.ctx3(u, v);
+    fn p3(&self, h: &History, w: u32, p1: f64) -> f64 {
+        let lower = self.p2_cont(h, w, p1);
+        let cx = h.ctx3;
         if cx.tot > 0.0 {
-            let c = self.tri_in(ts, te, u, v, w) as f64;
+            let c = self.tri_in(h.tri.0, h.tri.1, h.u, h.v, w) as f64;
             let d = self.d3;
             ((c - d).max(0.0) + d * cx.types as f64 * lower) / cx.tot as f64
         } else {
@@ -641,14 +652,23 @@ impl Lm {
     /// (`BOS` padded at sentence start).
     pub fn log_prob(&self, u: u32, v: u32, w: u32) -> f64 {
         match self.order {
-            1 => self.p1(w),
-            2 => self.p2_raw(v, w),
-            _ if u == BOS && v == BOS && self.start_mix < 1.0 => {
-                self.start_mix * self.p3(u, v, w) + (1.0 - self.start_mix) * self.p1(w)
-            }
-            _ => self.p3(u, v, w),
+            1 => self.p1(w).ln(),
+            2 => self.p2_raw(v, w).ln(),
+            _ => self.log_prob_in(&self.history(u, v), w, self.p1(w)),
         }
-        .ln()
+    }
+
+    /// [`Lm::log_prob`] after the words of `h`; `p1` is [`Lm::p1`] of `w`.
+    pub fn log_prob_in(&self, h: &History, w: u32, p1: f64) -> f64 {
+        if self.order < 3 {
+            return self.log_prob(h.u, h.v, w);
+        }
+        let p3 = self.p3(h, w, p1);
+        if h.u == BOS && h.v == BOS && self.start_mix < 1.0 {
+            (self.start_mix * p3 + (1.0 - self.start_mix) * p1).ln()
+        } else {
+            p3.ln()
+        }
     }
 
     /// ln P(w | u, v) from the corpus and learning only, without the user words' boost: how
@@ -657,7 +677,7 @@ impl Lm {
         if self.order < 3 {
             return self.log_prob(u, v, w);
         }
-        self.p3b(u, v, w, false).ln()
+        self.p3(&self.history(u, v), w, self.p1b(w, false)).ln()
     }
 
     /// How often the word occurs in the corpus (its count as a context).
@@ -683,7 +703,8 @@ impl Lm {
         if self.order < 3 {
             return self.log_prob(BOS, BOS, w);
         }
-        (lone_mix * self.p3(BOS, BOS, w) + (1.0 - lone_mix) * self.p1(w)).ln()
+        let p1 = self.p1(w);
+        (lone_mix * self.p3(&self.history(BOS, BOS), w, p1) + (1.0 - lone_mix) * p1).ln()
     }
 
     /// Add a unigram boost (pseudo-frequency) for a word, e.g. a user word.

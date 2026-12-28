@@ -10,9 +10,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use zhuin_core::bopomofo::parse_stream;
-use zhuin_core::keyboard::{keys_to_bopomofo, keys_to_syllables};
-use zhuin_core::{load_model, Candidate, Engine, Key, Session};
+use zhuin_core::engine::utf8_lines;
+use zhuin_core::{load_model, Engine, Key, Session};
 
 pub struct ZhuinEngine {
     engine: Engine,
@@ -27,32 +26,41 @@ pub struct ZhuinEngine {
     retry_last: String,
 }
 
+/// How long a key press may wait for another program that is writing the learning files: what was
+/// learned stays in memory and is written at a later key instead.
+const KEY_LOCK_MS: u32 = 100;
+/// The same where nothing is lost by waiting (loading, a user word added or deleted by hand).
+const LOAD_LOCK_MS: u32 = 2000;
+
+/// The lock on the user files shared by all programs. Holds no handle (NULL) where the system does
+/// not let this process have the mutex: then it writes without one, as it can never get it.
 #[cfg(windows)]
 struct ProcessFileLock(*mut std::ffi::c_void);
 
 #[cfg(windows)]
 impl ProcessFileLock {
-    fn acquire() -> Option<Self> {
+    /// None: another program still holds it after `ms`.
+    fn acquire(ms: u32) -> Option<Self> {
         extern "system" {
+            fn OpenMutexW(access: u32, inherit: i32, name: *const u16) -> *mut std::ffi::c_void;
             fn CreateMutexW(attrs: *mut std::ffi::c_void, owner: i32, name: *const u16) -> *mut std::ffi::c_void;
             fn WaitForSingleObject(handle: *mut std::ffi::c_void, ms: u32) -> u32;
             fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
         }
-        const WAIT_OBJECT_0: u32 = 0;
-        const WAIT_ABANDONED: u32 = 0x0000_0080;
+        const WAIT_TIMEOUT: u32 = 0x0000_0102;
+        const SYNCHRONIZE: u32 = 0x0010_0000;
         let name: Vec<u16> = "Local\\ZhuinUserDataLock\0".encode_utf16().collect();
         // SAFETY: valid NUL-terminated UTF-16 mutex name.
-        let h = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+        let mut h = unsafe { CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
         if h.is_null() {
+            // Made by an elevated program: this one may wait for it, but not ask for full access.
+            h = unsafe { OpenMutexW(SYNCHRONIZE, 0, name.as_ptr()) };
+        }
+        if !h.is_null() && unsafe { WaitForSingleObject(h, ms) } == WAIT_TIMEOUT {
+            unsafe { CloseHandle(h) };
             return None;
         }
-        let r = unsafe { WaitForSingleObject(h, 2000) };
-        if r == WAIT_OBJECT_0 || r == WAIT_ABANDONED {
-            Some(ProcessFileLock(h))
-        } else {
-            unsafe { CloseHandle(h) };
-            None
-        }
+        Some(ProcessFileLock(h))
     }
 }
 
@@ -63,9 +71,11 @@ impl Drop for ProcessFileLock {
             fn ReleaseMutex(handle: *mut std::ffi::c_void) -> i32;
             fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
         }
-        unsafe {
-            ReleaseMutex(self.0);
-            CloseHandle(self.0);
+        if !self.0.is_null() {
+            unsafe {
+                ReleaseMutex(self.0);
+                CloseHandle(self.0);
+            }
         }
     }
 }
@@ -74,14 +84,9 @@ impl Drop for ProcessFileLock {
 struct ProcessFileLock;
 #[cfg(not(windows))]
 impl ProcessFileLock {
-    fn acquire() -> Option<Self> {
+    fn acquire(_ms: u32) -> Option<Self> {
         Some(ProcessFileLock)
     }
-}
-
-pub struct ZhuinResult {
-    cands: Vec<Candidate>,
-    texts: Vec<CString>,
 }
 
 fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
@@ -173,102 +178,23 @@ pub unsafe extern "C" fn zhuin_open(model_dir: *const c_char, user_file: *const 
 pub unsafe extern "C" fn zhuin_close(e: *mut ZhuinEngine) {
     guard((), || {
         if !e.is_null() {
-            drop(Box::from_raw(e));
+            let mut e = Box::from_raw(e);
+            persist(&mut e); // what an earlier key could not write
         }
     })
 }
 
-/// Convert Dachen keystrokes to up to `nbest` candidate sentences.
-/// Returns NULL on error or empty input.
-///
-/// # Safety
-/// `e` must be valid; `keys` a valid NUL-terminated string.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_convert(e: *mut ZhuinEngine, keys: *const c_char, nbest: u32) -> *mut ZhuinResult {
-    guard(std::ptr::null_mut(), || {
-        let (Some(e), Some(keys)) = (e.as_ref(), cstr(keys)) else {
-            return std::ptr::null_mut();
-        };
-        let input = keys_to_syllables(keys);
-        let cands = e.engine.convert(&input, nbest.max(1) as usize);
-        if cands.is_empty() {
-            return std::ptr::null_mut();
-        }
-        let texts = cands
-            .iter()
-            .map(|c| CString::new(c.text.replace('\0', "")).unwrap_or_default())
-            .collect();
-        Box::into_raw(Box::new(ZhuinResult { cands, texts }))
-    })
-}
-
-/// # Safety
-/// `r` must be NULL or from `zhuin_convert`.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_result_count(r: *const ZhuinResult) -> u32 {
-    guard(0, || r.as_ref().map_or(0, |r| r.cands.len() as u32))
-}
-
-/// Candidate `i` as UTF-8; valid until `zhuin_result_free`. NULL if out of range.
-///
-/// # Safety
-/// `r` must be NULL or from `zhuin_convert`.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_result_text(r: *const ZhuinResult, i: u32) -> *const c_char {
-    guard(std::ptr::null(), || {
-        r.as_ref()
-            .and_then(|r| r.texts.get(i as usize))
-            .map_or(std::ptr::null(), |s| s.as_ptr())
-    })
-}
-
-/// # Safety
-/// `r` must be NULL or from `zhuin_convert`, and not used afterwards.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_result_free(r: *mut ZhuinResult) {
-    guard((), || {
-        if !r.is_null() {
-            drop(Box::from_raw(r));
-        }
-    })
-}
-
-/// Tell the engine the user accepted candidate `i`; it learns from it and
-/// appends new entries to the user file. Returns 1 on success.
-///
-/// # Safety
-/// `e` and `r` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_commit(e: *mut ZhuinEngine, r: *const ZhuinResult, i: u32) -> i32 {
-    guard(0, || {
-        let (Some(e), Some(r)) = (e.as_mut(), r.as_ref()) else { return 0 };
-        let Some(c) = r.cands.get(i as usize) else { return 0 };
-        let words: Vec<&str> = c.segments.iter().map(|s| s.text.as_str()).collect();
-        e.engine.learn(&words);
-        persist(e);
-        1
-    })
-}
-
-/// 1 if the last syllable in `keys` is still being typed (no tone key or
-/// space yet), else 0. Used to decide whether Space means "first tone".
-///
-/// # Safety
-/// `keys` must be a valid NUL-terminated string.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_keys_pending(keys: *const c_char) -> i32 {
-    guard(0, || {
-        let Some(keys) = cstr(keys) else { return 0 };
-        let syl = parse_stream(&keys_to_bopomofo(keys), 0);
-        matches!(syl.last(), Some(s) if s.tone() == 0) as i32
-    })
+/// The text of a user file, without the lines that are not UTF-8.
+fn read_text(path: &std::path::Path) -> std::io::Result<String> {
+    let lines: Vec<String> = utf8_lines(BufReader::new(std::fs::File::open(path)?)).collect::<std::io::Result<_>>()?;
+    Ok(lines.join("\n"))
 }
 
 fn load_words(e: &mut ZhuinEngine) -> i32 {
     let Some(p) = &e.user_words else { return -1 };
     // A file being rewritten (by the settings program) may be missing for a moment: keep the
     // words as they are and try again at the next check (-1 tells the caller so).
-    let Ok(text) = std::fs::read_to_string(p) else { return -1 };
+    let Ok(text) = read_text(p) else { return -1 };
     // Deleted words stop being boosted; changed lines (reading, weight) apply at once.
     e.engine.reload_user_words(&text).map_or(-1, |(added, _)| added as i32)
 }
@@ -539,11 +465,8 @@ impl ZhuinSession {
     }
 }
 
+/// Call with the [`ProcessFileLock`] held.
 fn append(path: &std::path::Path, text: &str) -> bool {
-    if text.is_empty() {
-        return true;
-    }
-    let _lock = ProcessFileLock::acquire();
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -557,17 +480,14 @@ fn append(path: &std::path::Path, text: &str) -> bool {
 /// other words and comments stay as they are) and stop using it.
 fn remove_user_word(eng: &mut ZhuinEngine, word: &str) {
     if let Some(p) = eng.user_words.clone() {
-        let _lock = ProcessFileLock::acquire();
-        if let Ok(text) = std::fs::read_to_string(&p) {
-            let kept: Vec<&str> = text
-                .lines()
-                .filter(|l| l.trim().trim_start_matches('\u{feff}').split('\t').next().map(str::trim) != Some(word))
-                .collect();
-            let mut out = kept.join("\n");
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            rewrite_unlocked(&p, |w| w.write_all(out.as_bytes()));
+        let _lock = ProcessFileLock::acquire(LOAD_LOCK_MS);
+        if let Ok(bytes) = std::fs::read(&p) {
+            // As bytes: a line that is not UTF-8 is not ours to drop.
+            let is_word = |l: &[u8]| {
+                std::str::from_utf8(l).is_ok_and(|l| l.trim().trim_start_matches('\u{feff}').split('\t').next().map(str::trim) == Some(word))
+            };
+            let out: Vec<u8> = bytes.split_inclusive(|&b| b == b'\n').filter(|l| !is_word(l)).flatten().copied().collect();
+            rewrite_unlocked(&p, |w| w.write_all(&out));
         }
     }
     load_words(eng);
@@ -577,7 +497,7 @@ fn remove_user_word(eng: &mut ZhuinEngine, word: &str) {
 /// restart and can be edited there) and load it now.
 fn add_user_word_line(eng: &mut ZhuinEngine, line: &str) {
     if let Some(p) = eng.user_words.clone() {
-        let _lock = ProcessFileLock::acquire();
+        let _lock = ProcessFileLock::acquire(LOAD_LOCK_MS);
         let ends_with_newline = match std::fs::File::open(&p) {
             Ok(mut f) => match f.seek(SeekFrom::End(-1)) {
                 Ok(_) => {
@@ -603,7 +523,7 @@ fn add_user_word_line(eng: &mut ZhuinEngine, line: &str) {
 /// Every text is in the symbol menu's last category; codes are offered when typed as English.
 fn load_quick_text(session: &mut Session, e: &ZhuinEngine) {
     let Some(path) = e.user_file.as_ref().map(|p| p.with_file_name("quick_text.tsv")) else { return };
-    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let text = read_text(&path).unwrap_or_default();
     let mut items = Vec::new();
     let mut codes = Vec::new();
     for l in text.lines().map(|l| l.trim().trim_start_matches('\u{feff}')).filter(|l| !l.is_empty() && !l.starts_with('#')) {
@@ -637,35 +557,38 @@ pub unsafe extern "C" fn zhuin_session_reload_quick_text(s: *mut ZhuinSession) {
 /// Load the learning files next to `user` (user.tsv, picks.tsv, last_choice.tsv). Programs append
 /// to them as the user types; when a file has gathered many lines since it was last compacted it
 /// is rewritten as one sorted line per entry with its count (no record of the order things were
-/// typed in, and capped in size).
+/// typed in, and capped in size). Read and rewritten under one lock, or what another program appends
+/// in between would be lost; without the lock nothing is rewritten.
 fn load_learning(engine: &mut Engine, user: &std::path::Path) {
+    let lock = ProcessFileLock::acquire(LOAD_LOCK_MS);
+    let compact = lock.is_some();
     let picks = user.with_file_name("picks.tsv");
     let last = user.with_file_name("last_choice.tsv");
     if let Ok(f) = std::fs::File::open(user) {
         if let Ok(lines) = engine.load_user(BufReader::new(f)) {
-            if lines > engine.user_sequences() + 2000 {
-                rewrite(user, |w| engine.save_user(w));
+            if compact && lines > engine.user_sequences() + 2000 {
+                rewrite_unlocked(user, |w| engine.save_user(w));
             }
         }
     }
     if let Ok(f) = std::fs::File::open(&picks) {
         if let Ok(lines) = engine.load_picks(BufReader::new(f)) {
-            if lines > engine.picks_len() + 1000 {
-                rewrite(&picks, |w| engine.save_picks(w));
+            if compact && lines > engine.picks_len() + 1000 {
+                rewrite_unlocked(&picks, |w| engine.save_picks(w));
             }
         }
     }
     if let Ok(f) = std::fs::File::open(&last) {
         if let Ok(lines) = engine.load_last_choices(BufReader::new(f)) {
-            if lines > engine.last_choices_len() + 1000 {
-                rewrite(&last, |w| engine.save_last_choices(w));
+            if compact && lines > engine.last_choices_len() + 1000 {
+                rewrite_unlocked(&last, |w| engine.save_last_choices(w));
             }
         }
     }
 }
 
-/// Replace a file through a unique temporary file in the same folder under a cross-process lock,
-/// so concurrent processes/threads neither collide on temp names nor see half-written files.
+/// Replace a file through a unique temporary file in the same folder. Call with the
+/// [`ProcessFileLock`] held, so concurrent processes/threads neither collide on temp names nor see half-written files.
 fn rewrite_unlocked(path: &std::path::Path, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>) {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -678,11 +601,6 @@ fn rewrite_unlocked(path: &std::path::Path, write: impl FnOnce(&mut std::io::Buf
     if ok.is_err() || std::fs::rename(&tmp, path).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-}
-
-fn rewrite(path: &std::path::Path, write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>) {
-    let _lock = ProcessFileLock::acquire();
-    rewrite_unlocked(path, write);
 }
 
 /// Append what the engine learned (n-grams, picks, choices) to the user files.
@@ -704,6 +622,10 @@ fn persist(eng: &mut ZhuinEngine) {
     if !last.is_empty() && eng.retry_last.len() + last.len() <= MAX_RETRY_BYTES {
         eng.retry_last.push_str(&last);
     }
+    if eng.retry_user.is_empty() && eng.retry_picks.is_empty() && eng.retry_last.is_empty() {
+        return;
+    }
+    let Some(_lock) = ProcessFileLock::acquire(KEY_LOCK_MS) else { return };
     if !eng.retry_user.is_empty() && append(&p, &eng.retry_user) {
         eng.retry_user.clear();
     }
@@ -891,14 +813,7 @@ pub unsafe extern "C" fn zhuin_set_light_tone_lenient(e: *mut ZhuinEngine, on: i
 /// `s` must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn zhuin_session_set_numbers(s: *mut ZhuinSession, on: i32) {
-    guard((), || {
-        if let Some(s) = sess(s) {
-            let mut o = s.session.options().clone();
-            o.numbers = on != 0;
-            s.session.set_options(o);
-            s.sync();
-        }
-    })
+    zhuin_session_set_option(s, c"numbers".as_ptr(), on);
 }
 
 /// Associated phrases after a commit (1, default) or not (0).
@@ -907,14 +822,7 @@ pub unsafe extern "C" fn zhuin_session_set_numbers(s: *mut ZhuinSession, on: i32
 /// `s` must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn zhuin_session_set_assoc(s: *mut ZhuinSession, on: i32) {
-    guard((), || {
-        if let Some(s) = sess(s) {
-            let mut o = s.session.options().clone();
-            o.assoc = on != 0;
-            s.session.set_options(o);
-            s.sync();
-        }
-    })
+    zhuin_session_set_option(s, c"assoc".as_ptr(), on);
 }
 
 /// Show emoji related to the word at the cursor in the candidate list (1, default) or not (0).
@@ -923,14 +831,7 @@ pub unsafe extern "C" fn zhuin_session_set_assoc(s: *mut ZhuinSession, on: i32) 
 /// `s` must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn zhuin_session_set_emoji(s: *mut ZhuinSession, on: i32) {
-    guard((), || {
-        if let Some(s) = sess(s) {
-            let mut o = s.session.options().clone();
-            o.emoji = on != 0;
-            s.session.set_options(o);
-            s.sync();
-        }
-    })
+    zhuin_session_set_option(s, c"emoji".as_ptr(), on);
 }
 
 /// Mixed Chinese/English typing (1, default): letters typed without tone keys that cannot be
@@ -940,14 +841,7 @@ pub unsafe extern "C" fn zhuin_session_set_emoji(s: *mut ZhuinSession, on: i32) 
 /// `s` must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn zhuin_session_set_mixed_english(s: *mut ZhuinSession, on: i32) {
-    guard((), || {
-        if let Some(s) = sess(s) {
-            let mut o = s.session.options().clone();
-            o.mixed_english = on != 0;
-            s.session.set_options(o);
-            s.sync();
-        }
-    })
+    zhuin_session_set_option(s, c"mixed_english".as_ptr(), on);
 }
 
 /// Full-width (1) or half-width (0, default) Chinese mode.
@@ -1312,6 +1206,12 @@ mod tests {
     use super::*;
     use std::ffi::CString;
 
+    /// Tests that look at the learning files: all share the one lock, and a key does not wait long for it.
+    static FILES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn files() -> std::sync::MutexGuard<'static, ()> {
+        FILES.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn model_dir() -> CString {
         // Build a tiny model on the fly from the sample data.
         use std::fs::File;
@@ -1328,7 +1228,8 @@ mod tests {
     }
 
     #[test]
-    fn open_convert_commit_roundtrip() {
+    fn what_is_committed_is_learned_on_disk() {
+        let _files = files();
         unsafe {
             let dir = model_dir();
             let user = std::env::temp_dir().join(format!("zhuin-ffi-user-{}.tsv", std::process::id()));
@@ -1338,30 +1239,14 @@ mod tests {
             assert!(!e.is_null());
 
             // 你好 = ㄋㄧˇ ㄏㄠˇ = s u 3 c l 3
-            let keys = CString::new("su3cl3").unwrap();
-            let r = zhuin_convert(e, keys.as_ptr(), 3);
-            assert!(!r.is_null());
-            assert!(zhuin_result_count(r) >= 1);
-            let top = CStr::from_ptr(zhuin_result_text(r, 0)).to_str().unwrap().to_string();
-            assert_eq!(top, "你好");
-            assert_eq!(zhuin_commit(e, r, 0), 1);
-            zhuin_result_free(r);
+            let s = zhuin_session_new(e);
+            type_keys(s, "su3cl3");
+            zhuin_session_key(s, ZHUIN_KEY_ENTER, 0);
+            assert_eq!(CStr::from_ptr(zhuin_session_commit(s)).to_str().unwrap(), "你好");
+            zhuin_session_free(s);
             let saved = std::fs::read_to_string(&user).unwrap();
             assert!(saved.contains("<s>\t<s>\t你") && saved.contains("你\t好"), "{saved:?}");
-
-            let none = CString::new("").unwrap();
-            assert!(zhuin_convert(e, none.as_ptr(), 3).is_null());
             zhuin_close(e);
-        }
-    }
-
-    #[test]
-    fn pending_detection() {
-        unsafe {
-            for (k, want) in [("su", 1), ("su3", 0), ("su ", 0), ("", 0), ("su3c", 1)] {
-                let c = CString::new(k).unwrap();
-                assert_eq!(zhuin_keys_pending(c.as_ptr()), want, "keys={k:?}");
-            }
         }
     }
 
@@ -1369,10 +1254,7 @@ mod tests {
     fn null_safety() {
         unsafe {
             assert!(zhuin_open(std::ptr::null(), std::ptr::null()).is_null());
-            assert!(zhuin_convert(std::ptr::null_mut(), std::ptr::null(), 3).is_null());
-            assert_eq!(zhuin_result_count(std::ptr::null()), 0);
             zhuin_close(std::ptr::null_mut());
-            zhuin_result_free(std::ptr::null_mut());
         }
     }
 
@@ -1384,6 +1266,7 @@ mod tests {
 
     #[test]
     fn session_roundtrip_through_c_api() {
+        let _files = files();
         unsafe {
             let dir = model_dir();
             let user = std::env::temp_dir().join(format!("zhuin-ffi-sess-{}", std::process::id())).join("user.tsv");
@@ -1562,13 +1445,6 @@ mod tests {
             assert!(zhuin_open(std::ptr::null(), std::ptr::null()).is_null());
             assert!(zhuin_open(bad, bad).is_null());
             zhuin_close(null_e);
-            assert!(zhuin_convert(null_e, bad, 5).is_null());
-            assert_eq!(zhuin_result_count(std::ptr::null()), 0);
-            let _ = zhuin_result_text(std::ptr::null(), 3);
-            zhuin_result_free(std::ptr::null_mut());
-            let _ = zhuin_commit(null_e, std::ptr::null(), 0);
-            let _ = zhuin_keys_pending(std::ptr::null());
-            let _ = zhuin_keys_pending(bad);
             let _ = zhuin_reload_user_words(null_e);
             let _ = zhuin_session_set_option(null_s, bad, 1);
             zhuin_reset_learning(null_e, 1, 1);
@@ -1635,12 +1511,6 @@ mod tests {
             let _ = zhuin_session_candidate_menu(s, u32::MAX);
             let _ = zhuin_session_select_row(s, u32::MAX);
             let _ = zhuin_session_preedit(s);
-            let r = zhuin_convert(e, bad, u32::MAX);
-            zhuin_result_free(r);
-            let r = zhuin_convert(e, c"su3cl3".as_ptr(), 3);
-            let _ = zhuin_result_text(r, u32::MAX);
-            let _ = zhuin_commit(e, r, u32::MAX);
-            zhuin_result_free(r);
             zhuin_session_free(s);
             zhuin_close(e);
         }
@@ -1723,6 +1593,7 @@ mod tests {
 
     #[test]
     fn concurrent_persistence_does_not_corrupt_tsv() {
+        let _files = files();
         let dir = model_dir();
         let work = std::env::temp_dir().join(format!("zhuin-ffi-conc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&work);
@@ -1767,4 +1638,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&work);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn learning_waits_for_the_file_lock_instead_of_being_lost() {
+        let _files = files();
+        let work = std::env::temp_dir().join(format!("zhuin-ffi-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        let user = work.join("user.tsv");
+        let dir = model_dir();
+        let user_c = CString::new(user.to_str().unwrap()).unwrap();
+        unsafe {
+            let e = zhuin_open(dir.as_ptr(), user_c.as_ptr());
+            // Another program (here: thread, a mutex belongs to one) holds the lock.
+            let (held, is_held) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let other = std::thread::spawn(move || {
+                let _lock = ProcessFileLock::acquire(60_000).unwrap();
+                held.send(()).unwrap();
+                released.recv().unwrap();
+            });
+            is_held.recv().unwrap();
+            (*e).engine.learn(&["我們"]);
+            persist(&mut *e);
+            assert!(!user.exists(), "written without the lock");
+            assert!(!(&*e).retry_user.is_empty(), "nothing kept");
+            release.send(()).unwrap();
+            other.join().unwrap();
+            zhuin_close(e); // writes what is left
+        }
+        assert!(std::fs::read_to_string(&user).unwrap().contains("我們"));
+        let _ = std::fs::remove_dir_all(&work);
+    }
 }

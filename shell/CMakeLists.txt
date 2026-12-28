@@ -36,7 +36,7 @@ else()
 endif()
 
 # Preview tool (CI only, not installed): renders the candidate window into PNG files.
-add_executable(zhuin_candidate_preview tools/candidate_preview.cpp src/theme.cpp src/candidate_window.cpp src/settings_ui.cpp src/tour_ui.cpp src/help.cpp src/settings.cpp src/update_core.cpp)
+add_executable(zhuin_candidate_preview tools/candidate_preview.cpp src/theme.cpp src/candidate_window.cpp src/settings_ui.cpp src/tour_ui.cpp src/ui_theme.cpp src/help.cpp src/settings.cpp src/update_core.cpp)
 target_include_directories(zhuin_candidate_preview PRIVATE src)
 target_compile_definitions(zhuin_candidate_preview PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX ZHUIN_PREVIEW)
 target_link_libraries(zhuin_candidate_preview PRIVATE user32 gdi32 ole32 advapi32 shell32 windowscodecs d2d1 userenv bcrypt version)
@@ -47,7 +47,7 @@ else()
 endif()
 
 # Settings program (x64 build is installed once; both TIP DLLs launch it).
-add_executable(zhuin_settings WIN32 src/settings_app.cpp src/uninstall_clean.cpp src/settings_ui.cpp src/tour_ui.cpp src/xray_window.cpp src/help.cpp src/theme.cpp src/candidate_window.cpp src/settings.cpp src/update_core.cpp src/zhuin.rc src/zhuin_settings.manifest)
+add_executable(zhuin_settings WIN32 src/settings_app.cpp src/uninstall_clean.cpp src/settings_ui.cpp src/tour_ui.cpp src/ui_theme.cpp src/xray_window.cpp src/help.cpp src/theme.cpp src/candidate_window.cpp src/settings.cpp src/update_core.cpp src/zhuin.rc src/zhuin_settings.manifest)
 target_include_directories(zhuin_settings PRIVATE include src)
 target_compile_definitions(zhuin_settings PRIVATE UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(zhuin_settings PRIVATE comctl32 comdlg32 user32 gdi32 shell32 ole32 advapi32 msi rstrtmgr userenv bcrypt version)

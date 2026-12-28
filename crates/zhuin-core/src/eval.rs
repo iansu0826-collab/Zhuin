@@ -232,7 +232,7 @@ pub fn evaluate_toneless_stream(
             engine.rerank_stream_candidates_in_context(&mut cands, ctx.neural(), limit);
         }
         if let Some(top) = cands.first_mut().filter(|c| c.text.chars().count() >= 2) {
-            engine.fix_stream_pronouns(top, ctx.neural(), &[]);
+            engine.fix_candidate_pronouns(top, ctx.neural(), &[]);
         }
         for c in cands.iter_mut() {
             c.text = shown(&c.text);

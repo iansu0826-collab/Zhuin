@@ -51,12 +51,6 @@ struct Com {
 
 std::wstring Quoted(const std::wstring& s) { return L"\"" + s + L"\""; }
 
-std::wstring System32(const wchar_t* name) {
-  wchar_t sys[MAX_PATH] = {};
-  GetSystemDirectoryW(sys, MAX_PATH);
-  return std::wstring(sys) + L"\\" + name;
-}
-
 bool RunningAsSystem() {
   BYTE buf[256], sid[SECURITY_MAX_SID_SIZE];
   DWORD n = 0, sidSize = sizeof(sid);
@@ -433,7 +427,7 @@ int CheckNow() {
 
 // Runs Windows Installer and waits. `file` stays open meanwhile: what was checked is what is installed.
 DWORD RunInstaller(const std::wstring& args, bool window) {
-  std::wstring exe = System32(L"msiexec.exe");
+  std::wstring exe = SystemExePath(L"msiexec.exe");
 #ifdef ZHUIN_UPDATE_TEST
   if (const std::wstring t = Env(L"ZHUIN_TEST_INSTALLER"); !t.empty()) exe = t;
 #endif

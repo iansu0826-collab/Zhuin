@@ -19,14 +19,6 @@ constexpr long long kDay = 86400, kHour = 3600;
 const wchar_t kClsidKey[] = L"Software\\Classes\\CLSID\\{6365A6CA-0250-43D3-9E36-62347A588B14}\\InprocServer32";
 const wchar_t kUpdateKey[] = L"Software\\Zhuin\\Update";
 
-std::wstring KnownFolder(REFKNOWNFOLDERID id) {
-  PWSTR p = nullptr;
-  std::wstring out;
-  if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &p)) && p) out = p;
-  if (p) CoTaskMemFree(p);
-  return out;
-}
-
 #ifdef ZHUIN_UPDATE_TEST
 std::wstring TestEnv(const wchar_t* name) {
   wchar_t buf[1024];
@@ -131,32 +123,9 @@ bool ReadSmallFile(const std::wstring& path, size_t max, std::string* out) {
   return ok;
 }
 
-bool WriteFileAtomic(const std::wstring& path, const std::string& data) {
-  const std::wstring tmp = path + L".tmp" + std::to_wstring(GetCurrentProcessId());
-  HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (h == INVALID_HANDLE_VALUE) return false;
-  DWORD done = 0;
-  const bool ok = data.empty() || (WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &done, nullptr) && done == data.size());
-  CloseHandle(h);
-  if (ok) {
-    // A reader may have the file open for a moment.
-    for (int i = 0; i < 20; ++i) {
-      if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
-      Sleep(10);
-    }
-  }
-  DeleteFileW(tmp.c_str());
-  return false;
-}
-
 // ---- places
 
-std::wstring ProgramDir() {
-  wchar_t path[MAX_PATH * 2];
-  const DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH * 2);
-  const std::wstring p(path, n);
-  return p.substr(0, p.find_last_of(L"\\/"));
-}
+std::wstring ProgramDir() { return ModuleFolder(nullptr); }
 
 std::wstring ProtectedUpdateDir() {
 #ifdef ZHUIN_UPDATE_TEST

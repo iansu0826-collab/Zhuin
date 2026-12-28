@@ -5,7 +5,9 @@
 //! first tone unmarked (`ㄋㄧˇ ㄏㄠˇ`); `count` is optional (default 1).
 
 use crate::bopomofo::{format_reading, parse_reading, Syllable};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::io::{self, BufRead, Write};
 
 pub const BOS: u32 = 0;
@@ -308,41 +310,50 @@ impl Lexicon {
         self.word_entry_ids(word).find(|&e| *self.entries[e as usize].reading == *reading)
     }
 
-    fn key_cmp(&self, eid: u32, key: &[u16]) -> std::cmp::Ordering {
-        let r = &self.entries[eid as usize].reading;
-        r.iter().map(|s| s.toneless().raw()).cmp(key.iter().copied())
+    /// Where every indexed reading is, to start [`Lexicon::narrow`] from.
+    pub fn all(&self) -> Range<usize> {
+        0..self.sorted.len()
     }
 
-    /// Does some entry's toneless reading start with `key`?
-    pub fn has_prefix(&self, key: &[u16]) -> bool {
-        let cmp_prefix = |e: u32| {
+    /// The readings that start with `key` (toneless), given where those are that start with all of
+    /// it but the last syllable: growing a key syllable by syllable only ever searches what is
+    /// left. None if no entry starts with `key`.
+    pub fn narrow(&self, within: &Range<usize>, key: &[u16]) -> Option<Range<usize>> {
+        let last = key.len() - 1;
+        let at = |&e: &u32| self.entries[e as usize].reading.get(last).map(|s| s.toneless().raw());
+        let part = &self.sorted[within.clone()];
+        let lo = part.partition_point(|e| at(e) < Some(key[last]));
+        let hi = lo + part[lo..].partition_point(|e| at(e) == Some(key[last]));
+        let starts = |&e: &u32| {
             let r = &self.entries[e as usize].reading;
-            r.iter().take(key.len()).map(|s| s.toneless().raw()).cmp(key.iter().copied())
+            r.len() >= key.len() && r.iter().zip(key).all(|(s, &k)| s.toneless().raw() == k)
         };
-        let lo = self.sorted.partition_point(|&e| cmp_prefix(e) == std::cmp::Ordering::Less);
-        (lo < self.sorted.len() && cmp_prefix(self.sorted[lo]) == std::cmp::Ordering::Equal && self.entries[self.sorted[lo] as usize].reading.len() >= key.len())
-            || self.pending.iter().any(|&e| {
-                let r = &self.entries[e as usize].reading;
-                r.len() >= key.len() && r.iter().zip(key).all(|(s, &k)| s.toneless().raw() == k)
-            })
+        (lo < hi || self.pending.iter().any(starts)).then(|| within.start + lo..within.start + hi)
     }
 
-    /// Entries whose toneless reading equals `key`, borrowing from the sorted array when no
-    /// unfinalized pending entries exist (zero allocation on the hot path).
-    pub fn lookup_cow(&self, key: &[u16]) -> std::borrow::Cow<'_, [u32]> {
-        let lo = self.sorted.partition_point(|&e| self.key_cmp(e, key) == std::cmp::Ordering::Less);
-        let hi = lo + self.sorted[lo..].partition_point(|&e| self.key_cmp(e, key) == std::cmp::Ordering::Equal);
+    /// The entries whose toneless reading is `key`, given where those are that start with it (see
+    /// [`Lexicon::narrow`]). Borrowed unless entries were added since the last `finalize`.
+    pub fn exact(&self, within: &Range<usize>, key: &[u16]) -> Cow<'_, [u32]> {
+        let part = &self.sorted[within.clone()];
+        // The shortest readings, which are the key itself, sort first.
+        let found = &part[..part.partition_point(|&e| self.entries[e as usize].reading.len() == key.len())];
         if self.pending.is_empty() {
-            return std::borrow::Cow::Borrowed(&self.sorted[lo..hi]);
+            return Cow::Borrowed(found);
         }
-        let mut out: Vec<u32> = self.sorted[lo..hi].to_vec();
-        out.extend(self.pending.iter().copied().filter(|&e| self.key_cmp(e, key) == std::cmp::Ordering::Equal));
-        std::borrow::Cow::Owned(out)
+        let is_key = |&e: &u32| self.entries[e as usize].reading.iter().map(|s| s.toneless().raw()).eq(key.iter().copied());
+        found.iter().copied().chain(self.pending.iter().copied().filter(is_key)).collect()
     }
 
     /// Entries whose toneless reading equals `key`.
     pub fn lookup(&self, key: &[u16]) -> Vec<u32> {
-        self.lookup_cow(key).into_owned()
+        let mut range = self.all();
+        for len in 1..=key.len() {
+            match self.narrow(&range, &key[..len]) {
+                Some(r) => range = r,
+                None => return Vec::new(),
+            }
+        }
+        self.exact(&range, key).into_owned()
     }
 
     fn push_entry(&mut self, word: u32, reading: &[Syllable], count: f64, alias_of: u32) -> u32 {
@@ -390,7 +401,8 @@ impl Lexicon {
             let mut all = std::mem::take(&mut self.sorted);
             all.append(&mut self.pending);
             let entries = &self.entries;
-            all.sort_unstable_by(|&a, &b| {
+            // Stable: it merges the part that is sorted already instead of sorting it again.
+            all.sort_by(|&a, &b| {
                 let ka = entries[a as usize].reading.iter().map(|s| s.toneless().raw());
                 let kb = entries[b as usize].reading.iter().map(|s| s.toneless().raw());
                 ka.cmp(kb).then(a.cmp(&b))

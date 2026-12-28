@@ -124,14 +124,6 @@ void TourUI::ReloadSettings() {
   Layout();
 }
 
-void TourUI::EnsureSystemTheme() const {
-  if (sysThemeValid_) return;
-  sysHighContrast_ = IsHighContrastOn();
-  sysDark_ = ReadUserDword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
-  sysAccent_ = ReadUserDword(L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", 0xFFC06700) & 0x00FFFFFF;
-  sysThemeValid_ = true;
-}
-
 void TourUI::SetVersion(std::wstring version) {
   // InstalledVersion() returns "版本 0.17.0" or "開發版（...）"; keep a compact badge for the rail.
   if (version.rfind(L"版本 ", 0) == 0) version = L"v" + version.substr(3);
@@ -282,42 +274,6 @@ bool TourUI::PracticeRect(Rect* out) const {
   return true;
 }
 
-int TourUI::EffectivePalette() const {
-  if (s_.uiPalette == 0) return s_.palette;
-  return s_.uiPalette - 1;
-}
-
-COLORREF TourUI::EffectiveAccent() const {
-  if (s_.uiAccent == 0) return s_.accent == 7 ? s_.accentCustom : kAccentChoices[std::clamp(s_.accent, 0, 6)];
-  if (s_.uiAccent == 1) return CLR_INVALID;
-  if (s_.uiAccent == 8) return s_.uiAccentCustom;
-  return kAccentChoices[std::clamp(s_.uiAccent - 1, 0, 6)];
-}
-
-int TourUI::EffectiveShade() const { return s_.uiAccent == 0 ? s_.accentShade : s_.uiAccentShade; }
-
-bool TourUI::UsesPreset() const {
-  EnsureSystemTheme();
-  CandidateWindow::PresetColors pr;
-  return !(s_.theme == 0 && sysHighContrast_) && CandidateWindow::Preset(EffectivePalette(), &pr);
-}
-
-bool TourUI::Dark() const {
-  EnsureSystemTheme();
-  if (sysHighContrast_ && s_.theme == 0) return false;
-  CandidateWindow::PresetColors pr;
-  if (CandidateWindow::Preset(EffectivePalette(), &pr)) return pr.dark;
-  if (s_.theme == 1) return false;
-  if (s_.theme == 2) return true;
-  return sysDark_;
-}
-
-bool TourUI::AnimationsOn() const {
-  BOOL on = TRUE;
-  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &on, 0);
-  return animate_ && s_.animations && on;
-}
-
 bool TourUI::Animating() const {
   return Progress(stepStart_, kStepMs) < 1.0f || Progress(railStart_, kRailMs) < 1.0f ||
          Progress(toggleStart_, kToggleMs) < 1.0f || Progress(badgeStart_, kBadgeMs) < 1.0f;
@@ -422,32 +378,6 @@ void TourUI::EditColors(COLORREF* bg, COLORREF* text) const {
     *bg = RGB(253, 253, 253);
     *text = RGB(27, 27, 27);
   }
-}
-
-COLORREF TourUI::SwatchColor(const Item& it, int code) const {
-  EnsureSystemTheme();
-  const COLORREF system = sysAccent_;
-  if (code == kSwatchWindows) return system;
-  if (code == kSwatchCustom) return it.customGet ? it.customGet(s_) : system;
-  return kAccentChoices[std::clamp(code, 0, 6)];
-}
-
-std::wstring TourUI::SwatchName(int code) const {
-  static const wchar_t* const names[] = {L"", L"藍", L"青", L"綠", L"橙", L"紅", L"紫"};
-  if (code == kSwatchWindows) return L"跟隨 Windows";
-  if (code == kSwatchCustom) return L"自訂";
-  return code >= 1 && code <= 6 ? names[code] : L"";
-}
-
-int TourUI::SwatchAt(const Item& it, float x, float y) const {
-  const Rect& k = it.control;
-  if (y < k.top - 4 || y >= k.bottom + 4) return -1;
-  const float d = k.bottom - k.top, gap = 8.0f;
-  for (size_t j = 0; j < it.swatches.size(); ++j) {
-    const float left = k.left + (d + gap) * static_cast<float>(j);
-    if (x >= left - gap / 2 && x < left + d + gap / 2) return static_cast<int>(j);
-  }
-  return -1;
 }
 
 void TourUI::BuildSteps() {
@@ -1477,7 +1407,7 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
         for (size_t j = 0; j < it.swatches.size(); ++j) {
           const int code = it.swatches[j];
           const float cx = k.left + (d + gap) * static_cast<float>(j) + d / 2.0f, cy = (k.top + k.bottom) / 2.0f;
-          const COLORREF sc = SwatchColor(it, code);
+          const COLORREF sc = SwatchColor(it.customGet, code);
           const bool chosen = static_cast<int>(j) == sel, over = hot && hoverSwatch_ == static_cast<int>(j);
           const float r0 = d / 2.0f - (chosen ? 2.8f : over ? 0.4f : 1.4f);
           brush->SetColor(Color(sc));
@@ -1641,7 +1571,7 @@ bool TourUI::MouseMove(float x, float y) {
           continue;
         }
         if (it.kind == ItemKind::Swatches) {
-          const int sw = SwatchAt(it, x, cy);
+          const int sw = SwatchAt(it.control, it.swatches.size(), x, cy);
           if (sw >= 0) {
             item = static_cast<int>(i);
             swatch = sw;

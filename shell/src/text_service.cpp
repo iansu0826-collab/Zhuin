@@ -95,32 +95,6 @@ void ClearUnderline(TfEditCookie ec, ITfContext* ctx, ITfRange* range) {
   }
 }
 
-bool IsProcessElevatedOrSystem() {
-  static const bool restricted = []() -> bool {
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return true;
-    bool res = false;
-    TOKEN_ELEVATION elev = {};
-    DWORD sz = sizeof(elev);
-    if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz) && elev.TokenIsElevated) res = true;
-    if (!res) {
-      BYTE sidBuf[SECURITY_MAX_SID_SIZE];
-      DWORD sidSize = sizeof(sidBuf);
-      if (CreateWellKnownSid(WinLocalSystemSid, nullptr, sidBuf, &sidSize)) {
-        BYTE userBuf[256];
-        DWORD userSz = sizeof(userBuf);
-        if (GetTokenInformation(tok, TokenUser, userBuf, sizeof(userBuf), &userSz)) {
-          auto* tu = reinterpret_cast<TOKEN_USER*>(userBuf);
-          if (tu->User.Sid && EqualSid(tu->User.Sid, sidBuf)) res = true;
-        }
-      }
-    }
-    CloseHandle(tok);
-    return res;
-  }();
-  return restricted;
-}
-
 bool IsDefaultDesktop() {
   HDESK desk = GetThreadDesktop(GetCurrentThreadId());
   if (!desk) return false;
@@ -248,7 +222,7 @@ bool TextService::ComputeRestrictedContext() const {
   if ((activateFlags_ & TF_TMAE_SECUREMODE) != 0) return true;
   if (InAppContainer()) return true;
   if (!IsDefaultDesktop()) return true;
-  if (IsProcessElevatedOrSystem()) return true;
+  if (ProcessPrivileged()) return true;
   return false;
 }
 
@@ -634,8 +608,10 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
   KeyInfo k;
   wchar_t wide = 0;
   const Act act = Decide(wp, lp, &k, &wide);
-  Trace(L"key %02x act=%d composing=%d choosing=%d", static_cast<unsigned>(wp), static_cast<int>(act), engine_.Composing() ? 1 : 0,
-        engine_.Choosing() ? 1 : 0);
+  if (field_ != Field::Secure) {  // never the keys of a password
+    Trace(L"key %02x act=%d composing=%d choosing=%d", static_cast<unsigned>(wp), static_cast<int>(act), engine_.Composing() ? 1 : 0,
+          engine_.Choosing() ? 1 : 0);
+  }
   // The words typed next continue the text before the caret (it may have moved since the last
   // commit). Only when the key starts a composition, and never in a password field.
   std::wstring before;

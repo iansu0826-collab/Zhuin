@@ -1,5 +1,6 @@
 #include "uninstall_clean.h"
 #include "keyboard_ipc.h"
+#include "ui_util.h"
 #include <shlobj.h>
 #include <tlhelp32.h>
 #include <cwctype>
@@ -20,10 +21,7 @@ bool ContainsI(const std::wstring& haystack, const wchar_t* needle) {
 std::wstring KnownUserFolder(REFKNOWNFOLDERID id) {
   HANDLE tok = nullptr;
   OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tok);
-  PWSTR p = nullptr;
-  std::wstring out;
-  if (SUCCEEDED(SHGetKnownFolderPath(id, 0, tok, &p)) && p) out = p;
-  if (p) CoTaskMemFree(p);
+  const std::wstring out = KnownFolder(id, tok);
   if (tok) CloseHandle(tok);
   return out;
 }

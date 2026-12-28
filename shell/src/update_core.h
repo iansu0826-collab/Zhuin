@@ -106,4 +106,3 @@ std::wstring InstallTaskXml(const std::wstring& exe);
 // "key=value" lines; false on a line without "=" or a repeated key (except `note`, joined by line breaks).
 bool ParseKeyValues(const std::string& text, std::map<std::string, std::string>* out);
 bool ReadSmallFile(const std::wstring& path, size_t max, std::string* out);
-bool WriteFileAtomic(const std::wstring& path, const std::string& data);

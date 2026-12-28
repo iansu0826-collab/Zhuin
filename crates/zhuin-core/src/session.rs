@@ -13,7 +13,8 @@
 //! behaviour unit-testable on any platform.
 
 use crate::bopomofo::{parse_stream, Syllable, FINALS, INITIALS, MEDIALS};
-use crate::engine::{bopomofo_to_stream_tokens, Engine, Segment, StreamSegment, StreamToken};
+use crate::engine::is_han;
+use crate::engine::{bopomofo_to_stream_tokens, Engine, Segment, StreamToken};
 use crate::keyboard::{dachen_key, keys_to_bopomofo};
 use crate::lexicon::UNK;
 
@@ -269,21 +270,11 @@ impl EngineRenderSig {
     }
 }
 
+/// Everything the conversion of a run of `U` (syllables, or tokens of a toneless stream) depends on.
 #[derive(Clone, PartialEq, Eq)]
-struct RunCacheKey {
-    input: Vec<Syllable>,
-    pins: Vec<(usize, usize, String)>,
-    after_number: bool,
-    ctx_u: u32,
-    ctx_v: u32,
-    ctx_neural: String,
-    eng: EngineRenderSig,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct StreamRunCacheKey {
-    tokens: Vec<StreamToken>,
-    pins: Vec<(usize, usize, String)>,
+struct RunCacheKey<U> {
+    units: Vec<U>,
+    pins: Vec<RunPin>,
     after_number: bool,
     ctx_u: u32,
     ctx_v: u32,
@@ -312,38 +303,10 @@ const CONTEXT_WORDS: usize = 8;
 
 type RunPin = (usize, usize, String);
 
-/// A decoded word of a run ([`Segment`] or [`StreamSegment`]).
-trait Word: Clone {
-    fn range(&self) -> (usize, usize);
-    fn text(&self) -> &str;
-    /// Move the word from a piece starting at `from` to one starting at `to`.
-    fn shift(&mut self, from: usize, to: usize);
-}
-
-impl Word for Segment {
-    fn range(&self) -> (usize, usize) {
-        (self.start, self.end)
-    }
-    fn text(&self) -> &str {
-        &self.text
-    }
-    fn shift(&mut self, from: usize, to: usize) {
-        self.start = self.start - from + to;
-        self.end = self.end - from + to;
-    }
-}
-
-impl Word for StreamSegment {
-    fn range(&self) -> (usize, usize) {
-        (self.start, self.end)
-    }
-    fn text(&self) -> &str {
-        &self.text
-    }
-    fn shift(&mut self, from: usize, to: usize) {
-        self.start = self.start - from + to;
-        self.end = self.end - from + to;
-        self.syl_ends.iter_mut().for_each(|e| *e = *e - from + to);
+/// Move a word from a piece starting at `from` to one starting at `to`.
+fn shift(w: &mut Segment, from: usize, to: usize) {
+    for x in [&mut w.start, &mut w.end].into_iter().chain(&mut w.syl_ends) {
+        *x = *x - from + to;
     }
 }
 
@@ -353,25 +316,25 @@ fn pins_within(pins: &[RunPin], from: usize, to: usize) -> Vec<RunPin> {
 }
 
 /// A run as it was decoded for the previous key.
-struct Before<'a, U, W> {
+struct Before<'a, U> {
     units: &'a [U],
     pins: &'a [RunPin],
-    best: &'a [W],
+    best: &'a [Segment],
     /// Where its pieces end (the last one at the end of the run).
     cuts: &'a [usize],
 }
 
 /// Decode a run longer than `size.whole`, keeping the pieces of `before` that did not change.
 /// `decode(from, to, words so far)` decodes `units[from..to]`. Returns the words and the cuts.
-fn decode_pieces<U: PartialEq, W: Word>(
+fn decode_pieces<U: PartialEq>(
     size: &Pieces,
     units: &[U],
     pins: &[RunPin],
-    before: Option<Before<U, W>>,
-    mut decode: impl FnMut(usize, usize, &[W]) -> Vec<W>,
-) -> (Vec<W>, Vec<usize>) {
+    before: Option<Before<U>>,
+    mut decode: impl FnMut(usize, usize, &[Segment]) -> Vec<Segment>,
+) -> (Vec<Segment>, Vec<usize>) {
     let n = units.len();
-    let mut out: Vec<W> = Vec::new();
+    let mut out: Vec<Segment> = Vec::new();
     let mut cuts: Vec<usize> = Vec::new();
     // Pieces kept after the changed part: (start in the old run, end in the old run).
     let mut tail: Vec<(usize, usize)> = Vec::new();
@@ -410,7 +373,7 @@ fn decode_pieces<U: PartialEq, W: Word>(
             }
         }
         cuts.extend(old[..head].iter().map(|p| p.1));
-        out.extend(b.best.iter().filter(|w| w.range().1 <= from).cloned());
+        out.extend(b.best.iter().filter(|w| w.end <= from).cloned());
         tail = old[first_tail..].to_vec();
     }
     while from < to {
@@ -418,11 +381,11 @@ fn decode_pieces<U: PartialEq, W: Word>(
         let mut words = if to - from > size.whole { decode(from, from + size.window, &out) } else { Vec::new() };
         if !words.is_empty() {
             let free = |e: usize| !pins.iter().any(|p| p.0 < from + e && from + e < p.1);
-            let ends = || words.iter().map(|w| w.range().1).filter(|&e| e < size.window && free(e));
+            let ends = || words.iter().map(|w| w.end).filter(|&e| e < size.window && free(e));
             let cut = ends().filter(|e| size.cut.contains(e)).max().or_else(|| ends().min_by_key(|e| e.abs_diff(*size.cut.end())));
             match cut {
                 Some(c) => {
-                    words.retain(|w| w.range().1 <= c);
+                    words.retain(|w| w.end <= c);
                     end = from + c;
                 }
                 None => words.clear(),
@@ -431,7 +394,7 @@ fn decode_pieces<U: PartialEq, W: Word>(
         if words.is_empty() {
             words = decode(from, to, &out);
         }
-        words.iter_mut().for_each(|w| w.shift(0, from));
+        words.iter_mut().for_each(|w| shift(w, 0, from));
         out.extend(words);
         cuts.push(end);
         from = end;
@@ -439,8 +402,8 @@ fn decode_pieces<U: PartialEq, W: Word>(
     if let Some(b) = &before {
         let m = b.units.len();
         for (s, e) in tail {
-            out.extend(b.best.iter().filter(|w| w.range().0 >= s && w.range().1 <= e).cloned().map(|mut w| {
-                w.shift(s, n - (m - s));
+            out.extend(b.best.iter().filter(|w| w.start >= s && w.end <= e).cloned().map(|mut w| {
+                shift(&mut w, s, n - (m - s));
                 w
             }));
             cuts.push(n - (m - e));
@@ -450,11 +413,11 @@ fn decode_pieces<U: PartialEq, W: Word>(
 }
 
 /// What the words of a piece continue: the run's own context, or the words before the piece.
-fn piece_context<W: Word>(eng: &Engine, run: &crate::engine::Context, from: usize, before: &[W]) -> crate::engine::Context {
+fn piece_context(eng: &Engine, run: &crate::engine::Context, from: usize, before: &[Segment]) -> crate::engine::Context {
     if from == 0 {
         return run.clone();
     }
-    let text: String = before[before.len().saturating_sub(CONTEXT_WORDS)..].iter().map(Word::text).collect();
+    let text: String = before[before.len().saturating_sub(CONTEXT_WORDS)..].iter().map(|w| w.text.as_str()).collect();
     eng.context_of(&text)
 }
 
@@ -481,24 +444,26 @@ impl<K: PartialEq, V: Clone> Decoded<K, V> {
     }
 }
 
-struct RunView {
+/// A run of syllables (`U` = [`Syllable`]) or toneless symbols ([`StreamToken`]) as converted.
+struct RunView<U> {
     first: usize,
-    input: Vec<Syllable>,
     best: Vec<Segment>,
     /// Where the pieces of `best` end (see [`Pieces`]).
     cuts: Vec<usize>,
-    cache_key: RunCacheKey,
+    /// Standalone untoned digits or a lone letter (toneless mode), shown as typed in the preedit.
+    raw_text: Option<String>,
+    /// What it was converted from; `key.units` is the input.
+    key: RunCacheKey<U>,
 }
 
-struct StreamRunView {
-    first: usize,
-    tokens: Vec<StreamToken>,
-    best: Vec<StreamSegment>,
-    /// Where the pieces of `best` end (see [`Pieces`]).
-    cuts: Vec<usize>,
-    /// Standalone untoned digits or a lone letter, shown as typed in the preedit.
-    raw_text: Option<String>,
-    cache_key: StreamRunCacheKey,
+impl<U> RunView<U> {
+    /// The item after its last one.
+    fn end(&self) -> usize {
+        self.first + self.key.units.len()
+    }
+    fn has(&self, item: usize) -> bool {
+        self.first <= item && item < self.end()
+    }
 }
 
 struct Unit {
@@ -512,8 +477,8 @@ struct Unit {
 struct View {
     text: String,
     cursor_u16: usize,
-    runs: Vec<RunView>,
-    stream_runs: Vec<StreamRunView>,
+    runs: Vec<RunView<Syllable>>,
+    stream_runs: Vec<RunView<StreamToken>>,
     /// Display units in item order.
     units: Vec<Unit>,
     /// Sorted item indices corresponding to decoded character boundaries (for 1-char cursor steps).
@@ -605,8 +570,8 @@ pub struct Session {
     commit: String,
     view: Option<View>,
     /// Windows decoded for recent keys, for cutting long runs.
-    decoded: std::cell::RefCell<Decoded<RunCacheKey, Vec<Segment>>>,
-    decoded_stream: std::cell::RefCell<Decoded<StreamRunCacheKey, Vec<StreamSegment>>>,
+    decoded: std::cell::RefCell<Decoded<RunCacheKey<Syllable>, Vec<Segment>>>,
+    decoded_stream: std::cell::RefCell<Decoded<RunCacheKey<StreamToken>, Vec<Segment>>>,
     /// Text the user asked to copy (the shell puts it on the clipboard).
     clipboard: Option<String>,
     /// `word<TAB>reading` the user asked to add to the user word list.
@@ -1597,11 +1562,10 @@ impl Session {
     /// Returns false (and changes nothing) if `text` cannot be reconverted or already composing.
     pub fn reconvert(&mut self, eng: &mut Engine, text: &str) -> bool {
         let chars: Vec<char> = text.chars().collect();
-        let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
         if self.is_composing() || chars.is_empty() {
             return false;
         }
-        if !chars.iter().any(|&c| han(c)) {
+        if !chars.iter().any(|&c| is_han(c)) {
             return self.reconvert_ascii_keys(eng, text);
         }
         if chars.len() > 40 {
@@ -1611,9 +1575,9 @@ impl Session {
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
-            if han(c) {
+            if is_han(c) {
                 let mut j = i;
-                while j < chars.len() && han(chars[j]) {
+                while j < chars.len() && is_han(chars[j]) {
                     j += 1;
                 }
                 let run: String = chars[i..j].iter().collect();
@@ -1707,7 +1671,6 @@ impl Session {
             }
         }
 
-        let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
 
         // Detect accidental Caps Lock (e.g. "SU3CL3", "RUP WU0 WU0 FU4CP3CL3"):
         // uppercase letters present, zero lowercase letters -> normalize to lowercase.
@@ -1773,7 +1736,7 @@ impl Session {
             self.cursor = self.items.len();
             self.refresh(eng);
 
-            if !self.items.is_empty() && self.preedit().chars().any(han) {
+            if !self.items.is_empty() && self.preedit().chars().any(is_han) {
                 self.reconverted = Some(text.to_string());
                 return true;
             }
@@ -1831,7 +1794,7 @@ impl Session {
         self.refresh(eng);
 
         // Require at least one Han character in the decoded preedit so non-Zhuyin garbage fails cleanly.
-        if !self.preedit().chars().any(han) {
+        if !self.preedit().chars().any(is_han) {
             self.reset();
             return false;
         }
@@ -2004,8 +1967,7 @@ impl Session {
             tags.push("中英混打");
         }
         if let Some(orig) = &self.reconverted {
-            let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
-            if !orig.chars().any(han) {
+            if !orig.chars().any(is_han) {
                 tags.push("忘切英文救回");
             }
         }
@@ -2197,14 +2159,13 @@ impl Session {
     pub fn page_info(&self, eng: &Engine) -> Vec<u32> {
         let kind = |text: &str, english: bool, number_form: bool, emoji: bool| -> u32 {
             let t = text.trim_end();
-            let han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
             let mut g = if emoji {
                 GROUP_EMOJI
             } else if number_form {
                 GROUP_NUMBER
             } else if english || t.is_ascii() {
                 if is_number_word(t) { GROUP_NUMBER } else { GROUP_ENGLISH }
-            } else if t.chars().all(han) {
+            } else if t.chars().all(is_han) {
                 if t.chars().count() == 1 { GROUP_CHAR } else { GROUP_WORD }
             } else {
                 GROUP_WORD
@@ -2900,13 +2861,13 @@ impl Session {
             Item::Syl(_) | Item::Sym(_) => {}
         }
         let view = self.view.as_ref()?;
-        if let Some(run) = view.runs.iter().find(|r| r.first <= f && f < r.first + r.input.len()) {
+        if let Some(run) = view.runs.iter().find(|r| r.has(f)) {
             let local = f - run.first;
             let seg = run.best.iter().find(|s| s.start <= local && local < s.end)?;
             let (a, b) = (self.item_utf16(run.first + seg.start)?, self.item_utf16(run.first + seg.end)?);
             return (a < b).then_some((a, b));
         }
-        if let Some(run) = view.stream_runs.iter().find(|r| r.first <= f && f < r.first + r.tokens.len()) {
+        if let Some(run) = view.stream_runs.iter().find(|r| r.has(f)) {
             let local = f - run.first;
             let seg = run.best.iter().find(|s| s.start <= local && local < s.end)?;
             let (a, b) = (self.item_utf16(run.first + seg.start)?, self.item_utf16(run.first + seg.end)?);
@@ -4903,7 +4864,6 @@ impl Session {
         self.refresh(eng);
         // A single character / word chosen from the list becomes remembered for future typing
         // (initial pins created by `reconvert` do not count as deliberate user picks).
-        let is_han = |c: char| matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF);
         for p in &self.pins {
             if p.from_reconvert {
                 continue;
@@ -4971,7 +4931,7 @@ impl Session {
                 let words: Vec<&str> = run.best.iter().map(|s| s.text.as_str()).collect();
                 eng.learn(&words);
                 // The sentence ends with this run's last word (not punctuation or English).
-                if run.first + run.input.len() == self.items.len() {
+                if run.end() == self.items.len() {
                     last_word = run.best.last().filter(|s| !s.unk).map(|s| s.text.clone());
                 }
             }
@@ -4981,7 +4941,7 @@ impl Session {
                 }
                 let words: Vec<&str> = run.best.iter().map(|s| s.text.as_str()).collect();
                 eng.learn(&words);
-                if run.first + run.tokens.len() == self.items.len() {
+                if run.end() == self.items.len() {
                     last_word = run.best.last().filter(|s| !s.unk).map(|s| s.text.clone());
                 }
             }
@@ -5257,7 +5217,7 @@ impl Session {
             return;
         }
         let Some(view) = &self.view else { return };
-        let Some(run) = view.runs.iter().find(|r| r.first <= f && f < r.first + r.input.len()) else {
+        let Some(run) = view.runs.iter().find(|r| r.has(f)) else {
             return;
         };
         let local = f - run.first;
@@ -5265,7 +5225,7 @@ impl Session {
             return;
         };
         let seg = &run.best[k];
-        let reading = crate::bopomofo::format_reading(&run.input[seg.start..seg.end]);
+        let reading = crate::bopomofo::format_reading(&run.key.units[seg.start..seg.end]);
         let unk = seg.unk; // no lexicon word: only English / emoji alternatives are possible
         let word_id = |s: &Segment| eng.lex.word_id(&s.text).filter(|&id| id > UNK).unwrap_or(UNK);
         // The two words before this one: earlier words of the run, else the context.
@@ -5277,7 +5237,7 @@ impl Session {
         let here = if k == 0 { ctx } else { crate::engine::Context::words(u, v) };
         let cur_len = seg.end - seg.start;
 
-        let mut raw = if unk { Vec::new() } else { eng.word_candidates(&run.input, seg.start, &here) };
+        let mut raw = if unk { Vec::new() } else { eng.word_candidates(&run.key.units, seg.start, &here) };
         // Words the user picked before move up (when learning is on).
         for c in raw.iter_mut() {
             c.2 += eng.pick_bonus(&c.1);
@@ -5300,7 +5260,7 @@ impl Session {
             for s in seg.start.saturating_sub(eng.lex.max_len().saturating_sub(1))..seg.start {
                 let back = seg.start - s;
                 let ctx = crate::engine::Context::bos();
-                for (len, text, score) in eng.word_candidates(&run.input, s, &ctx) {
+                for (len, text, score) in eng.word_candidates(&run.key.units, s, &ctx) {
                     if s + len > local && eng.is_user_word(&text) && !user.iter().any(|x| x.0 == back && x.1 == len && x.2 == text) {
                         user.push((back, len, text, score));
                     }
@@ -5455,7 +5415,7 @@ impl Session {
 
     /// Like [`Session::reread_syllables`] in toneless mode, where leaving the tone out is normal: the
     /// Chinese stays the default and only the number (one or two digits) is offered.
-    fn reread_symbols(&self, eng: &Engine, run: &StreamRunView, first: usize) -> Option<Reread> {
+    fn reread_symbols(&self, eng: &Engine, run: &RunView<StreamToken>, first: usize) -> Option<Reread> {
         let digit = |i: usize| match self.items.get(i) {
             Some(Item::Sym(k)) if i >= run.first && is_digits(k) && k.len() == 1 => Some(k.as_str()),
             _ => None,
@@ -5486,7 +5446,7 @@ impl Session {
     /// (e.g. `是我` or `是` when `gji` was decoded as `說`).
     fn open_choosing_stream(&mut self, eng: &mut Engine, f: usize) {
         let Some(view) = &self.view else { return };
-        let Some(run) = view.stream_runs.iter().find(|r| r.first <= f && f < r.first + r.tokens.len()) else {
+        let Some(run) = view.stream_runs.iter().find(|r| r.has(f)) else {
             return;
         };
         let local = f - run.first;
@@ -5499,7 +5459,7 @@ impl Session {
         } else {
             crate::bopomofo::format_reading(&seg.syls)
         };
-        let word_id = |s: &StreamSegment| eng.lex.word_id(&s.text).filter(|&id| id > UNK).unwrap_or(UNK);
+        let word_id = |s: &Segment| eng.lex.word_id(&s.text).filter(|&id| id > UNK).unwrap_or(UNK);
         let ctx = if run.first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
         let mut before = vec![ctx.u, ctx.v];
         before.extend(run.best[..k].iter().map(word_id));
@@ -5508,7 +5468,7 @@ impl Session {
         let cur_len = seg.end - seg.start;
 
         let mut raw: Vec<(usize, String, f64)> = eng
-            .stream_word_candidates(&run.tokens, seg.start, &here)
+            .stream_word_candidates(&run.key.units, seg.start, &here)
             .into_iter()
             .map(|(len, text, score, _)| {
                 let s = score + eng.pick_bonus(&text);
@@ -5544,7 +5504,7 @@ impl Session {
             for s in seg.start.saturating_sub(max_back)..seg.start {
                 let back = seg.start - s;
                 let ctx = crate::engine::Context::bos();
-                for (len, text, score, _) in eng.stream_word_candidates(&run.tokens, s, &ctx) {
+                for (len, text, score, _) in eng.stream_word_candidates(&run.key.units, s, &ctx) {
                     if s + len > local && eng.is_user_word(&text) && !user.iter().any(|x| x.0 == back && x.1 == len && x.2 == text) {
                         user.push((back, len, text, score));
                     }
@@ -5906,30 +5866,89 @@ impl Session {
         self.view = if self.is_composing() { Some(self.render(eng)) } else { None };
     }
 
+    /// The pins inside the items `[first, end)`, relative to `first`.
+    fn run_pins(&self, first: usize, end: usize) -> Vec<RunPin> {
+        self.pins.iter().filter(|p| p.start >= first && p.end <= end).map(|p| (p.start - first, p.end - first, p.text.clone())).collect()
+    }
+
+    /// Convert the run `units` that starts at item `first`: taken from `prev` (the runs shown before
+    /// this key) when nothing it depends on changed, and piece by piece when it is long.
+    /// `convert(units, pins, after a number, context)` converts at once.
+    #[allow(clippy::too_many_arguments)]
+    fn convert_run<U: Clone + PartialEq>(
+        &self,
+        eng: &Engine,
+        eng_sig: &EngineRenderSig,
+        size: &Pieces,
+        windows: &std::cell::RefCell<Decoded<RunCacheKey<U>, Vec<Segment>>>,
+        prev: &[RunView<U>],
+        first: usize,
+        units: Vec<U>,
+        pins: Vec<RunPin>,
+        convert: impl Fn(&[U], &[RunPin], bool, &crate::engine::Context) -> Vec<Segment>,
+    ) -> RunView<U> {
+        // right after a typed or converted number, measure words come first (30個, 2025年, 十個)
+        let after_number =
+            self.opts.numbers && first.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
+        let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
+        let key_for = |units: Vec<U>, pins: Vec<RunPin>, after_number: bool, ctx: &crate::engine::Context| RunCacheKey {
+            units,
+            pins,
+            after_number,
+            ctx_u: ctx.u,
+            ctx_v: ctx.v,
+            ctx_neural: ctx.neural().to_string(),
+            eng: eng_sig.clone(),
+        };
+        let n = units.len();
+        let key = key_for(units, pins, after_number, &ctx);
+        let (best, cuts) = if let Some(hit) = prev.iter().find(|r| r.key == key) {
+            (hit.best.clone(), hit.cuts.clone())
+        } else if n > size.whole {
+            let before = prev
+                .iter()
+                .find(|r| {
+                    let k = &r.key;
+                    r.first == first
+                        && k.units.len() > size.whole
+                        && (k.after_number, k.ctx_u, k.ctx_v) == (after_number, ctx.u, ctx.v)
+                        && k.ctx_neural == ctx.neural()
+                        && k.eng.same_settings(eng_sig)
+                })
+                .map(|r| Before { units: &r.key.units, pins: &r.key.pins, best: &r.best, cuts: &r.cuts });
+            let mut windows = windows.borrow_mut();
+            decode_pieces(size, &key.units, &key.pins, before, |from, to, words| {
+                let ctx = piece_context(eng, &ctx, from, words);
+                let (units, pins, after_number) = (&key.units[from..to], pins_within(&key.pins, from, to), after_number && from == 0);
+                windows.get_or(key_for(units.to_vec(), pins.clone(), after_number, &ctx), || convert(units, &pins, after_number, &ctx))
+            })
+        } else {
+            let best = convert(&key.units, &key.pins, after_number, &ctx);
+            if n == size.window {
+                windows.borrow_mut().get_or(key.clone(), || best.clone());
+            }
+            (best, vec![n])
+        };
+        RunView { first, best, cuts, raw_text: None, key }
+    }
+
     fn render(&self, eng: &Engine) -> View {
         // Split into runs of syllables (`Item::Syl`) and toneless symbol streams (`Item::Sym`).
         // Reuse decoded segments from `self.view` for any run whose inputs, pins, context, and
         // engine state signature are unchanged (eliminates redundant Viterbi + neural reranking).
         let eng_sig = EngineRenderSig::of(eng);
-        let prev_runs = self.view.as_ref().map(|v| v.runs.as_slice()).unwrap_or(&[]);
-        let prev_stream_runs = self.view.as_ref().map(|v| v.stream_runs.as_slice()).unwrap_or(&[]);
-        let mut runs: Vec<RunView> = Vec::new();
-        let mut stream_runs: Vec<StreamRunView> = Vec::new();
+        let mut runs: Vec<RunView<Syllable>> = Vec::new();
+        let mut stream_runs: Vec<RunView<StreamToken>> = Vec::new();
         let mut i = 0;
         while i < self.items.len() {
+            let first = i;
             if let Item::Syl(_) = self.items[i] {
-                let first = i;
                 let mut input = Vec::new();
                 while let Some(Item::Syl(k)) = self.items.get(i) {
                     input.push(item_syllable(k));
                     i += 1;
                 }
-                let mut pins: Vec<(usize, usize, String)> = self
-                    .pins
-                    .iter()
-                    .filter(|p| p.start >= first && p.end <= i)
-                    .map(|p| (p.start - first, p.end - first, p.text.clone()))
-                    .collect();
+                let mut pins = self.run_pins(first, i);
                 // A single character typed alone defaults to the user's own character for that
                 // syllable, else to the one the user last chose for it.
                 if input.len() == 1 && pins.is_empty() {
@@ -5937,65 +5956,11 @@ impl Session {
                         pins.push((0, 1, t.to_string()));
                     }
                 }
-                // right after a typed or converted number, measure words come first (30個, 2025年, 十個)
-                let after_number = self.opts.numbers
-                    && first.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
-                let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
-                let cache_key = RunCacheKey {
-                    input: input.clone(),
-                    pins: pins.clone(),
-                    after_number,
-                    ctx_u: ctx.u,
-                    ctx_v: ctx.v,
-                    ctx_neural: ctx.neural().to_string(),
-                    eng: eng_sig.clone(),
-                };
-                let (best, cuts) = if let Some(hit) = prev_runs.iter().find(|r| r.cache_key == cache_key) {
-                    (hit.best.clone(), hit.cuts.clone())
-                } else if input.len() > SYL_PIECES.whole {
-                    let before = prev_runs
-                        .iter()
-                        .find(|r| {
-                            let k = &r.cache_key;
-                            r.first == first
-                                && r.input.len() > SYL_PIECES.whole
-                                && (k.after_number, k.ctx_u, k.ctx_v) == (after_number, ctx.u, ctx.v)
-                                && k.ctx_neural == ctx.neural()
-                                && k.eng.same_settings(&eng_sig)
-                        })
-                        .map(|r| Before { units: &r.input, pins: &r.cache_key.pins, best: &r.best, cuts: &r.cuts });
-                    let mut seen = self.decoded.borrow_mut();
-                    decode_pieces(&SYL_PIECES, &input, &pins, before, |from, to, words| {
-                        let ctx = piece_context(eng, &ctx, from, words);
-                        let key = RunCacheKey {
-                            input: input[from..to].to_vec(),
-                            pins: pins_within(&pins, from, to),
-                            after_number: after_number && from == 0,
-                            ctx_u: ctx.u,
-                            ctx_v: ctx.v,
-                            ctx_neural: ctx.neural().to_string(),
-                            eng: eng_sig.clone(),
-                        };
-                        let (pins, after_number) = (key.pins.clone(), key.after_number);
-                        seen.get_or(key, || {
-                            eng.convert_best_in_context(&input[from..to], &pins, after_number, &ctx)
-                                .map(|c| c.segments)
-                                .unwrap_or_default()
-                        })
-                    })
-                } else {
-                    let best: Vec<Segment> = eng
-                        .convert_best_in_context(&input, &pins, after_number, &ctx)
-                        .map(|c| c.segments)
-                        .unwrap_or_default();
-                    if input.len() == SYL_PIECES.window {
-                        self.decoded.borrow_mut().get_or(cache_key.clone(), || best.clone());
-                    }
-                    (best, vec![input.len()])
-                };
-                runs.push(RunView { first, input, best, cuts, cache_key });
+                let prev = self.view.as_ref().map_or(&[][..], |v| &v.runs);
+                runs.push(self.convert_run(eng, &eng_sig, &SYL_PIECES, &self.decoded, prev, first, input, pins, |input, pins, after_number, ctx| {
+                    eng.convert_best_in_context(input, pins, after_number, ctx).map(|c| c.segments).unwrap_or_default()
+                }));
             } else if let Item::Sym(_) = self.items[i] {
-                let first = i;
                 let mut tokens = Vec::new();
                 while let Some(Item::Sym(k)) = self.items.get(i) {
                     if let Some(tok) = sym_to_token(k) {
@@ -6003,90 +5968,30 @@ impl Session {
                     }
                     i += 1;
                 }
-                let pins: Vec<(usize, usize, String)> = self
-                    .pins
-                    .iter()
-                    .filter(|p| p.start >= first && p.end <= i)
-                    .map(|p| (p.start - first, p.end - first, p.text.clone()))
-                    .collect();
-                let after_number = self.opts.numbers
-                    && first.checked_sub(1).and_then(|j| self.items.get(j)).is_some_and(item_is_number);
-                let ctx = if first == 0 { self.context.clone() } else { crate::engine::Context::bos() };
-                let cache_key = StreamRunCacheKey {
-                    tokens: tokens.clone(),
-                    pins: pins.clone(),
-                    after_number,
-                    ctx_u: ctx.u,
-                    ctx_v: ctx.v,
-                    ctx_neural: ctx.neural().to_string(),
-                    eng: eng_sig.clone(),
-                };
-                let (best, cuts) = if let Some(hit) = prev_stream_runs.iter().find(|r| r.cache_key == cache_key) {
-                    (hit.best.clone(), hit.cuts.clone())
-                } else if tokens.len() > SYM_PIECES.whole {
-                    let before = prev_stream_runs
-                        .iter()
-                        .find(|r| {
-                            let k = &r.cache_key;
-                            r.first == first
-                                && r.tokens.len() > SYM_PIECES.whole
-                                && (k.after_number, k.ctx_u, k.ctx_v) == (after_number, ctx.u, ctx.v)
-                                && k.ctx_neural == ctx.neural()
-                                && k.eng.same_settings(&eng_sig)
-                        })
-                        .map(|r| Before { units: &r.tokens, pins: &r.cache_key.pins, best: &r.best, cuts: &r.cuts });
-                    let mut seen = self.decoded_stream.borrow_mut();
-                    decode_pieces(&SYM_PIECES, &tokens, &pins, before, |from, to, words| {
-                        let ctx = piece_context(eng, &ctx, from, words);
-                        let key = StreamRunCacheKey {
-                            tokens: tokens[from..to].to_vec(),
-                            pins: pins_within(&pins, from, to),
-                            after_number: after_number && from == 0,
-                            ctx_u: ctx.u,
-                            ctx_v: ctx.v,
-                            ctx_neural: ctx.neural().to_string(),
-                            eng: eng_sig.clone(),
-                        };
-                        let (pins, after_number) = (key.pins.clone(), key.after_number);
-                        seen.get_or(key, || {
-                            eng.convert_stream_best_in_context(&tokens[from..to], &pins, after_number, &ctx)
-                                .map(|c| c.segments)
-                                .unwrap_or_default()
-                        })
-                    })
-                } else {
-                    let mut decoded = eng
-                        .convert_stream_best_in_context(&tokens, &pins, after_number, &ctx)
-                        .map(|c| c.segments)
-                        .unwrap_or_default();
-                    if tokens.len() == SYM_PIECES.window {
-                        self.decoded_stream.borrow_mut().get_or(cache_key.clone(), || decoded.clone());
-                    }
+                let pins = self.run_pins(first, i);
+                let has_pins = !pins.is_empty();
+                let prev = self.view.as_ref().map_or(&[][..], |v| &v.stream_runs);
+                let mut run = self.convert_run(eng, &eng_sig, &SYM_PIECES, &self.decoded_stream, prev, first, tokens, pins, |tokens, pins, after_number, ctx| {
+                    let convert = |pins: &[RunPin]| eng.convert_stream_best_in_context(tokens, pins, after_number, ctx).map(|c| c.segments);
+                    let words = convert(pins).unwrap_or_default();
                     // A single decoded syllable typed alone defaults to user_char / last_choice.
-                    if pins.is_empty()
-                        && decoded.len() == 1
-                        && !decoded[0].unk
-                        && decoded[0].syls.len() == 1
-                        && decoded[0].start == 0
-                        && decoded[0].end == tokens.len()
-                    {
-                        let syl = decoded[0].syls[0];
-                        if let Some(t) = eng.user_char(syl).or_else(|| eng.last_choice(syl)) {
-                            let single_pin = [(0usize, tokens.len(), t.to_string())];
-                            if let Some(c) = eng.convert_stream_best_in_context(&tokens, &single_pin, after_number, &ctx) {
-                                decoded = c.segments;
+                    if let ([w], true) = (words.as_slice(), pins.is_empty()) {
+                        if !w.unk && w.syls.len() == 1 && w.start == 0 && w.end == tokens.len() {
+                            let own = eng.user_char(w.syls[0]).or_else(|| eng.last_choice(w.syls[0]));
+                            if let Some(own) = own.and_then(|t| convert(&[(0, tokens.len(), t.to_string())])) {
+                                return own;
                             }
                         }
                     }
-                    (decoded, vec![tokens.len()])
-                };
+                    words
+                });
                 // Show standalone untoned pure-digit Sym runs (and a lone letter key) as typed in
                 // the preedit, like `pending_as_typed`, until another key, tone, pin, or candidate
                 // menu joins them.
                 let standalone_run = first == 0
                     || !matches!(self.items.get(first - 1), Some(Item::Syl(_) | Item::Sym(_)));
-                let as_typed = self.pending.is_empty() && self.choosing.is_none() && pins.is_empty() && standalone_run;
-                let raw_text = if let Some(Item::Sym(k)) =
+                let as_typed = self.pending.is_empty() && self.choosing.is_none() && !has_pins && standalone_run;
+                run.raw_text = if let Some(Item::Sym(k)) =
                     self.items.get(first).filter(|it| as_typed && i == first + 1 && matches!(it, Item::Sym(k) if self.lone_letter_as_typed(k)))
                 {
                     Some(k.clone())
@@ -6106,7 +6011,7 @@ impl Session {
                 } else {
                     None
                 };
-                stream_runs.push(StreamRunView { first, tokens, best, cuts, raw_text, cache_key });
+                stream_runs.push(run);
             } else {
                 i += 1;
             }
@@ -6129,7 +6034,7 @@ impl Session {
         for run in &stream_runs {
             if let Some(raw) = &run.raw_text {
                 let text = if self.opts.full_width { to_full_str(raw) } else { raw.clone() };
-                let end = run.first + run.tokens.len();
+                let end = run.end();
                 let syl_ends = (run.first + 1..=end).collect();
                 units.push(Unit { start: run.first, end, text, syl_ends });
                 continue;
