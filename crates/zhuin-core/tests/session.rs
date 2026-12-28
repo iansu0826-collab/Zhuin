@@ -128,6 +128,47 @@ fn chinese_follows_a_percentage_without_a_space() {
     }
 }
 
+/// Types `keys` (US layout, with Shift where needed) and returns the composition.
+fn composed(o: &Options, keys: &str) -> String {
+    let (mut e, mut s) = (engine(), Session::new());
+    s.set_options(o.clone());
+    for c in keys.chars() {
+        let (key, shift) = match "~!@#$%^&*()_+{}|:\"<>?".find(c) {
+            Some(i) => (char::from(b"`1234567890-=[]\\;',./"[i]), true),
+            None => (c.to_ascii_lowercase(), c.is_ascii_uppercase()),
+        };
+        s.handle_key(&mut e, Key::Char(key), shift);
+    }
+    s.preedit().to_string()
+}
+
+#[test]
+fn chinese_follows_any_symbol_after_a_number() {
+    let normal = Options { commit_on_punct: false, auto_pair: false, ..Options::default() };
+    let toneless = Options { toneless: true, ..normal.clone() };
+    let no_english = Options { mixed_english: false, ..normal.clone() };
+    for sym in "~!@#$%^&*()_+{}|:\"<>?=[]\\'".chars() {
+        for (o, numbers) in [(&normal, &["100", "3.5", "1,000", "50", "b104"][..]), (&toneless, &["100", "3.5", "1,000", "50"]), (&no_english, &["100", "3.5"])] {
+            for number in numbers {
+                for (keys, zh) in [("su3cl3", "你好"), ("rup wu0 ", "今天")] {
+                    assert_eq!(composed(o, &format!("{number}{sym}{keys}")), format!("{number}{sym}{zh}"), "toneless={}", o.toneless);
+                }
+            }
+        }
+    }
+    // Another number first, and the marks that are Bopomofo keys themselves.
+    for (keys, want) in [("100+200su3", "100+200你"), ("100-su3cl3", "100-你好"), ("100/su3", "100/你"), ("hello-su3cl3", "hello-你好"), ("C#su3", "C#你")] {
+        assert_eq!(composed(&normal, keys), want);
+    }
+    // Sums, times, dates and addresses stay as typed.
+    for keys in ["100+53", "100+104", "3.5+104", "100+5 ", "100+10 ", "100+200=300", "2025/5/4", "2025-12-28", "192.168.1.1:8080", "b104@ntu.edu.tw", "sony-a7"] {
+        assert_eq!(composed(&normal, keys), keys);
+    }
+    for keys in ["100+53", "100+104", "100+5 ", "100+200=300"] {
+        assert_eq!(composed(&toneless, keys).trim_end(), keys.trim_end());
+    }
+}
+
 #[test]
 fn bopomofo_first_keeps_a_lone_key_bopomofo() {
     for toneless in [false, true] {

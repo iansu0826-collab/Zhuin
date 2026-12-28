@@ -718,6 +718,9 @@ fn split_syllable_keys(keys: &str) -> Vec<String> {
 /// The keys (ending with a tone key or Space) spell exactly one syllable that a real word has,
 /// with that tone.
 fn real_syllable(eng: &Engine, keys: &str) -> bool {
+    if keys.chars().any(|c| dachen_key(c).is_none()) {
+        return false; // a symbol among them would be lost (C#正)
+    }
     let syl = parse_stream(&keys_to_bopomofo(keys), 0);
     let [one] = syl.as_slice() else { return false };
     eng.lex.lookup(&[one.toneless().raw()]).iter().any(|&id| {
@@ -1103,6 +1106,55 @@ fn is_punct_key(c: char) -> bool {
 /// without a tone they mean themselves (`.` + Enter is a full stop, not ㄡ = 歐).
 fn is_literal_punct(keys: &str) -> bool {
     keys.chars().any(is_punct_key) && keys.chars().all(|c| is_punct_key(c) || c.is_ascii_digit())
+}
+
+/// Where the keys after the last symbol of a number or code start (`100+su` -> 4). The symbol ends
+/// it, so these keys may be Bopomofo. Marks that are Bopomofo keys (`2025/12-3`) do not count.
+fn after_number_symbol(word: &str) -> Option<usize> {
+    if !word.starts_with(|c: char| c.is_ascii_digit()) && code_head(word) == 0 {
+        return None;
+    }
+    word.rfind(|c: char| c.is_ascii_punctuation() && dachen_key(c).is_none()).map(|i| i + 1)
+}
+
+/// A mark that is also a Bopomofo key between a number, code or English word and a whole syllable:
+/// 100-你, 100/我, hello-你. After a number, digits stay a date (2025/5/4); one key is a unit or a
+/// model (100/m3, sony-a7).
+fn chinese_after_mark(eng: &Engine, word: &str, end: char) -> Option<(usize, Vec<String>)> {
+    word.match_indices(is_punct_key).find_map(|(p, _)| {
+        let (front, after) = (&word[..p], &word[p + 1..]);
+        let number = is_number_word(front);
+        let front_ends = if number {
+            is_non_syllable_number(eng, front)
+        } else {
+            code_head(front) == front.len() && !front.is_empty()
+                || front.len() >= 3 && (eng.is_known_english(front) || eng.is_english_plus_digits(front))
+        };
+        let keys = format!("{after}{end}");
+        (front_ends
+            && after.len() >= 2
+            && !is_digits(after)
+            && (!number || after.contains(|c: char| c.is_ascii_lowercase()))
+            && !after.contains(|c: char| c.is_ascii_uppercase())
+            && !(end == ' ' && eng.is_known_english(after))
+            && real_syllable(eng, &keys))
+        .then(|| (p + 1, vec![keys]))
+    })
+}
+
+/// Chinese typed after `100+`: `rest` and the tone key (or Space) `end`. None when it is no Chinese.
+fn chinese_after_symbol(eng: &Engine, word: &str, at: usize, end: char) -> Option<(usize, Vec<String>)> {
+    let keys = format!("{}{end}", &word[at..]);
+    if real_syllable(eng, &keys) && !keys.contains(|c: char| c.is_ascii_uppercase()) {
+        return Some((at, vec![keys]));
+    }
+    // 100+200你, 100+10個: another number first.
+    let digits = word[at..].bytes().take_while(u8::is_ascii_digit).count();
+    let keys = format!("{}{end}", &word[at + digits..]);
+    if digits > 0 && real_syllable(eng, &keys) && !keys.contains(|c: char| c.is_ascii_uppercase()) {
+        return Some((at + digits, vec![keys]));
+    }
+    chinese_after_code(eng, word, at, end)
 }
 
 /// Length of the code at the start of `word`: letters and at least three digits (a student number
@@ -4408,8 +4460,26 @@ impl Session {
                         self.eng_tail = None;
                         return Some(true);
                     }
+                    if let Some((at, parts)) = chinese_after_mark(eng, &t, c) {
+                        self.eng_to_chinese(i, &t[..at], parts, format!("{t}{c}"));
+                        self.eng_tail = None;
+                        return Some(true);
+                    }
+                    // 100+正, B104(二樓: a symbol ends the number, but 100+53 is still digits.
+                    let after = after_number_symbol(&t).filter(|&at| at < t.len());
+                    if let Some(at) = after {
+                        if t[at..].chars().all(|x| x.is_ascii_digit() || matches!(x, '.' | ',')) {
+                            self.items[i] = Item::Eng(format!("{t}{c}"));
+                            return Some(true);
+                        }
+                        if let Some((at, parts)) = chinese_after_symbol(eng, &t, at, c) {
+                            self.eng_to_chinese(i, &t[..at], parts, format!("{t}{c}"));
+                            self.eng_tail = None;
+                            return Some(true);
+                        }
+                    }
                     // A student number, room number ... and what follows it.
-                    let head = code_head(&format!("{t}{c}"));
+                    let head = if after.is_some() { 0 } else { code_head(&format!("{t}{c}")) };
                     if head > t.len() {
                         if let Some(Item::Eng(t)) = self.items.get_mut(i) {
                             t.push(c);
@@ -4520,12 +4590,46 @@ impl Session {
                     self.eng_item = None;
                     return None;
                 }
+                // The same after a number and a symbol (100+正): digits typed since the symbol go
+                // along when they start the syllable (100+5 + `/` = ㄓㄥ).
+                if (self.opts.toneless || !self.opts.mixed_english)
+                    && !shift
+                    && !matches!(c, ' ' | '.' | ',')
+                    && !c.is_ascii_digit()
+                    && dachen_key(c).is_some()
+                {
+                    if let Some(Item::Eng(t)) = self.items.get(i).filter(|it| matches!(it, Item::Eng(t) if t.starts_with(|x: char| x.is_ascii_digit()))).cloned() {
+                        if let Some(at) = after_number_symbol(&t).filter(|&at| t[at..].is_empty() || is_digits(&t[at..])) {
+                            let digits = &t[at..];
+                            let joins = !digits.contains(|x| is_terminator(x) || x == '7')
+                                && parse_stream(&keys_to_bopomofo(&format!("{digits}{c}")), 0).len() == 1;
+                            self.eng_item = None;
+                            if joins {
+                                self.items[i] = Item::Eng(t[..at].to_string());
+                                for d in digits.chars() {
+                                    if self.opts.toneless {
+                                        self.type_key_toneless(eng, d);
+                                    } else {
+                                        self.type_key(eng, d);
+                                    }
+                                }
+                            }
+                            return None;
+                        }
+                    }
+                }
                 // Space after keys that spell a first-tone character: Chinese typed straight after
                 // an English word (release + ru8 + Space = release家, hello + gj + Space = hello書),
                 // or a missed-tone Chinese word rescued as a whole (rupwu0 + Space = 今天).
                 if c == ' ' && self.opts.mixed_english && !self.opts.toneless {
                     if let Some(Item::Eng(t)) = self.items.get(i).cloned() {
-                        let head = code_head(&t);
+                        let after = after_number_symbol(&t).filter(|&at| at < t.len() && !is_number_word(&t[at..]));
+                        if let Some((at, parts)) = chinese_after_mark(eng, &t, ' ').or_else(|| after.and_then(|at| chinese_after_symbol(eng, &t, at, ' '))) {
+                            self.eng_to_chinese(i, &t[..at], parts, format!("{t} "));
+                            self.eng_tail = None;
+                            return Some(true);
+                        }
+                        let head = if after.is_some() { 0 } else { code_head(&t) };
                         if head > 0 {
                             if let Some((at, parts)) = chinese_after_code(eng, &t, head, ' ') {
                                 self.eng_to_chinese(i, &t[..at], parts, format!("{t} "));
