@@ -190,10 +190,14 @@ int wmain(int argc, wchar_t** argv) {
     bool mica;
     float textScale;
     int onlyPage;  // -1 = every page
+    int w = 960, h = 680;
   };
   const SettingsShot settingsShots[] = {
       {L"light", 1, false, 1.0f, -1}, {L"dark", 2, false, 1.0f, -1},  {L"mica-light", 1, true, 1.0f, 0},
       {L"mica-dark", 2, true, 1.0f, 0}, {L"text150-light", 1, false, 1.5f, 4},
+      // long descriptions wrap: the smallest width, large text, a wide window
+      {L"narrow", 1, false, 1.0f, 3, 720, 1700}, {L"narrow-text150", 1, false, 1.5f, 3, 720, 2600},
+      {L"wide", 1, false, 1.0f, 3, 1500, 1500},
   };
   for (const SettingsShot& shot : settingsShots) {
     SettingsUI ui;
@@ -209,13 +213,13 @@ int wmain(int argc, wchar_t** argv) {
     ui.SetAboutInfo(L"版本 0.8.0", L"三連語言模型 model.bin，685 MB，2026-11-20", L"C:\\Users\\you\\AppData\\Roaming\\Zhuin");
     ui.SetWords({{L"班詞", L"ㄅㄢ ㄘˊ"}, {L"愛台", L""}, {L"注音輸入法", L"ㄓㄨˋ ㄧㄣ ㄕㄨ ㄖㄨˋ ㄈㄚˇ"}});
     ui.SetLearningStats(128, 2048);
-    ui.SetSize(960, 680);
+    ui.SetSize(static_cast<float>(shot.w), static_cast<float>(shot.h));
     for (int page = 0; page < ui.PageCount(); ++page) {
       if (shot.onlyPage >= 0 && page != shot.onlyPage) continue;
       ui.SetPage(page);
       if (page == 0) ui.MouseMove(600, 200);  // hover a card
       std::wstring path = dir + L"\\settings-" + std::to_wstring(page) + L"-" + shot.suffix + L".png";
-      bool ok = SettingsPng(path, ui, 960, 680);
+      bool ok = SettingsPng(path, ui, shot.w, shot.h);
       wprintf(L"%ls %ls\n", ok ? L"wrote" : L"FAILED", path.c_str());
       failed += ok ? 0 : 1;
     }

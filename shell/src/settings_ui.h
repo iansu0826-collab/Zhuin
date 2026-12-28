@@ -131,6 +131,7 @@ class SettingsUI : public ThemedUI {
     bool danger = false;
     // geometry (DIPs, content coordinates: before scrolling)
     Rect card, control, edit1, edit2;
+    float textRight = 0, descH = 0;  // the title and (wrapped) description end here; its height
   };
   struct PageDef {
     const wchar_t* icon;  // Segoe Fluent Icons / Segoe MDL2 Assets code point
@@ -169,7 +170,7 @@ class SettingsUI : public ThemedUI {
   float w_ = 960, h_ = 680, scroll_ = 0;
   float ts_ = 1.0f;  // Windows text size (1.0 = 100%)
   // geometry that follows the text size
-  float navW_ = 250, navItemH_ = 40, navTop_ = 72, itemsTop_ = 84;
+  float navW_ = 250, navItemH_ = 40, navTop_ = 72, itemsTop_ = 84, subtitleH_ = 0;
   int hoverNav_ = -1, hoverItem_ = -1;
   int focus_ = 0;           // index into Focusables()
   bool keyboardFocus_ = false;
@@ -192,7 +193,8 @@ class SettingsUI : public ThemedUI {
   IDWriteTextFormat* titleFmt_ = nullptr;   // page title
   IDWriteTextFormat* appFmt_ = nullptr;     // app name
   IDWriteTextFormat* bodyFmt_ = nullptr;    // card titles, navigation, controls
-  IDWriteTextFormat* smallFmt_ = nullptr;   // descriptions
+  IDWriteTextFormat* smallFmt_ = nullptr;   // subtitles, small labels
+  IDWriteTextFormat* descFmt_ = nullptr;    // descriptions, wrapped
   IDWriteTextFormat* headerFmt_ = nullptr;  // section headers
   IDWriteTextFormat* iconFmt_ = nullptr;    // navigation icons
   IDWriteTextFormat* iconSmallFmt_ = nullptr;

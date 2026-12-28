@@ -160,6 +160,23 @@ fn chinese_follows_any_symbol_after_a_number() {
     for (keys, want) in [("100+200su3", "100+200你"), ("100-su3cl3", "100-你好"), ("100/su3", "100/你"), ("hello-su3cl3", "hello-你好"), ("C#su3", "C#你")] {
         assert_eq!(composed(&normal, keys), want);
     }
+    // `-` between digits or after English is a hyphen, not ㄦ (耳 二 而) ...
+    for keys in ["0912-345-678", "0933-444-333", "02-2345-6789", "04-2222-3333", "03-3345678", "2025-04-04", "123-4567", "gpt-4", "gpt-3", "mp-4", "usb-3"] {
+        assert_eq!(composed(&normal, keys), keys);
+        assert_eq!(composed(&normal, &format!("{keys} ")).trim_end(), keys);
+        if !keys.starts_with("gpt-3") {
+            assert_eq!(composed(&normal, &format!("{keys}su3cl3")), format!("{keys}你好"));
+        }
+    }
+    for o in [&toneless, &no_english] {
+        assert_eq!(composed(o, "0912-345-678"), "0912-345-678");
+        assert_eq!(composed(o, "0912-345-678su3cl3"), "0912-345-678你好");
+        assert_eq!(composed(o, "100-su3cl3"), "100-你好");
+    }
+    assert_eq!(composed(&normal, "100-50g ").trim_end(), "100-50g");
+    assert!(composed(&normal, "hello-6su3").strip_prefix("hello").is_some_and(|t| t.ends_with('你') && !t.contains('6'))); // 而你
+    // ... but Chinese typed after Chinese still is.
+    assert!(!composed(&normal, "su3-4").contains(|c: char| c.is_ascii()));
     // Sums, times, dates and addresses stay as typed.
     for keys in ["100+53", "100+104", "3.5+104", "100+5 ", "100+10 ", "100+200=300", "2025/5/4", "2025-12-28", "192.168.1.1:8080", "b104@ntu.edu.tw", "sony-a7"] {
         assert_eq!(composed(&normal, keys), keys);

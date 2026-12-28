@@ -1117,28 +1117,63 @@ fn after_number_symbol(word: &str) -> Option<usize> {
     word.rfind(|c: char| c.is_ascii_punctuation() && dachen_key(c).is_none()).map(|i| i + 1)
 }
 
+/// `word` ends with `-` and digits after a number or English (0912-3, gpt-): `-` is a hyphen, so a
+/// tone key is the next digit, not 耳 二 而.
+fn hyphen_number(word: &str) -> bool {
+    word.rfind('-').is_some_and(|p| p > 0 && word[p + 1..].chars().all(|c| c.is_ascii_digit()))
+}
+
+/// The keys of two syllables spell a word with these tones (`-4` + `gi3` = 二手).
+fn is_two_syllable_word(eng: &Engine, a: &str, b: &str) -> bool {
+    let syl = parse_stream(&keys_to_bopomofo(&format!("{a}{b}")), 0);
+    let [x, y] = syl.as_slice() else { return false };
+    eng.lex.lookup(&[x.toneless().raw(), y.toneless().raw()]).iter().any(|&id| {
+        let e = eng.lex.entry(id);
+        !e.is_alias() && e.reading.iter().map(|r| r.tone()).eq([x.tone(), y.tone()])
+    })
+}
+
+/// `front` is a number that is no syllable, a code or an English word: what follows can be a mark.
+fn number_or_english(eng: &Engine, front: &str) -> bool {
+    if is_number_word(front) {
+        return is_non_syllable_number(eng, front);
+    }
+    hyphen_number(front)
+        || code_head(front) == front.len() && !front.is_empty()
+        || front.len() >= 3 && (eng.is_known_english(front) || eng.is_english_plus_digits(front))
+}
+
 /// A mark that is also a Bopomofo key between a number, code or English word and a whole syllable:
-/// 100-你, 100/我, hello-你. After a number, digits stay a date (2025/5/4); one key is a unit or a
-/// model (100/m3, sony-a7).
+/// 100-你, 100/我, hello-你, gpt-4你. After a number, digits stay a date (2025/5/4); one key is a
+/// unit or a model (100/m3, sony-a7). After English, `-3` `-4` begin a word when there is one
+/// (iphone耳機), but gpt-4是 is far more likely than 二是; `-6` before Chinese is 而 (app而這).
 fn chinese_after_mark(eng: &Engine, word: &str, end: char) -> Option<(usize, Vec<String>)> {
-    word.match_indices(is_punct_key).find_map(|(p, _)| {
+    word.match_indices(is_punct_key).find_map(|(p, mark)| {
         let (front, after) = (&word[..p], &word[p + 1..]);
-        let number = is_number_word(front);
-        let front_ends = if number {
-            is_non_syllable_number(eng, front)
-        } else {
-            code_head(front) == front.len() && !front.is_empty()
-                || front.len() >= 3 && (eng.is_known_english(front) || eng.is_english_plus_digits(front))
-        };
-        let keys = format!("{after}{end}");
-        (front_ends
-            && after.len() >= 2
-            && !is_digits(after)
-            && (!number || after.contains(|c: char| c.is_ascii_lowercase()))
-            && !after.contains(|c: char| c.is_ascii_uppercase())
-            && !(end == ' ' && eng.is_known_english(after))
+        if after.contains(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        let number = is_number_word(front) || hyphen_number(front);
+        if mark == "-" && !number && after.starts_with(['3', '4', '6']) && after.len() >= 2 && !is_digits(after) {
+            let (two, next) = (&word[p..p + 2], format!("{}{end}", &after[1..]));
+            if two.to_owned() + &next != "-4g4" && real_syllable(eng, &next) && (two == "-6" || is_two_syllable_word(eng, two, &next)) {
+                return Some((p, vec![two.to_string(), next]));
+            }
+        }
+        // Digits that do not begin the syllable belong to the number: gpt-4你, 0912-345-678你.
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let whole = !after.starts_with(|c| is_terminator(c) || c == '7') && real_syllable(eng, &format!("{after}{end}"));
+        let skip = if whole { 0 } else { digits };
+        let rest = &after[skip..];
+        let one_key = skip > 0 && end != ' ' && matches!(rest, "g" | "u"); // gpt-4是, 也
+        let keys = format!("{rest}{end}");
+        ((number_or_english(eng, front) || skip > 0 && mark == "-" && p > 0)
+            && (rest.len() >= 2 || one_key)
+            && !is_digits(rest)
+            && (!number || rest.contains(|c: char| c.is_ascii_lowercase()))
+            && !(end == ' ' && eng.is_known_english(rest))
             && real_syllable(eng, &keys))
-        .then(|| (p + 1, vec![keys]))
+        .then(|| (p + 1 + skip, vec![keys]))
     })
 }
 
@@ -3558,6 +3593,20 @@ impl Session {
             }
             return; // otherwise a stray tone with nothing to attach to
         }
+        // An area code that is also a character (04 = 按), then a hyphen: 04-2222-3333.
+        if self.opts.numbers && self.pending == "-" && c.is_ascii_digit() {
+            let alone = |i: usize| i == 0 || !matches!(self.items[i - 1], Item::Syl(_) | Item::Sym(_));
+            if let Some(i) = self.cursor.checked_sub(1).filter(|&i| alone(i) && !self.pins.iter().any(|p| p.start <= i && i < p.end)) {
+                if let Item::Syl(k) = &self.items[i] {
+                    if matches!(k.as_str(), "03" | "04" | "06") {
+                        self.items[i] = Item::Eng(format!("{k}-{c}"));
+                        self.pending.clear();
+                        self.eng_item = Some(i);
+                        return;
+                    }
+                }
+            }
+        }
         let mut test = self.pending.clone();
         test.push(c);
         let prefix_light_done = self.pending.starts_with('7')
@@ -4478,6 +4527,10 @@ impl Session {
                             return Some(true);
                         }
                     }
+                    if hyphen_number(&t) && t.rfind('-').is_some_and(|p| t.starts_with(|x: char| x.is_ascii_digit()) || number_or_english(eng, &t[..p])) {
+                        self.items[i] = Item::Eng(format!("{t}{c}"));
+                        return Some(true);
+                    }
                     // A student number, room number ... and what follows it.
                     let head = if after.is_some() { 0 } else { code_head(&format!("{t}{c}")) };
                     if head > t.len() {
@@ -4547,7 +4600,7 @@ impl Session {
                         }
                     }
                 }
-                match split {
+                match split.filter(|(_, word, _)| !hyphen_number(word)) {
                     Some((at, word, keys)) => {
                         // at == 0: the whole word was the syllable
                         self.eng_to_chinese(i, &word[..at], vec![keys], format!("{word}{c}"));
@@ -4581,8 +4634,7 @@ impl Session {
                 if (self.opts.toneless || !self.opts.mixed_english)
                     && !shift
                     && c != ' '
-                    && c != '.'
-                    && c != ','
+                    && !matches!(c, '.' | ',' | '-')
                     && !c.is_ascii_digit()
                     && dachen_key(c).is_some()
                     && matches!(self.items.get(i), Some(Item::Eng(t)) if is_number_word(t))
@@ -4590,16 +4642,17 @@ impl Session {
                     self.eng_item = None;
                     return None;
                 }
-                // The same after a number and a symbol (100+正): digits typed since the symbol go
+                // The same after a number and a symbol or hyphen (100+正, 0912-345-678你): digits typed since the symbol go
                 // along when they start the syllable (100+5 + `/` = ㄓㄥ).
                 if (self.opts.toneless || !self.opts.mixed_english)
                     && !shift
-                    && !matches!(c, ' ' | '.' | ',')
+                    && !matches!(c, ' ' | '.' | ',' | '-')
                     && !c.is_ascii_digit()
                     && dachen_key(c).is_some()
                 {
                     if let Some(Item::Eng(t)) = self.items.get(i).filter(|it| matches!(it, Item::Eng(t) if t.starts_with(|x: char| x.is_ascii_digit()))).cloned() {
-                        if let Some(at) = after_number_symbol(&t).filter(|&at| t[at..].is_empty() || is_digits(&t[at..])) {
+                        let at = if hyphen_number(&t) { t.rfind('-').map(|p| p + 1) } else { after_number_symbol(&t) };
+                        if let Some(at) = at.filter(|&at| t[at..].is_empty() || is_digits(&t[at..])) {
                             let digits = &t[at..];
                             let joins = !digits.contains(|x| is_terminator(x) || x == '7')
                                 && parse_stream(&keys_to_bopomofo(&format!("{digits}{c}")), 0).len() == 1;
@@ -4630,7 +4683,10 @@ impl Session {
                             return Some(true);
                         }
                         let head = if after.is_some() { 0 } else { code_head(&t) };
-                        if head > 0 {
+                        let bare = t.strip_suffix(|x: char| x.is_ascii_lowercase()).unwrap_or(&t);
+                        if hyphen_number(bare) && !bare.ends_with('-') {
+                            // 0912-345-678, 100-50g: as typed
+                        } else if head > 0 {
                             if let Some((at, parts)) = chinese_after_code(eng, &t, head, ' ') {
                                 self.eng_to_chinese(i, &t[..at], parts, format!("{t} "));
                                 return Some(true);

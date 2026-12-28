@@ -53,6 +53,7 @@ void SettingsUI::ReleaseFormats() {
   SafeRelease(appFmt_);
   SafeRelease(bodyFmt_);
   SafeRelease(smallFmt_);
+  SafeRelease(descFmt_);
   SafeRelease(headerFmt_);
   SafeRelease(iconFmt_);
   SafeRelease(iconSmallFmt_);
@@ -100,6 +101,11 @@ bool SettingsUI::CreateFormats() {
          make(kFont, kHeaderSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, L, &headerFmt_) &&
          make(iconFont_.c_str(), kIconSize, DWRITE_FONT_WEIGHT_NORMAL, C, &iconFmt_) &&
          make(iconFont_.c_str(), 12, DWRITE_FONT_WEIGHT_NORMAL, C, &iconSmallFmt_) &&
+         make(kFont, kSmallSize, DWRITE_FONT_WEIGHT_NORMAL, L, &descFmt_) &&
+         SUCCEEDED(descFmt_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)) &&
+         SUCCEEDED(descFmt_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)) &&
+         SUCCEEDED(descFmt_->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, std::round(kSmallSize * ts_ * 1.5f),
+                                            kSmallSize * ts_ * 1.17f)) &&
          make(kFont, kSmallSize + 1, DWRITE_FONT_WEIGHT_NORMAL, L, &wrapFmt_) &&
          SUCCEEDED(wrapFmt_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)) &&
          SUCCEEDED(wrapFmt_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)) &&
@@ -861,11 +867,13 @@ void SettingsUI::Layout() {
   navItemH_ = std::round(std::max(40.0f, body * 2.6f));
   navTop_ = std::round(kAppSize * ts_ * 1.6f + 44);
   const float lineBody = std::round(body * 1.55f), lineSmall = std::round(smallSz * 1.5f);
-  itemsTop_ = std::round(20 + kTitleSize * ts_ * 1.6f + (pages_[page_].subtitle.empty() ? 0 : lineSmall + 4) + 18);
   const float cardPlain = std::max(52.0f, lineBody + 28), cardDesc = std::max(68.0f, lineBody + lineSmall + 26);
   const float controlH = std::max(32.0f, std::round(body * 2.1f));
 
   const float x0 = navW_ + kMarginL, x1 = std::max(x0 + 360, w_ - kMarginR);
+  const std::wstring& subtitle = pages_[page_].subtitle;
+  subtitleH_ = subtitle.empty() ? 0 : std::max(lineSmall, MeasureWrapped(subtitle, descFmt_, x1 - x0 - 1));
+  itemsTop_ = std::round(20 + kTitleSize * ts_ * 1.6f + (subtitle.empty() ? 0 : subtitleH_ + 4) + 18);
   float y = itemsTop_;
   auto& items = pages_[page_].items;
   for (size_t i = 0; i < items.size(); ++i) {
@@ -941,6 +949,20 @@ void SettingsUI::Layout() {
       default:
         it.control = {};
     }
+    // The text ends before the control and the label left of it: 開啟／關閉 of a switch, a slider's value.
+    it.textRight = (it.control.right > 0 && it.kind != Kind::Form ? it.control.left : x1) - 16;
+    if (it.kind == Kind::Toggle) it.textRight -= Measure(L"開啟", bodyFmt_) + 16;
+    if (it.kind == Kind::Slider && it.get) it.textRight -= Measure(std::to_wstring(it.max) + it.unit, bodyFmt_) + 18;
+    if (it.kind == Kind::Swatches) it.textRight -= Measure(L"和候選字視窗相同", smallFmt_) + 16;
+    // A description that does not fit in one line wraps: the card grows, its control stays centred
+    // (a form's second row moves down).
+    it.descH = lineSmall;
+    if (Grouped(it) && it.kind != Kind::Info && !it.desc.empty()) {
+      it.descH = std::max(lineSmall, MeasureWrapped(it.desc, descFmt_, it.textRight - (x0 + 20)));
+      const float extra = it.descH - lineSmall, shift = it.kind == Kind::Form ? extra : std::round(extra / 2);
+      it.card.bottom += extra;
+      for (Rect* r : {&it.control, &it.edit1, &it.edit2}) r->top += shift, r->bottom += shift;
+    }
     y = it.card.bottom + kCardGap;
   }
 }
@@ -991,7 +1013,7 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
   const std::vector<int> focus = Focusables();
   const int focused = keyboardFocus_ && focus_ >= 0 && focus_ < static_cast<int>(focus.size()) ? focus[focus_] : -1000;
   const float body = kBodySize * ts_;
-  const float lineBody = std::round(body * 1.55f), lineSmall = std::round(kSmallSize * ts_ * 1.5f);
+  const float lineBody = std::round(body * 1.55f);
 
   // ---- navigation pane
   const float logo = std::round(24 * std::min(ts_, 1.5f));
@@ -1032,7 +1054,7 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
   const float titleH = std::round(kTitleSize * ts_ * 1.6f);
   text(pages_[page_].name, titleFmt_, {x0, 20, w_ - kMarginR, 20 + titleH}, p.text);
   if (!pages_[page_].subtitle.empty())
-    text(pages_[page_].subtitle, smallFmt_, {x0 + 1, 20 + titleH, w_ - kMarginR, 20 + titleH + lineSmall}, p.sub);
+    text(pages_[page_].subtitle, descFmt_, {x0 + 1, 20 + titleH, std::max(x0 + 360, w_ - kMarginR), 20 + titleH + subtitleH_}, p.sub);
   const auto& items = pages_[page_].items;
   // Groups of cards: one rounded panel, a thin line between the cards.
   for (size_t i = 0; i < items.size(); ++i) {
@@ -1065,11 +1087,7 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
     if (clickableCard && static_cast<int>(i) == hoverItem_)
       round({c.left + 3, c.top + 3, c.right - 3, c.bottom - 3}, kRadius - 2, p.hover, p.hoverAlpha);
     const float tx = c.left + 20;
-    float tr = (it.control.right > 0 && it.kind != Kind::Form ? it.control.left : c.right) - 16;
-    // Clear of the label left of the control: 開啟／關閉 of a switch, a slider's value.
-    if (it.kind == Kind::Toggle) tr -= Measure(L"開啟", bodyFmt_) + 16;
-    if (it.kind == Kind::Slider && it.get) tr -= Measure(std::to_wstring(it.max) + it.unit, bodyFmt_) + 18;
-    if (it.kind == Kind::Swatches) tr -= Measure(L"和候選字視窗相同", smallFmt_) + 16;
+    const float tr = it.textRight;
     if (it.kind == Kind::Preview) {
       text(L"預覽", headerFmt_, {tx, c.top + 10, c.right - 20, c.top + 10 + lineBody}, p.text);
       const float sw = previewW_, sh = previewH_;
@@ -1133,9 +1151,9 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
     if (it.desc.empty()) {
       text(it.title, bodyFmt_, {tx, c.top, tr, c.bottom}, p.text);
     } else {
-      const float top = it.kind == Kind::Form ? c.top + 12 : (c.top + c.bottom - lineBody - lineSmall) / 2;
+      const float top = it.kind == Kind::Form ? c.top + 12 : (c.top + c.bottom - lineBody - it.descH) / 2;
       text(it.title, bodyFmt_, {tx, top, tr, top + lineBody}, p.text);
-      text(it.desc, smallFmt_, {tx, top + lineBody, tr, top + lineBody + lineSmall}, p.sub);
+      text(it.desc, descFmt_, {tx, top + lineBody, tr, top + lineBody + it.descH}, p.sub);
     }
     const Rect& k = it.control;
     const bool hot = static_cast<int>(i) == hoverItem_;
