@@ -48,7 +48,7 @@ for more details.
 4. 中研院資訊科學研究所詞庫小組 CKIP Lab `ckiplab/gpt2-base-chinese`
    - 來源：https://github.com/ckiplab/ckip-transformers
      https://huggingface.co/ckiplab/gpt2-base-chinese
-   - 用途：ZLM1（10.12 MB int8）階段一知識蒸餾之教師模型
+   - 用途：ZLM1（29.7 MB int8）階段一知識蒸餾之教師模型
    - 授權條款：GNU General Public License v3.0 (GPL-3.0)
    - 說明：本專案整體採 GPL-3.0-only 授權釋出（全文見 LICENSE / LICENSE.txt）。
 

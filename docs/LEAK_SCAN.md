@@ -235,7 +235,7 @@
 
 選模型用的驗證集也有命中（`shards/val` 110 句、`val_clauses.txt` 62 句，都 > 1%）。
 
-**結論：依 LAPTOP_TASKS.md 第 2 步的規則，需要重訓**（第 3 步：`shards-v2` → `student-base-v2` → MRT `joint-v3`），目前的論壇集分數（PTT 2.67 / 八卦 2.94 / Dcard 1.57、免聲調 3.74 / 4.94）應視為偏樂觀。`data/regress/*.tsv` 的命中多為 4–6 字常見口語，影響小。
+**結論：依事先訂的門檻（論壇完整測試句命中 ≥ 1% 或驗證集有明顯命中），需要重訓**（第 3 步：`shards-v2` → `student-base-v2` → MRT `joint-v3`），目前的論壇集分數（PTT 2.67 / 八卦 2.94 / Dcard 1.57、免聲調 3.74 / 4.94）應視為偏樂觀。`data/regress/*.tsv` 的命中多為 4–6 字常見口語，影響小。
 
 ## 重訓結果（筆電，2026-11-29，無洩漏新基準）
 
@@ -247,9 +247,9 @@
 | `export_shards_text.py --max-train 600000 --max-val 30000` | `data/distill/mrt-v2/*_clauses.txt` | train 3 句命中常見短語（我不知道、這幾年來、問題很多），已剔除 → 599,997 句；val 0 |
 | `mrt_dump --nbest 8`（train 150k 組 / easy 0.25；val 6k 組 / easy 1.0；有聲調與 `--toneless` 各一次） | `mrt-v2/mrt_{train,val}{,_toneless}.tsv` | — |
 | `train_distill.py --preset base --steps 15000`（README 第三節） | `runs/student-base-v2`：val_ce **4.3467**（舊版 4.3428，舊 val 有洩漏，不可直接比） | — |
-| `train_mrt.py`（LAPTOP_TASKS 3.4 預設值，3 epochs、14,061 步，約 2 小時） | `runs/student-mrt-joint-v3`：最佳在第 2,400 步，val toned 1.15 / toneless 1.92 / joint 1.53（初始 1.24 / 2.13） | — |
+| `train_mrt.py`（`--kl-anchor 0.05 --ce-weight 0.02 --batch-groups 8 --grad-accum 8 --lr 1.5e-4`，3 epochs、14,061 步，約 2 小時） | `runs/student-mrt-joint-v3`：最佳在第 2,400 步，val toned 1.15 / toneless 1.92 / joint 1.53（初始 1.24 / 2.13） | — |
 
-joint-v2 原始指令沒有記錄（run 資料夾無 log、shell 歷史也沒有），所以照 LAPTOP_TASKS 的預設值。`mrt_dump` 組數與舊 `mrt/` 相同。
+joint-v2 原始指令沒有記錄（run 資料夾無 log、shell 歷史也沒有），所以用上表的參數。`mrt_dump` 組數與舊 `mrt/` 相同。
 
 評測模型：筆電沒有 `build\model-0.15.1`，改用安裝版 `C:\Program Files\Zhuin\0.21.1\model\model.bin`（398 MB）。先用它和安裝版 `rerank.zlm`（SHA-256 與 joint-v2 `best.zlm` 相同）重跑舊基準，完全重現 2.67 / 2.94 / 1.57、3.74 / 4.94，確認是同一個 n-gram。
 

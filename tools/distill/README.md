@@ -1,14 +1,17 @@
 # 小型字級神經網路蒸餾實驗（RTX 3050 Ti 4 GB VRAM 版）
 
-目標：以 `ckiplab/gpt2-base-chinese`（102M、473 MB fp32）為老師，蒸餾出 **~10M 參數、~10 MB int8（`.zlm`）** 的字級 Causal Transformer，為後續純 Rust `mmap` 推論引擎做準備。
+目標：以 `ckiplab/gpt2-base-chinese`（102M、473 MB fp32）為老師，蒸餾出 **~10M 參數、~10 MB int8（`.zlm`）** 的字級 Causal Transformer，供純 Rust `mmap` 推論引擎使用。
+
+> 現行的 `joint-s30` 用 `--preset s30`、30,000 步，資料為 `shards-v3`、`mrt-v3`（含前文與短句），見 [LEAK_SCAN.md](../../docs/LEAK_SCAN.md) 與 [BASELINE.md](../../docs/BASELINE.md)。下列步驟是當初 10 MB `base` 的指令，流程相同。
 
 ## 規格與資源預算（RTX 3050 Ti 4 GB）
 
 | Preset | 層數 / 維度 / 頭數 / FFN | 參數量 | `.zlm` int8 大小 | 訓練尖峰 VRAM（online GPT2 FP16） |
 |---|---|---|---|---|
 | `tiny` | 4L / d=256 / 4H / ff=704 | ~5.1M | ~5.2 MB | ~1.0 GB |
-| **`base`（建議）** | **6L / d=320 / 5H / ff=896** | **~10.0M** | **~10.1 MB** | **~1.3 GB** |
+| `base`（0.15–0.21.8） | 6L / d=320 / 5H / ff=896 | ~10.0M | ~10.1 MB | ~1.3 GB |
 | `medium` | 6L / d=384 / 6H / ff=1024 | ~13.5M | ~13.6 MB | ~1.6 GB |
+| **`s30`（現行，0.22.0 起）** | **8L / d=512 / 8H / ff=1408** | **~29.5M** | **29.7 MB** | 未記錄（在桌機 RX 6600 8 GB 訓練） |
 
 - 詞表從 BERT 的 21,128 精簡為 **7,424**（完整涵蓋 CKIP GPT2 全部 7,322 個繁中單字＋常用標點＋保留特殊符號，論壇測試集字覆蓋率 99.93%–99.97%），且每個字與老師模型 **1:1 對齊**。
 - 採用 **分塊 KL Loss（每次 512 token）＋FP16 老師推論＋梯度累積**，確保 4 GB VRAM 絕不 OOM。

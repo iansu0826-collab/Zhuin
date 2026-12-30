@@ -1,6 +1,6 @@
 # Zhuin `v0.21.1` 迴歸驗證報告（Regression Verification Report）
 
-> 依 [REGRESSION_VERIFICATION_PLAN.md](REGRESSION_VERIFICATION_PLAN.md) 執行，2026-11-28，本機桌機（16 執行緒、32 GB RAM、Windows 11、Rust 1.100.0、Python 3.14.3、Node 26）。
+> **歷史紀錄，只適用 0.21.1–0.21.2。** 驗證計畫已移除（見 git 記錄）。執行於 2026-11-28，本機桌機（16 執行緒、32 GB RAM、Windows 11、Rust 1.100.0、Python 3.14.3、Node 26）。
 > 模型：`build/model-0.15.1/model.bin`（398 MB）＋ `rerank/rerank.zlm`（與 `runs/student-mrt-joint-v2/best.zlm` SHA-256 相同：`958d5d23…b858`）。
 > **結果：本報告的修正已隨 `0.21.2` 發佈**（見 [RELEASE_NOTES.md](RELEASE_NOTES.md)）。本報告的論壇分數都是以 `joint-v2` 量測；P1-1 導致重訓後，0.21.2 改用無洩漏的 `joint-v3`，新基準見 [BASELINE.md](BASELINE.md) 0.21.2 節。
 > 範圍：工作區**未提交**之變更（前次對話已補的測試／腳本，加上本次的修正，見〈本次修改的檔案〉）。
@@ -214,7 +214,7 @@
 | `crates/zhuin-core/src/engine.rs`、`tests/toneless.rs` | P3-3 修正：免聲調相鄰鍵容錯（`TONELESS_TYPO_PENALTY`）＋測試 `toneless_adjacent_key_typo_is_corrected` |
 | `shell/installer/engine-check.ps1` | P3-1 修正：先組字再檢查 rerank 開／關 |
 | `shell/installer/resource-check.ps1` | P3-2 修正：由正確讀音產生的鍵序＋結果比對 |
-| `tools/distill/scan_leaks.py`、`docs/LAPTOP_TASKS.md` | P1-1 後續：筆電用的洩漏掃描工具與交接文件 |
+| `tools/distill/scan_leaks.py` | P1-1 後續：洩漏掃描工具 |
 | `crates/zhuin-core/examples/zlm_score.rs`、`tools/distill/check_zlm_parity.py` | Python NumPy 與 Rust `ZLM1` 分數對齊檢查 |
 | `docs/REGRESSION_REPORT.md` | 本報告 |
 
@@ -241,4 +241,4 @@ target\release\zhuin.exe eval-mixed --model build/model-0.15.1 --test data/regre
 4. 觸控鍵盤：單一實例、`Ctrl+Alt+K`、長按連發放開後不卡鍵、不搶焦點。
 5. `/tour` 練習框試打後 `%APPDATA%\Zhuin` 學習檔不變；`/xray` 開啟並連續操作後 GDI Handles 不增長（含 P2-2 修正的實機確認）。
 6. ~~Python 與 Rust `ZLM1` 分數對齊~~：已在桌機完成。NumPy 參考推論不需要 PyTorch；精確路徑（`ZHUIN_ZLM_FAST_INT8=0`）204 句最大差 **1.8e-5 nats**。預設的快速 `i8×i8` 路徑每句最多差約 0.6 nats，這是設計上的近似，準確率不變（PTT 2.67 vs 2.66）。
-7. 用修正後的 P1-1 過濾器重新掃描筆電上的 `data/distill/shards`：步驟見 [LAPTOP_TASKS.md](LAPTOP_TASKS.md)（**唯一需要筆電的項目**）。
+7. ~~用修正後的 P1-1 過濾器重新掃描 `data/distill/shards`~~：已完成並重訓，見 [LEAK_SCAN.md](LEAK_SCAN.md)。

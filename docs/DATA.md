@@ -158,6 +158,10 @@ target/release/zhuin train --lexicon data/build/lexicon_v10.tsv --corpus data/bu
 
 ## 神經網路選字模型（`model/rerank/`）
 
+現行模型是 `ZLM1`：`rerank.zlm`（29.7 MB int8，`joint-s30`）＋ `vocab.tsv`，放在 `<model資料夾>/rerank/`，打包腳本會一併放入安裝檔。訓練流程見 [tools/distill/README.md](../tools/distill/README.md)，訓練資料與洩漏掃描見 [LEAK_SCAN.md](LEAK_SCAN.md)。評測：`zhuin eval --rerank <資料夾>`，不需要額外的 cargo feature。
+
+### 舊版 ONNX 後備（0.13–0.14.1）
+
 ```bash
 # 需要 torch、transformers、onnx（PyTorch 匯出，不需要 onnxruntime）
 python tools/export_gpt2_onnx.py build/model-<版本>/rerank          # rerank.onnx（fp32，473 MB）＋ rerank_vocab.txt

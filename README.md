@@ -1,6 +1,6 @@
 # Zhuin（注音）
 
-以「輸入準確性、最少選字次數」為目標的 Windows 注音輸入法：用大千鍵盤連續打一整句（亦支援免打聲調模式與中英混打），Zhuin 依整句自動選字（三連語言模型，約 3.9 萬個單字、22 萬個詞條，再由蒸餾的 10 MB 精簡神經網路語言模型結合最多 64 字前文檢查整句），打錯的字可以逐詞修改，也能接著游標前的文字選字、把已送出的字叫回來重選。
+以「輸入準確性、最少選字次數」為目標的 Windows 注音輸入法：用大千鍵盤連續打一整句（亦支援免打聲調模式與中英混打），Zhuin 依整句自動選字（三連語言模型，約 3.9 萬個單字、22 萬個詞條，再由蒸餾的 30 MB 精簡神經網路語言模型結合最多 64 字前文檢查整句），打錯的字可以逐詞修改，也能接著游標前的文字選字、把已送出的字叫回來重選。
 
 - 支援 64 位元的 Windows 10／11；64 與 32 位元程式都能用，也支援開始搜尋、Windows 設定與市集 App。
 - 沒有你同意就不連網：輸入法與設定程式本身不連到網路，學習紀錄只存在自己的電腦（`%APPDATA%\Zhuin`）。只有獨立的更新程式會連到 GitHub，而且要你選了自動更新或按「立即檢查」才會（預設關閉，見[更新與解除安裝](#更新與解除安裝)）。
@@ -12,7 +12,7 @@
 
 ## 安裝
 
-1. 到 [Releases](https://github.com/iansu0826-collab/Zhuin/releases/latest) 下載最新的 `Zhuin-<版本>.msi`（單一檔案，含三連語言模型與精簡神經網路選字模型，約 185 MB）。
+1. 到 [Releases](https://github.com/iansu0826-collab/Zhuin/releases/latest) 下載最新的 `Zhuin-<版本>.msi`（單一檔案，含三連語言模型與精簡神經網路選字模型，約 203 MB）。
 2. 雙擊安裝，依畫面說明按「下一步」→「安裝」（需要系統管理員權限，約 450 MB 磁碟空間）。**不需要關閉其他程式，也不需要重新開機。**
 3. 安裝成功或失敗都會顯示結果：
    - **成功**：第一次安裝時「開啟『快速上手』互動導覽與初始設定」預設勾選，按「完成」會跳出互動上手導覽視窗，帶領實際體驗各項功能並初步調整開關（過程隨時可略過，直接正常使用；升級安裝時預設不勾選）。
@@ -114,7 +114,7 @@
 - **免打聲調輸入**（0.19 起，預設關閉，設定「智慧輸入」與上手導覽第 2 步）：連續打大千注音不必按聲調鍵（例如 `rupwu0wu0fucpcl` 直接出「今天天氣很好」），引擎以**符號級音節格圖**結合三連語言模型與 `ZLM1` 神經網路（Top-8 重排＋64 字前文）聯合決定音節切分與選字，能自動解開「是我們／說們」「意料之外／拽」「十萬人／栓人」「電子菸」「第二輛」等無聲調黏連歧義。
   - **隨時可補按聲調或空白限縮**：游標前有未鎖定注音時，按 `3`/`4`/`6`/`7`（含前置輕聲）或空白（一聲）會鎖定該音節聲調並強制斷音；沒有未鎖定注音或再按一次空白則輸入空白；按 ↓ 打開候選清單，清單中亦列出跨音節切分詞彙（如「說」`gji` 可直接改選「是」變成「是我」）。
   - **與純小寫自動中英混打互不相容**：開啟「免打聲調輸入」後，純小寫不再自動判為英文（避免誤判 `coal`＝黑貓、`rug`＝即使），僅保留 `Shift＋字母` 大寫開頭（例如 `MacBook`、`Hello`）直接中英混打，其餘英文單按 `Shift` 切換。
-  - **實測（完全去除聲調與音節空白，0.22.0 `joint-s30`）**：Dcard 字準確率 **94.21%**（3.61 次/百字）、PTT 字準確率 **92.89%**（4.61 次/百字）。
+  - **實測（完全去除聲調與音節空白，0.23.9 `joint-s30`）**：Dcard 字準確率 **94.73%**（3.39 次/百字）、PTT 字準確率 **93.32%**（4.33 次/百字）。
   - **逐鍵延遲**（0.21.2 起沿用上一鍵的整句搜尋結果，只重算有變動的尾段，結果完全不變）：一般句子每鍵中位數約 1.5 ms、p99 約 6 ms；同時開啟神經網路選字、模糊音與相鄰鍵容錯時 p99 約 29 ms，沒有任何一鍵超過 50 ms（0.21.1 最慢 117 ms；一次打很長不送出時最慢由 430 ms 降到 76 ms）。
 - **模糊音**（預設關閉）：設定「智慧輸入」可分別開啟 ㄣ／ㄥ、ㄓ／ㄗ、ㄔ／ㄘ、ㄕ／ㄙ，打其中一個音也找得到另一個音的字詞（開啟 ㄣ／ㄥ 後打 ㄒㄧㄥ ㄨㄣˊ 也能選到「新聞」），讀音完全相符的仍排前面。
 - **打錯字**：
@@ -336,8 +336,8 @@
 - 簡體輸出是逐字轉換（台灣→台湾、軟體→软体），不會換成大陸用詞（软件）。
 - 「台／臺」只能整體切換：預設一律出「台」（台灣、台北、舞台），關閉設定「智慧輸入」>「用『台』不用『臺』」則照辭典出「臺」，不能依詞分別指定。
 - 32 位元程式若位址空間零碎（最大連續可用空間小於約 400 MB），無法載入模型，Zhuin 在該程式中變成普通鍵盤；64 位元程式沒有這個問題。
-- 每個用過輸入法的程式約有 23–29 MB 的私有記憶體（詞庫索引＋神經網路工作緩衝區）；三連語言模型與 `ZLM1` 神經網路權重皆以 `mmap` 由各程式共用（0.15 起移除舊版 500 MB GPT2／ONNX Runtime 依賴）。
-- 神經網路選字在逐音節打字時會沿用前綴 KV cache，每鍵延遲中位數約 4 ms（64 位元）／7 ms（32 位元）；整句冷計算約 10 ms，極慢的電腦若有感可在設定「智慧輸入」關閉。
+- 每個用過輸入法的程式約有 33–38 MB 的私有記憶體（詞庫索引＋神經網路工作緩衝區；免打聲調時約 44–49 MB）；三連語言模型與 `ZLM1` 神經網路權重皆以 `mmap` 由各程式共用（0.15 起移除舊版 500 MB GPT2／ONNX Runtime 依賴）。
+- 神經網路選字在逐音節打字時會沿用前綴 KV cache，每鍵延遲中位數約 4 ms（64 位元）／7 ms（32 位元）；95% 的按鍵在約 11 ms（64 位元）／18 ms（32 位元）內完成，極慢的電腦若有感可在設定「智慧輸入」關閉。
 - MSI 沒有數位簽章，SmartScreen／部分防毒可能警告；安裝畫面沒有獨立的授權同意步驟與安裝路徑選擇（GPL-3.0 授權與第三方元件／資料聲明已附於歡迎頁、設定「關於」頁面與安裝目錄 `licenses\`，含 `LICENSE.txt` 與 `THIRD_PARTY_NOTICES.txt`）。
 - 候選字視窗的半透明材質只在 Windows 11；Windows 10 與高對比模式使用不透明背景。無法使用 Direct2D 的環境（例如部分虛擬機的工作列搜尋框）改用較簡單的不透明清單，沒有動畫與放大字形。
 - 自訂浮動觸控鍵盤未經過數位簽章與 `uiAccess`，受 Windows UIPI 權限隔離限制，無法透過虛擬鍵盤將按鍵送入「以系統管理員身分執行」的高權限視窗；此外自動彈出目前依 TSF 輸入焦點切換觸發，尚未依滑鼠或觸控點擊來源自動區分。
@@ -366,7 +366,7 @@
 - `crates/zhuin-cli`：`zhuin` 命令列工具（訓練、剪枝 `prune`、評測、轉換）
 - `shell/`：Windows TSF 外殼、設定程式、自訂浮動觸控鍵盤（`zhuin_keyboard.exe`）、MSI 安裝程式與 CI 測試腳本，見 [shell/README.md](shell/README.md)
 - `tools/`：資料前處理與神經網路蒸餾腳本（Python，見 `tools/distill/`）
-- `docs/DATA.md`：資料來源、授權與模型建置流程；`docs/BASELINE.md`：各版模型的評測；`docs/DISTILL_REPORT.md`：0.15 蒸餾小模型與 `ZLM1` 引擎實驗報告；`docs/RESOURCES.md`：記憶體、延遲、32 位元位址空間與安全性驗證
+- `docs/DATA.md`：資料來源、授權與模型建置流程；`docs/BASELINE.md`：各版模型的評測；`docs/DISTILL_REPORT.md`：0.15 蒸餾小模型與 `ZLM1` 引擎實驗報告（歷史紀錄）；`docs/RESOURCES.md`：記憶體、延遲、32 位元位址空間與安全性驗證
 
 ### 命令列工具
 
@@ -390,7 +390,7 @@ target/release/zhuin candidates --model model --keys "su3cl3"
 
 ### 測試
 
-- `cargo test --workspace --release`：**216 項測試**（含引擎核心、工作階段情境、忘切英文救回、免聲調整合測試、安全／邏輯／快取回歸測試、輕聲與自訂詞、C 介面含無效參數與隨機輸入壓力測試 `crates/zhuin-core/tests/fuzz.rs`；設 `ZHUIN_MODEL=<模型資料夾>` 可用真實模型）。
+- `cargo test --workspace --release`：**223 項測試**（含引擎核心、工作階段情境、忘切英文救回、免聲調整合測試、安全／邏輯／快取回歸測試、輕聲與自訂詞、C 介面含無效參數與隨機輸入壓力測試 `crates/zhuin-core/tests/fuzz.rs`；設 `ZHUIN_MODEL=<模型資料夾>` 可用真實模型）。
 - GitHub Actions `windows-shell`（每次推送）：編譯 x64／x86、建 MSI、實際安裝→在檔案使用中升級→驗證→解除安裝；以完整畫面執行安裝程式並截圖每一頁（發佈到 `windows-build` 分支）；在記事本與 WPF 文字方塊用真實按鍵打字並讀回結果（含重新轉換與取消）；用真實模型量測 64／32 位元的記憶體、延遲與位址空間。
 
 ### 發佈
@@ -402,12 +402,12 @@ target/release/zhuin candidates --model model --keys "su3cl3"
 | 項目 | 結果 |
 |---|---|
 | 語言模型 | 詞級三連模型、內插式 Kneser–Ney、jieba 斷詞；維基全量＋維基新聞＋CC-100 繁體網頁語料 |
-| 準確度（交付模型 v13＋無洩漏聯合 MRT `ZLM1` `joint-s30`＋188 精選詞庫，每百字選字次數） | 純三連模型：口語 3.15、維基 3.41、PTT 3.16、八卦板 3.77、Dcard 1.90；加上 30 MB 聯合 MRT `ZLM1` 重排（0.22.0 起為 8 層、512 維的 `joint-s30`）：PTT **2.47**（81.30%）、八卦板 **2.86**（80.60%）、Dcard **1.53**（86.45%）；已有前半句時選後半句：PTT **2.06**、八卦板 **1.94**、Dcard **1.36**；免打聲調無空白符號流：Dcard **3.61**（94.21% 字準確率）、PTT **4.61**（92.89% 字準確率）；中英混打 G1（326 筆）：**99.69%**（見 [docs/BASELINE.md](docs/BASELINE.md)；0.15–0.21.1 的 `ZLM1` 訓練資料含部分測試句，舊分數偏樂觀，見 [docs/LEAK_SCAN.md](docs/LEAK_SCAN.md)） |
+| 準確度（交付模型 v13＋無洩漏聯合 MRT `ZLM1` `joint-s30`＋188 精選詞庫，每百字選字次數） | 純三連模型：口語 3.15、維基 3.41、PTT 3.16、八卦板 3.77、Dcard 1.90；加上 30 MB 聯合 MRT `ZLM1` 重排（0.22.0 起為 8 層、512 維的 `joint-s30`）：PTT **2.34**（81.75%）、八卦板 **2.71**（81.35%）、Dcard **1.43**（87.25%）；已有前半句時選後半句：PTT **1.90**、八卦板 **1.78**、Dcard **1.39**；免打聲調無空白符號流：Dcard **3.39**（94.73% 字準確率）、PTT **4.33**（93.32% 字準確率）；中英混打（385 筆）：**99.74%**（見 [docs/BASELINE.md](docs/BASELINE.md)；0.15–0.21.1 的 `ZLM1` 訓練資料含部分測試句，舊分數偏樂觀，見 [docs/LEAK_SCAN.md](docs/LEAK_SCAN.md)） |
 | 詞庫 | 教育部重編國語辭典＋jieba 常用詞＋語料新詞發掘（3,913 個）＋台灣常用詞（約 2,100 個）＋188 個精選台灣專有名詞與網路詞＋罕用字（共 38,846 個單字）＋補充臺灣常用讀音（[extra_readings.tsv](crates/zhuin-core/data/extra_readings.tsv)，如「妮」ㄋㄧ）＋46,763 詞英文詞頻表 |
 | 模型檔 | 可 mmap 的緊湊格式：`model.bin` 398 MB（載入約 0.25 秒）＋ `rerank.zlm` 29.7 MB int8（載入約 10 ms）；MSI 總大小約 203 MB |
-| 記憶體與延遲 | 開啟神經網路選字後每個程式私有記憶體約 64 位元 31.6 MB、32 位元 28.6 MB（0.22.0 起選字模型較大，各多約 3 MB）；每鍵延遲（64 字前文）中位數 4.4 ms／p95 13.5 ms（64 位元）、6.7 ms／20.2 ms（32 位元）；免打聲調一般句子 p99 約 6 ms（全部功能開啟 18 ms，最慢 32 ms） |
+| 記憶體與延遲 | 開啟神經網路選字時，打字後每個程式私有記憶體約 64 位元 38 MB、32 位元 33 MB（免打聲調時 49／44 MB）；每鍵延遲（64 字前文）中位數 4.2 ms／p95 11.1 ms（64 位元）、6.6 ms／17.5 ms（32 位元，0.22.2 量測）；免打聲調 4.6 ms／10.3 ms，最慢 24 ms（64 位元） |
 | 待做 | 其他鍵盤配置、數位簽章 |
 
 著作權與授權：Copyright © 2026 Zhuin Contributors。Zhuin 以 [GNU GPL-3.0-only](LICENSE) 釋出（不提供任何擔保；0.13 起改採 GPL-3.0，0.15 起 `ZLM1` 神經網路模型由 GPL-3.0 的 CKIP GPT2 蒸餾並經零外部 LLM 聯合 MRT 微調而來）。完整第三方元件（含所有 Rust 相依套件）與資料授權聲明見 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
 
-資料來源與授權：詞庫與合法音節表來自中華民國教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW，經 g0v/moedict-data）；語料為中文維基百科與維基新聞（CC BY-SA 4.0）、CC-100（Common Crawl）與繁中論壇語料（Apache-2.0 / MIT，詳見 [docs/DISTILL_REPORT.md](docs/DISTILL_REPORT.md)）；簡繁轉換表來自 OpenCC（Apache-2.0，全文見 [t2s/LICENSE.txt](crates/zhuin-core/data/t2s/LICENSE.txt)）；Emoji 關鍵字與罕用字讀音來自 Unicode CLDR 與 Unicode Unihan（Unicode License v3，輔以 `pypinyin` MIT）；內嵌英文詞頻表與字符 trigram 模型衍生自 Hermit Dave / FrequencyWords（OpenSubtitles 2018，CC BY-SA 4.0，見 [english_LICENSE.txt](crates/zhuin-core/data/english_LICENSE.txt)）加上精選科技與台灣常用詞。三連語言模型與神經網路模型檔只包含統計參數與權重，不含原文。神經網路選字模型（`rerank.zlm`，10.12 MB int8）以中研院資訊所 [CKIP Lab](https://github.com/ckiplab/ckip-transformers) 的 `ckiplab/gpt2-base-chinese`（GPL-3.0）為老師蒸餾並經零外部 LLM 聯合判別式同音對比微調（MRT）而成，由純 Rust 引擎原生執行，不再需要 ONNX Runtime 或 VC++ 執行階段。詳見 [docs/DATA.md](docs/DATA.md) 與 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
+資料來源與授權：詞庫與合法音節表來自中華民國教育部《重編國語辭典修訂本》（CC BY-ND 3.0 TW，經 g0v/moedict-data）；語料為中文維基百科與維基新聞（CC BY-SA 4.0）、CC-100（Common Crawl）與繁中論壇語料（Apache-2.0 / MIT，詳見 [docs/DISTILL_REPORT.md](docs/DISTILL_REPORT.md)）；簡繁轉換表來自 OpenCC（Apache-2.0，全文見 [t2s/LICENSE.txt](crates/zhuin-core/data/t2s/LICENSE.txt)）；Emoji 關鍵字與罕用字讀音來自 Unicode CLDR 與 Unicode Unihan（Unicode License v3，輔以 `pypinyin` MIT）；內嵌英文詞頻表與字符 trigram 模型衍生自 Hermit Dave / FrequencyWords（OpenSubtitles 2018，CC BY-SA 4.0，見 [english_LICENSE.txt](crates/zhuin-core/data/english_LICENSE.txt)）加上精選科技與台灣常用詞。三連語言模型與神經網路模型檔只包含統計參數與權重，不含原文。神經網路選字模型（`rerank.zlm`，29.7 MB int8）以中研院資訊所 [CKIP Lab](https://github.com/ckiplab/ckip-transformers) 的 `ckiplab/gpt2-base-chinese`（GPL-3.0）為老師蒸餾並經零外部 LLM 聯合判別式同音對比微調（MRT）而成，由純 Rust 引擎原生執行，不再需要 ONNX Runtime 或 VC++ 執行階段。詳見 [docs/DATA.md](docs/DATA.md) 與 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。

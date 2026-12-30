@@ -1,5 +1,7 @@
 # 小型字級神經網路蒸餾實驗與純 Rust `ZLM1` 推論引擎實作報告
 
+> **歷史紀錄，適用 0.15.0–0.15.1（10 MB 模型）。** 0.22.0 起的模型是 30 MB 的 `joint-s30`，見 [BASELINE.md](BASELINE.md) 與 [LEAK_SCAN.md](LEAK_SCAN.md)。
+
 本文件彙整依據 [`tools/distill/README.md`](../tools/distill/README.md) 執行之第一階段知識蒸餾實驗結果、資料與訓練設定、論壇測試集對標數據，以及純 Rust `mmap` `ZLM1` int8 推論引擎之實作與效能驗收。
 
 ---
