@@ -265,7 +265,7 @@ const ZLM_ALIGN: usize = 64;
 
 /// Default rerank weight for the distilled `ZLM1` student LM (tuned on PTT / Gossip / Dcard:
 /// 0.50–0.60 beats the 473 MB CKIP GPT2-base teacher across all three forum test sets).
-pub const ZLM_DEFAULT_WEIGHT: f64 = 0.55;
+pub const ZLM_DEFAULT_WEIGHT: f64 = 0.60;
 
 #[derive(Clone, Debug)]
 pub struct ZlmConfig {
@@ -353,8 +353,8 @@ struct Scratch {
     bk: Vec<f32>,
     bv: Vec<f32>,
     bh: Vec<f32>,
-    /// Per slot: logits `[slot * vocab]` and log-sum-exp, valid where `blm` is true.
-    blog: Vec<f32>,
+    /// Per slot: log-sum-exp, valid where `blm` is true (individual child logits are computed on
+    /// demand from `bh` + `tok_emb`, avoiding storing `[n_slots * vocab_size]` f32 = ~6.6 MB).
     blse: Vec<f64>,
     blm: Vec<bool>,
     free_slots: Vec<usize>,
@@ -368,7 +368,7 @@ struct Scratch {
     clock: u64,
 }
 
-/// How many candidate-tree nodes are kept for later calls (about 64 KB each with the 30 MB model);
+/// How many candidate-tree nodes are kept for later calls (~34 KB each with the 30 MB model);
 /// a call that needs more keeps its own.
 const ZLM_TREE_NODES: usize = 128;
 
@@ -407,7 +407,6 @@ impl Scratch {
             bk: Vec::new(),
             bv: Vec::new(),
             bh: Vec::new(),
-            blog: Vec::new(),
             blse: Vec::new(),
             blm: Vec::new(),
             free_slots: Vec::new(),
@@ -484,7 +483,7 @@ impl Scratch {
         self.n_slots += 1;
         let (d, ls) = (cfg.d_model, cfg.n_layer * cfg.d_model);
         // Room for 16 more at a time, not twice as many (a slot is large).
-        for (v, size) in [(&mut self.bk, ls), (&mut self.bv, ls), (&mut self.bh, d), (&mut self.blog, cfg.vocab_size)] {
+        for (v, size) in [(&mut self.bk, ls), (&mut self.bv, ls), (&mut self.bh, d)] {
             if v.capacity() < self.n_slots * size {
                 v.reserve_exact(16 * size);
             }
@@ -492,7 +491,6 @@ impl Scratch {
         self.bk.resize(self.n_slots * ls, 0.0);
         self.bv.resize(self.n_slots * ls, 0.0);
         self.bh.resize(self.n_slots * d, 0.0);
-        self.blog.resize(self.n_slots * cfg.vocab_size, 0.0);
         self.blse.push(0.0);
         self.blm.push(false);
         sl
@@ -1271,15 +1269,30 @@ impl ZlmScorer {
                     head.push(u);
                 }
             }
-            if !head.is_empty() {
+            let head_logits = if !head.is_empty() {
                 prof_add!(4, head.len());
-                prof_time!(8, self.lm_head_nodes(&head, &slot, s));
-            }
-            for &u in head.iter().chain(&ready) {
+                prof_time!(8, self.lm_head_nodes(&head, &slot, s))
+            } else {
+                Vec::new()
+            };
+            for (i, &u) in head.iter().enumerate() {
                 let sl = slot[u];
-                let (logits, lse) = (&s.blog[sl * vs..(sl + 1) * vs], s.blse[sl]);
+                let (logits, lse) = (&head_logits[i * vs..(i + 1) * vs], s.blse[sl]);
                 for &c in &children[u] {
                     let lp = (logits[tok[c] as usize] as f64 - lse) as f32;
+                    lp_in[c] = lp;
+                    acc[c] = acc[u] + lp as f64;
+                }
+            }
+            for &u in &ready {
+                let sl = slot[u];
+                let lse = s.blse[sl];
+                let mut h_buf = [0.0f32; 0];
+                let _ = &mut h_buf;
+                let h = s.bh[sl * d..sl * d + d].to_vec();
+                for &c in &children[u] {
+                    let logit = self.tok_emb_logit(tok[c] as usize, &h, &mut s.xq_abs, &mut s.xq_sign);
+                    let lp = (logit as f64 - lse) as f32;
                     lp_in[c] = lp;
                     acc[c] = acc[u] + lp as f64;
                 }
@@ -1562,9 +1575,9 @@ impl ZlmScorer {
         }
     }
 
-    /// `lm_head` and log-sum-exp for each node in `nodes`, from and into their slots (log-sum-exp
-    /// summed in the same order as the single-node path).
-    fn lm_head_nodes(&self, nodes: &[usize], slot: &[usize], s: &mut Scratch) {
+    /// `lm_head` and log-sum-exp for each node in `nodes`, storing only `blse` per slot and
+    /// returning the temporary `[b * vocab_size]` logits for immediate child-logit reads.
+    fn lm_head_nodes(&self, nodes: &[usize], slot: &[usize], s: &mut Scratch) -> Vec<f32> {
         let (d, vs) = (self.cfg.d_model, self.cfg.vocab_size);
         let b = nodes.len();
         let mut h = vec![0.0f32; b * d];
@@ -1585,9 +1598,12 @@ impl ZlmScorer {
                     max_v = v;
                 }
             }
+            let cutoff = max_v - 20.0;
             let mut sum_exp = 0.0f64;
             for &v in row {
-                sum_exp += ((v - max_v) as f64).exp();
+                if v >= cutoff {
+                    sum_exp += ((v - max_v) as f64).exp();
+                }
             }
             // SAFETY: task `i` alone writes `lse[i]`.
             unsafe { *(lse_ptr.ptr() as *mut f64).add(i) = max_v as f64 + sum_exp.ln() };
@@ -1595,10 +1611,37 @@ impl ZlmScorer {
         self.par_for(b, self.par_threads(b), &body);
         for (i, &u) in nodes.iter().enumerate() {
             let sl = slot[u];
-            s.blog[sl * vs..(sl + 1) * vs].copy_from_slice(&logits[i * vs..(i + 1) * vs]);
             s.blse[sl] = lse[i];
             s.blm[sl] = true;
         }
+        logits
+    }
+
+    /// Compute a single `tok_emb` logit row using the exact same kernel as `qlinear`.
+    #[inline]
+    fn tok_emb_logit(&self, tok: usize, x: &[f32], xq_abs: &mut [u8], xq_sign: &mut [i8]) -> f32 {
+        let d = self.tok_emb.cols;
+        let w = &self.tok_emb.weights(self.data.as_slice())[tok * d..(tok + 1) * d];
+        let sc = &self.tok_emb.scales[tok..tok + 1];
+        let mut out = [0.0f32; 1];
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if self.fast_int8 && d.is_multiple_of(32) && is_x86_feature_detected!("avx2") {
+                unsafe {
+                    qlinear_avx2_i8(w, sc, 1, d, x, &mut out, xq_abs, xq_sign);
+                }
+                return out[0];
+            }
+            if d.is_multiple_of(8) && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+                unsafe {
+                    qlinear_avx2_f32(w, sc, 1, d, x, &mut out);
+                }
+                return out[0];
+            }
+        }
+        let _ = (xq_abs, xq_sign);
+        qlinear_scalar(w, sc, 1, d, x, &mut out);
+        out[0]
     }
 
     /// Threads worth using for `tasks` independent tasks (1 without a pool).
@@ -1895,6 +1938,15 @@ impl Rescore for ZlmScorer {
     fn next_chars(&self, prefix: &str, top_k: usize) -> Option<Vec<(char, f64)>> {
         Some(ZlmScorer::next_chars(self, prefix, top_k))
     }
+
+    fn has_prefix_cached(&self, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return true;
+        }
+        let pids = self.encode_prefix(prefix);
+        let s = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        self.same_stem(&pids, &s)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1931,6 +1983,11 @@ fn apply_rope(v: &mut [f32], n_head: usize, hd: usize, cos: &[f32], sin: &[f32])
 
 #[inline]
 fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if a.len() >= 8 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2+FMA checked above; loop stays strictly within `a.len().min(b.len())`.
+        return unsafe { dot_f32_avx2(a, b) };
+    }
     let mut sum = 0.0f32;
     for i in 0..a.len() {
         sum += a[i] * b[i];
@@ -1938,10 +1995,67 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let n = a.len().min(b.len());
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 8 <= n {
+        let va = _mm256_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm256_loadu_ps(b.as_ptr().add(i));
+        acc = _mm256_fmadd_ps(va, vb, acc);
+        i += 8;
+    }
+    let hi = _mm256_extractf128_ps(acc, 1);
+    let lo = _mm256_castps256_ps128(acc);
+    let s1 = _mm_add_ps(lo, hi);
+    let s2 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
+    let s3 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    let mut sum = _mm_cvtss_f32(s3);
+    while i < n {
+        sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+        i += 1;
+    }
+    sum
+}
+
 #[inline]
 fn axpy_f32(dst: &mut [f32], src: &[f32], alpha: f32) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if dst.len() >= 8 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2+FMA checked above; loop stays strictly within `dst.len().min(src.len())`.
+        unsafe { axpy_f32_avx2(dst, src, alpha) };
+        return;
+    }
     for i in 0..dst.len() {
         dst[i] += alpha * src[i];
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn axpy_f32_avx2(dst: &mut [f32], src: &[f32], alpha: f32) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    let n = dst.len().min(src.len());
+    let va = _mm256_set1_ps(alpha);
+    let mut i = 0;
+    while i + 8 <= n {
+        let vd = _mm256_loadu_ps(dst.as_ptr().add(i));
+        let vs = _mm256_loadu_ps(src.as_ptr().add(i));
+        _mm256_storeu_ps(dst.as_mut_ptr().add(i), _mm256_fmadd_ps(va, vs, vd));
+        i += 8;
+    }
+    while i < n {
+        *dst.get_unchecked_mut(i) += alpha * *src.get_unchecked(i);
+        i += 1;
     }
 }
 

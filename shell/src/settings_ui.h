@@ -73,7 +73,6 @@ class SettingsUI : public ThemedUI {
   bool RefreshTextScale();               // re-read Windows' text size; true if it changed
   void SetTextScale(float t);            // for previews
   float BodySize() const { return 15 * ts_; }  // DIPs, for the edit boxes
-  void EditColors(COLORREF* bg, COLORREF* text) const;
 
   void Draw(ID2D1RenderTarget* rt);
 
@@ -139,17 +138,17 @@ class SettingsUI : public ThemedUI {
     std::vector<Item> items;
     std::wstring subtitle;  // a line under the page title
   };
-  struct Palette;
-
   bool CreateFormats();
   void ReleaseFormats();
   void BuildPages();
   void RebuildHelpPage();
+  std::vector<Item> HelpItems() const;
   std::vector<Item> UpdateItems();
   void Layout();
-  Palette Colors() const;
-  float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const;
-  float MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, float width) const;
+  float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const { return ThemedUI::Measure(dwrite_, s, fmt); }
+  float MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, float width) const {
+    return ThemedUI::MeasureWrapped(dwrite_, s, fmt, width);
+  }
   bool ItemFocusable(const Item& it) const;
   std::vector<int> Focusables() const;  // -1-n: navigation entries, >= 0: items of the page
   Action Activate(int item);

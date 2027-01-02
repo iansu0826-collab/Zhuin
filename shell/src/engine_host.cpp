@@ -19,59 +19,65 @@ bool Load(HMODULE lib, const char* name, T& out) {
 // ---- The process-wide engine
 
 // The C ABI, loaded once.
+#define ZHUIN_API_LIST(X)               \
+  X(zhuin_abi_version)                  \
+  X(zhuin_open)                         \
+  X(zhuin_close)                        \
+  X(zhuin_reload_user_words)            \
+  X(zhuin_session_new)                  \
+  X(zhuin_session_free)                 \
+  X(zhuin_session_set_options)          \
+  X(zhuin_session_set_full_width)       \
+  X(zhuin_set_learning)                 \
+  X(zhuin_session_set_emoji)            \
+  X(zhuin_session_set_mixed_english)    \
+  X(zhuin_session_would_handle)         \
+  X(zhuin_session_key)                  \
+  X(zhuin_session_ctrl_key)             \
+  X(zhuin_session_would_handle_ctrl)    \
+  X(zhuin_session_title)                \
+  X(zhuin_session_flush)                \
+  X(zhuin_session_reset)                \
+  X(zhuin_session_commit)               \
+  X(zhuin_session_caret_move)           \
+  X(zhuin_session_selection)            \
+  X(zhuin_session_notice)               \
+  X(zhuin_session_composing)            \
+  X(zhuin_session_preedit)              \
+  X(zhuin_session_cursor)               \
+  X(zhuin_session_choosing)             \
+  X(zhuin_session_candidate_count)      \
+  X(zhuin_session_candidate_text)       \
+  X(zhuin_session_candidate_label)      \
+  X(zhuin_session_candidate_selected)   \
+  X(zhuin_session_select_row)           \
+  X(zhuin_session_page)                 \
+  X(zhuin_session_page_count)           \
+  X(zhuin_session_turn_page)            \
+  X(zhuin_session_candidate_menu)       \
+  X(zhuin_session_clipboard)            \
+  X(zhuin_session_candidate_info)       \
+  X(zhuin_session_reading)              \
+  X(zhuin_session_grid_cols)            \
+  X(zhuin_session_toggle_grid)          \
+  X(zhuin_session_set_numbers)          \
+  X(zhuin_session_set_assoc)            \
+  X(zhuin_set_light_tone_lenient)       \
+  X(zhuin_reset_learning)               \
+  X(zhuin_reload_learning)              \
+  X(zhuin_session_set_option)           \
+  X(zhuin_session_reload_quick_text)    \
+  X(zhuin_session_set_context)          \
+  X(zhuin_session_reconvert)
+
+#define ZHUIN_OPTIONAL_API_LIST(X)      \
+  X(zhuin_session_cursor_word)          \
+  X(zhuin_session_clear_history)
+
 struct Api {
 #define ZHUIN_FN(name) decltype(&name) name##_ = nullptr;
-  ZHUIN_FN(zhuin_abi_version)
-  ZHUIN_FN(zhuin_open)
-  ZHUIN_FN(zhuin_close)
-  ZHUIN_FN(zhuin_reload_user_words)
-  ZHUIN_FN(zhuin_session_new)
-  ZHUIN_FN(zhuin_session_free)
-  ZHUIN_FN(zhuin_session_set_options)
-  ZHUIN_FN(zhuin_session_set_full_width)
-  ZHUIN_FN(zhuin_set_learning)
-  ZHUIN_FN(zhuin_session_set_emoji)
-  ZHUIN_FN(zhuin_session_set_mixed_english)
-  ZHUIN_FN(zhuin_session_would_handle)
-  ZHUIN_FN(zhuin_session_key)
-  ZHUIN_FN(zhuin_session_ctrl_key)
-  ZHUIN_FN(zhuin_session_would_handle_ctrl)
-  ZHUIN_FN(zhuin_session_title)
-  ZHUIN_FN(zhuin_session_flush)
-  ZHUIN_FN(zhuin_session_reset)
-  ZHUIN_FN(zhuin_session_commit)
-  ZHUIN_FN(zhuin_session_caret_move)
-  ZHUIN_FN(zhuin_session_selection)
-  ZHUIN_FN(zhuin_session_notice)
-  ZHUIN_FN(zhuin_session_composing)
-  ZHUIN_FN(zhuin_session_preedit)
-  ZHUIN_FN(zhuin_session_cursor)
-  ZHUIN_FN(zhuin_session_choosing)
-  ZHUIN_FN(zhuin_session_candidate_count)
-  ZHUIN_FN(zhuin_session_candidate_text)
-  ZHUIN_FN(zhuin_session_candidate_label)
-  ZHUIN_FN(zhuin_session_candidate_selected)
-  ZHUIN_FN(zhuin_session_select_row)
-  ZHUIN_FN(zhuin_session_page)
-  ZHUIN_FN(zhuin_session_page_count)
-  ZHUIN_FN(zhuin_session_turn_page)
-  ZHUIN_FN(zhuin_session_candidate_menu)
-  ZHUIN_FN(zhuin_session_clipboard)
-  ZHUIN_FN(zhuin_session_candidate_info)
-  ZHUIN_FN(zhuin_session_reading)
-  ZHUIN_FN(zhuin_session_grid_cols)
-  ZHUIN_FN(zhuin_session_toggle_grid)
-  ZHUIN_FN(zhuin_session_set_numbers)
-  ZHUIN_FN(zhuin_session_set_assoc)
-  ZHUIN_FN(zhuin_set_light_tone_lenient)
-  ZHUIN_FN(zhuin_reset_learning)
-  ZHUIN_FN(zhuin_reload_learning)
-  ZHUIN_FN(zhuin_session_set_option)
-  ZHUIN_FN(zhuin_session_reload_quick_text)
-  ZHUIN_FN(zhuin_session_set_context)
-  ZHUIN_FN(zhuin_session_reconvert)
-  ZHUIN_FN(zhuin_session_cursor_word)    // optional: newer than ABI 14
-  ZHUIN_FN(zhuin_session_clear_history)  // optional: newer than ABI 14
+  ZHUIN_API_LIST(ZHUIN_FN)
+  ZHUIN_OPTIONAL_API_LIST(ZHUIN_FN)  // optional: newer than ABI 14
 #undef ZHUIN_FN
 };
 Api g;
@@ -151,58 +157,11 @@ ZhuinEngine* OpenFrom(const std::wstring& dir, Api& api) {
   Api& a = api;  // the loads below fill `api`
   bool ok = true;
 #define ZHUIN_LOAD(name) ok &= Load(lib, #name, a.name##_);
-  ZHUIN_LOAD(zhuin_abi_version)
-  ZHUIN_LOAD(zhuin_open)
-  ZHUIN_LOAD(zhuin_close)
-  ZHUIN_LOAD(zhuin_reload_user_words)
-  ZHUIN_LOAD(zhuin_session_new)
-  ZHUIN_LOAD(zhuin_session_free)
-  ZHUIN_LOAD(zhuin_session_set_options)
-  ZHUIN_LOAD(zhuin_session_set_full_width)
-  ZHUIN_LOAD(zhuin_set_learning)
-  ZHUIN_LOAD(zhuin_session_set_emoji)
-  ZHUIN_LOAD(zhuin_session_set_mixed_english)
-  ZHUIN_LOAD(zhuin_session_would_handle)
-  ZHUIN_LOAD(zhuin_session_key)
-  ZHUIN_LOAD(zhuin_session_ctrl_key)
-  ZHUIN_LOAD(zhuin_session_would_handle_ctrl)
-  ZHUIN_LOAD(zhuin_session_title)
-  ZHUIN_LOAD(zhuin_session_flush)
-  ZHUIN_LOAD(zhuin_session_reset)
-  ZHUIN_LOAD(zhuin_session_commit)
-  ZHUIN_LOAD(zhuin_session_caret_move)
-  ZHUIN_LOAD(zhuin_session_selection)
-  ZHUIN_LOAD(zhuin_session_notice)
-  ZHUIN_LOAD(zhuin_session_composing)
-  ZHUIN_LOAD(zhuin_session_preedit)
-  ZHUIN_LOAD(zhuin_session_cursor)
-  ZHUIN_LOAD(zhuin_session_choosing)
-  ZHUIN_LOAD(zhuin_session_candidate_count)
-  ZHUIN_LOAD(zhuin_session_candidate_text)
-  ZHUIN_LOAD(zhuin_session_candidate_label)
-  ZHUIN_LOAD(zhuin_session_candidate_selected)
-  ZHUIN_LOAD(zhuin_session_select_row)
-  ZHUIN_LOAD(zhuin_session_page)
-  ZHUIN_LOAD(zhuin_session_page_count)
-  ZHUIN_LOAD(zhuin_session_turn_page)
-  ZHUIN_LOAD(zhuin_session_candidate_menu)
-  ZHUIN_LOAD(zhuin_session_clipboard)
-  ZHUIN_LOAD(zhuin_session_candidate_info)
-  ZHUIN_LOAD(zhuin_session_reading)
-  ZHUIN_LOAD(zhuin_session_grid_cols)
-  ZHUIN_LOAD(zhuin_session_toggle_grid)
-  ZHUIN_LOAD(zhuin_session_set_numbers)
-  ZHUIN_LOAD(zhuin_session_set_assoc)
-  ZHUIN_LOAD(zhuin_set_light_tone_lenient)
-  ZHUIN_LOAD(zhuin_reset_learning)
-  ZHUIN_LOAD(zhuin_reload_learning)
-  ZHUIN_LOAD(zhuin_session_set_option)
-  ZHUIN_LOAD(zhuin_session_reload_quick_text)
-  ZHUIN_LOAD(zhuin_session_set_context)
-  ZHUIN_LOAD(zhuin_session_reconvert)
+  ZHUIN_API_LIST(ZHUIN_LOAD)
 #undef ZHUIN_LOAD
-  Load(lib, "zhuin_session_cursor_word", a.zhuin_session_cursor_word_);      // optional
-  Load(lib, "zhuin_session_clear_history", a.zhuin_session_clear_history_);  // optional
+#define ZHUIN_LOAD_OPT(name) Load(lib, #name, a.name##_);
+  ZHUIN_OPTIONAL_API_LIST(ZHUIN_LOAD_OPT)
+#undef ZHUIN_LOAD_OPT
   if (!ok || a.zhuin_abi_version_() != ZHUIN_ABI_VERSION) {
     FreeLibrary(lib);
     return nullptr;
@@ -427,6 +386,18 @@ DWORD WINAPI UpgradeThread(LPVOID p) {
   return 0;
 }
 
+template <typename T, typename Fn>
+T WithSession(ZhuinSession* const& s, T fallback, Fn&& fn) {
+  std::lock_guard<std::mutex> lock(g_call);
+  return s ? fn(s) : fallback;
+}
+
+template <typename Fn>
+void WithSessionVoid(ZhuinSession* const& s, Fn&& fn) {
+  std::lock_guard<std::mutex> lock(g_call);
+  if (s) fn(s);
+}
+
 }  // namespace
 
 // Called with g_call held: switches every session to the waiting new engine if none is composing.
@@ -557,26 +528,32 @@ void EngineHost::ApplySettingsLocked(const ZhuinSettings& s) {
   g.zhuin_session_set_emoji_(session_, s.emoji ? 1 : 0);
   g.zhuin_session_set_mixed_english_(session_, s.mixedEnglish ? 1 : 0);
   g.zhuin_session_set_numbers_(session_, s.numbers ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "numbers_first", s.numbersFirst ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "alnum_first", s.alnumFirst ? 1 : 0);
   g.zhuin_session_set_assoc_(session_, s.assoc ? 1 : 0);
   g.zhuin_set_light_tone_lenient_(g_engine, s.lightTone ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "toneless", s.toneless ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "auto_pair", s.autoPair ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "tai", s.tai ? 1 : 0);
-  // ZLM1 (~10 MB mmap, < 1 MB private) runs everywhere including sandboxed AppContainer apps.
-  // Legacy ONNX GPT2 (~500 MB private per process) is skipped inside AppContainer.
-  g.zhuin_session_set_option_(session_, "rerank", s.rerank && (HasZlmRerankCached(g_dir) || !InAppContainer()) ? 1 : 0);
-  // Sandboxed programs (Start search) cannot write user_words.tsv.
-  g.zhuin_session_set_option_(session_, "select_to_word", s.selectToWord && !InAppContainer() ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "simplified", s.simplified ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "fuzzy_en_eng", s.fuzzyEnEng ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "fuzzy_zh_z", s.fuzzyZhZ ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "fuzzy_ch_c", s.fuzzyChC ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "fuzzy_sh_s", s.fuzzyShS ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "typo_adjacent", s.typoAdjacent ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "emoji_unnumbered", s.emojiUnnumbered ? 1 : 0);
-  g.zhuin_session_set_option_(session_, "half_width_full_punct", s.halfWidthFullPunct ? 1 : 0);
+  const struct {
+    const char* name;
+    bool on;
+  } opts[] = {
+      {"numbers_first", s.numbersFirst},
+      {"alnum_first", s.alnumFirst},
+      {"toneless", s.toneless},
+      {"auto_pair", s.autoPair},
+      {"tai", s.tai},
+      // ZLM1 (~10 MB mmap, < 1 MB private) runs everywhere including sandboxed AppContainer apps.
+      // Legacy ONNX GPT2 (~500 MB private per process) is skipped inside AppContainer.
+      {"rerank", s.rerank && (HasZlmRerankCached(g_dir) || !InAppContainer())},
+      // Sandboxed programs (Start search) cannot write user_words.tsv.
+      {"select_to_word", s.selectToWord && !InAppContainer()},
+      {"simplified", s.simplified},
+      {"fuzzy_en_eng", s.fuzzyEnEng},
+      {"fuzzy_zh_z", s.fuzzyZhZ},
+      {"fuzzy_ch_c", s.fuzzyChC},
+      {"fuzzy_sh_s", s.fuzzyShS},
+      {"typo_adjacent", s.typoAdjacent},
+      {"emoji_unnumbered", s.emojiUnnumbered},
+      {"half_width_full_punct", s.halfWidthFullPunct},
+  };
+  for (const auto& o : opts) g.zhuin_session_set_option_(session_, o.name, o.on ? 1 : 0);
 }
 
 void EngineHost::ApplySettings(const ZhuinSettings& s) {
@@ -587,15 +564,11 @@ void EngineHost::ApplySettings(const ZhuinSettings& s) {
 // The engine-wide reloads below are asked for by every text service that notices the change;
 // doing them again is harmless.
 void EngineHost::ReloadQuickText() {
-  std::lock_guard<std::mutex> lock(g_call);
-  if (!session_) return;
-  g.zhuin_session_reload_quick_text_(session_);
+  WithSessionVoid(session_, [](ZhuinSession* s) { g.zhuin_session_reload_quick_text_(s); });
 }
 
 void EngineHost::ReloadLearning() {
-  std::lock_guard<std::mutex> lock(g_call);
-  if (!session_ || !g_engine) return;
-  g.zhuin_reload_learning_(g_engine);
+  WithSessionVoid(session_, [](ZhuinSession*) { if (g_engine) g.zhuin_reload_learning_(g_engine); });
 }
 
 void EngineHost::SetPrivate(bool on) {
@@ -606,168 +579,113 @@ void EngineHost::SetPrivate(bool on) {
 void EngineHost::SetFullWidth(bool on) {
   std::lock_guard<std::mutex> lock(g_call);
   fullWidth_ = on;
-  if (!session_) return;
-  g.zhuin_session_set_full_width_(session_, on ? 1 : 0);
+  if (session_) g.zhuin_session_set_full_width_(session_, on ? 1 : 0);
 }
 
 bool EngineHost::ReloadUserWords() {
-  std::lock_guard<std::mutex> lock(g_call);
-  if (!session_ || !g_engine) return false;
-  return g.zhuin_reload_user_words_(g_engine) >= 0;
+  return WithSession(session_, false, [](ZhuinSession*) { return g_engine && g.zhuin_reload_user_words_(g_engine) >= 0; });
 }
 
 void EngineHost::ResetLearning(bool picks, bool sentences) {
-  std::lock_guard<std::mutex> lock(g_call);
-  if (!session_ || !g_engine) return;
-  g.zhuin_reset_learning_(g_engine, picks ? 1 : 0, sentences ? 1 : 0);
+  WithSessionVoid(session_, [=](ZhuinSession*) {
+    if (g_engine) g.zhuin_reset_learning_(g_engine, picks ? 1 : 0, sentences ? 1 : 0);
+  });
 }
 
-#define LOCKED std::lock_guard<std::mutex> lock(g_call)
 bool EngineHost::WouldHandle(unsigned key, bool shift) {
-  if (!Ensure()) return false;
-  LOCKED;
-  if (!session_) return false;
-  return g.zhuin_session_would_handle_(session_, key, shift ? 1 : 0) != 0;
+  return Ensure() && WithSession(session_, false, [=](ZhuinSession* s) { return g.zhuin_session_would_handle_(s, key, shift ? 1 : 0) != 0; });
 }
 bool EngineHost::Key(unsigned key, bool shift) {
-  if (!Ensure()) return false;
-  LOCKED;
-  if (!session_) return false;
-  Sync();
-  return g.zhuin_session_key_(session_, key, shift ? 1 : 0) != 0;
+  return Ensure() && WithSession(session_, false, [&](ZhuinSession* s) { Sync(); return g.zhuin_session_key_(s, key, shift ? 1 : 0) != 0; });
 }
 bool EngineHost::WouldHandleCtrl(unsigned key, bool shift) {
-  if (!Ensure()) return false;
-  LOCKED;
-  if (!session_) return false;
-  return g.zhuin_session_would_handle_ctrl_(session_, key, shift ? 1 : 0) != 0;
+  return Ensure() && WithSession(session_, false, [=](ZhuinSession* s) { return g.zhuin_session_would_handle_ctrl_(s, key, shift ? 1 : 0) != 0; });
 }
 bool EngineHost::CtrlKey(unsigned key, bool shift) {
-  if (!Ensure()) return false;
-  LOCKED;
-  if (!session_) return false;
-  Sync();
-  return g.zhuin_session_ctrl_key_(session_, key, shift ? 1 : 0) != 0;
+  return Ensure() && WithSession(session_, false, [&](ZhuinSession* s) { Sync(); return g.zhuin_session_ctrl_key_(s, key, shift ? 1 : 0) != 0; });
 }
 bool EngineHost::SelectRow(unsigned row) {
-  LOCKED;
-  if (!session_) return false;
-  Sync();
-  return g.zhuin_session_select_row_(session_, row) != 0;
+  return WithSession(session_, false, [&](ZhuinSession* s) { Sync(); return g.zhuin_session_select_row_(s, row) != 0; });
 }
 bool EngineHost::TurnPage(int delta) {
-  LOCKED;
-  if (!session_) return false;
-  return g.zhuin_session_turn_page_(session_, delta) != 0;
+  return WithSession(session_, false, [=](ZhuinSession* s) { return g.zhuin_session_turn_page_(s, delta) != 0; });
 }
 bool EngineHost::CandidateMenu(unsigned row) {
-  LOCKED;
-  if (!session_) return false;
-  Sync();
-  return g.zhuin_session_candidate_menu_(session_, row) != 0;
+  return WithSession(session_, false, [&](ZhuinSession* s) { Sync(); return g.zhuin_session_candidate_menu_(s, row) != 0; });
 }
 bool EngineHost::ToggleGrid() {
-  LOCKED;
-  if (!session_) return false;
-  return g.zhuin_session_toggle_grid_(session_) != 0;
+  return WithSession(session_, false, [](ZhuinSession* s) { return g.zhuin_session_toggle_grid_(s) != 0; });
 }
 std::wstring EngineHost::Clipboard() {
-  LOCKED;
-  if (!session_) return {};
-  return FromUtf8(g.zhuin_session_clipboard_(session_));
+  return WithSession(session_, std::wstring{}, [](ZhuinSession* s) { return FromUtf8(g.zhuin_session_clipboard_(s)); });
 }
 void EngineHost::SetContext(const std::wstring& before) {
-  LOCKED;
-  if (!session_) return;
-  g.zhuin_session_set_context_(session_, ToUtf8(before).c_str());
+  WithSessionVoid(session_, [&](ZhuinSession* s) { g.zhuin_session_set_context_(s, ToUtf8(before).c_str()); });
 }
 bool EngineHost::Reconvert(const std::wstring& text) {
-  if (!Ensure()) return false;
-  LOCKED;
-  if (!session_) return false;
-  return g.zhuin_session_reconvert_(session_, ToUtf8(text).c_str()) != 0;
+  return Ensure() && WithSession(session_, false, [&](ZhuinSession* s) { return g.zhuin_session_reconvert_(s, ToUtf8(text).c_str()) != 0; });
 }
 void EngineHost::Flush() {
-  LOCKED;
-  if (!session_) return;
-  Sync();
-  g.zhuin_session_flush_(session_);
+  WithSessionVoid(session_, [&](ZhuinSession* s) { Sync(); g.zhuin_session_flush_(s); });
 }
 void EngineHost::Reset() {
-  LOCKED;
-  if (!session_) return;
-  g.zhuin_session_reset_(session_);
+  WithSessionVoid(session_, [](ZhuinSession* s) { g.zhuin_session_reset_(s); });
 }
 void EngineHost::ClearHistory() {
-  LOCKED;
-  if (!session_ || !g.zhuin_session_clear_history_) return;
-  g.zhuin_session_clear_history_(session_);
+  WithSessionVoid(session_, [](ZhuinSession* s) { if (g.zhuin_session_clear_history_) g.zhuin_session_clear_history_(s); });
 }
 std::wstring EngineHost::TakeCommit(int* caretMove) {
   if (caretMove) *caretMove = 0;
-  LOCKED;
-  if (!session_) return {};
-  std::wstring text = FromUtf8(g.zhuin_session_commit_(session_));
-  int move = g.zhuin_session_caret_move_(session_);
-  if (caretMove) *caretMove = move;
-  return text;
+  return WithSession(session_, std::wstring{}, [&](ZhuinSession* s) {
+    std::wstring text = FromUtf8(g.zhuin_session_commit_(s));
+    if (caretMove) *caretMove = g.zhuin_session_caret_move_(s);
+    return text;
+  });
 }
 std::pair<unsigned, unsigned> EngineHost::Selection() {
-  LOCKED;
-  if (!session_) return {0, 0};
-  uint32_t a = 0, b = 0;
-  if (!g.zhuin_session_selection_(session_, &a, &b)) return {0, 0};
-  return {a, b};
+  return WithSession(session_, std::pair<unsigned, unsigned>{0, 0}, [](ZhuinSession* s) -> std::pair<unsigned, unsigned> {
+    uint32_t a = 0, b = 0;
+    return g.zhuin_session_selection_(s, &a, &b) ? std::pair<unsigned, unsigned>{a, b} : std::pair<unsigned, unsigned>{0, 0};
+  });
 }
 std::pair<unsigned, unsigned> EngineHost::CursorWord() {
-  LOCKED;
-  if (!session_) return {0, 0};
-  uint32_t a = 0, b = 0;
-  if (!g.zhuin_session_cursor_word_ || !g.zhuin_session_cursor_word_(session_, &a, &b)) return {0, 0};
-  return {a, b};
+  return WithSession(session_, std::pair<unsigned, unsigned>{0, 0}, [](ZhuinSession* s) -> std::pair<unsigned, unsigned> {
+    uint32_t a = 0, b = 0;
+    return (g.zhuin_session_cursor_word_ && g.zhuin_session_cursor_word_(s, &a, &b)) ? std::pair<unsigned, unsigned>{a, b}
+                                                                                     : std::pair<unsigned, unsigned>{0, 0};
+  });
 }
 std::wstring EngineHost::Notice() {
-  LOCKED;
-  if (!session_) return {};
-  return FromUtf8(g.zhuin_session_notice_(session_));
+  return WithSession(session_, std::wstring{}, [](ZhuinSession* s) { return FromUtf8(g.zhuin_session_notice_(s)); });
 }
 bool EngineHost::Composing() {
-  LOCKED;
-  if (!session_) return false;
-  return g.zhuin_session_composing_(session_) != 0;
+  return WithSession(session_, false, [](ZhuinSession* s) { return g.zhuin_session_composing_(s) != 0; });
 }
 std::wstring EngineHost::Preedit() {
-  LOCKED;
-  if (!session_) return {};
-  return FromUtf8(g.zhuin_session_preedit_(session_));
+  return WithSession(session_, std::wstring{}, [](ZhuinSession* s) { return FromUtf8(g.zhuin_session_preedit_(s)); });
 }
 unsigned EngineHost::Cursor() {
-  LOCKED;
-  if (!session_) return 0;
-  return g.zhuin_session_cursor_(session_);
+  return WithSession(session_, 0u, [](ZhuinSession* s) { return g.zhuin_session_cursor_(s); });
 }
 bool EngineHost::Choosing() {
-  LOCKED;
-  if (!session_) return false;
-  return g.zhuin_session_choosing_(session_) != 0;
+  return WithSession(session_, false, [](ZhuinSession* s) { return g.zhuin_session_choosing_(s) != 0; });
 }
 
 EngineHost::Page EngineHost::GetPage() {
-  Page p;
-  LOCKED;
-  if (!session_) return p;
-  unsigned n = g.zhuin_session_candidate_count_(session_);
-  for (unsigned i = 0; i < n; ++i) {
-    p.rows.emplace_back(FromUtf8(g.zhuin_session_candidate_label_(session_, i)),
-                        FromUtf8(g.zhuin_session_candidate_text_(session_, i)));
-  }
-  p.selected = g.zhuin_session_candidate_selected_(session_);
-  p.page = g.zhuin_session_page_(session_);
-  p.pages = g.zhuin_session_page_count_(session_);
-  p.title = FromUtf8(g.zhuin_session_title_(session_));
-  p.reading = FromUtf8(g.zhuin_session_reading_(session_));
-  for (unsigned i = 0; i < n; ++i) p.infos.push_back(g.zhuin_session_candidate_info_(session_, i));
-  p.gridCols = g.zhuin_session_grid_cols_(session_);
-  return p;
+  return WithSession(session_, Page{}, [](ZhuinSession* s) {
+    Page p;
+    unsigned n = g.zhuin_session_candidate_count_(s);
+    for (unsigned i = 0; i < n; ++i) {
+      p.rows.emplace_back(FromUtf8(g.zhuin_session_candidate_label_(s, i)),
+                          FromUtf8(g.zhuin_session_candidate_text_(s, i)));
+    }
+    p.selected = g.zhuin_session_candidate_selected_(s);
+    p.page = g.zhuin_session_page_(s);
+    p.pages = g.zhuin_session_page_count_(s);
+    p.title = FromUtf8(g.zhuin_session_title_(s));
+    p.reading = FromUtf8(g.zhuin_session_reading_(s));
+    for (unsigned i = 0; i < n; ++i) p.infos.push_back(g.zhuin_session_candidate_info_(s, i));
+    p.gridCols = g.zhuin_session_grid_cols_(s);
+    return p;
+  });
 }
-#undef LOCKED

@@ -101,14 +101,68 @@ unsafe fn cstr<'a>(p: *const c_char) -> Option<&'a str> {
     }
 }
 
+fn to_cstring(s: &str) -> CString {
+    CString::new(s.replace('\0', "")).unwrap_or_default()
+}
+
+unsafe fn write_range(range: Option<(usize, usize)>, start: *mut u32, end: *mut u32) -> i32 {
+    let Some((a, b)) = range else { return 0 };
+    if !start.is_null() {
+        *start = a as u32;
+    }
+    if !end.is_null() {
+        *end = b as u32;
+    }
+    1
+}
+
+macro_rules! ffi_session_get {
+    ($(#[$m:meta])* $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $default:expr; |$s:ident| $body:expr) => {
+        $(#[$m])*
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(s: *mut ZhuinSession $(, $arg: $ty)*) -> $ret {
+            guard($default, || {
+                let Some($s) = sess(s) else { return $default };
+                $body
+            })
+        }
+    };
+}
+
+macro_rules! ffi_session_mut {
+    ($(#[$m:meta])* $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $default:expr; |$s:ident, $e:ident| $body:expr) => {
+        $(#[$m])*
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(s: *mut ZhuinSession $(, $arg: $ty)*) -> $ret {
+            guard($default, || {
+                let Some($s) = sess(s) else { return $default };
+                let $e = &mut (*$s.engine);
+                let r = $body;
+                $s.sync();
+                r
+            })
+        }
+    };
+    ($(#[$m:meta])* $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty = $default:expr, persist; |$s:ident, $e:ident| $body:expr) => {
+        $(#[$m])*
+        #[no_mangle]
+        pub unsafe extern "C" fn $name(s: *mut ZhuinSession $(, $arg: $ty)*) -> $ret {
+            guard($default, || {
+                let Some($s) = sess(s) else { return $default };
+                let $e = &mut (*$s.engine);
+                let r = $body;
+                persist($e);
+                $s.sync();
+                r
+            })
+        }
+    };
+}
+
 /// Neural reranking of the preedit ("rerank" option):
-/// - Preferred: `<model dir>/rerank/rerank.zlm` + `vocab.tsv` (pure-Rust `mmap` int8 `ZLM1`,
-///   ~10 MB shared across processes, ~1–2 ms load, works on both 32-bit and 64-bit Windows and
-///   in sandboxed AppContainer apps).
-/// - Legacy fallback (64-bit + feature `rerank` only): `<model dir>/rerank/rerank.onnx` +
-///   `rerank_vocab.txt` + `onnxruntime.dll`.
-///
-/// `ZHUIN_RERANK=0` in the environment keeps it off.
+/// `<model dir>/rerank/rerank.zlm` + `vocab.tsv` (pure-Rust `mmap` int8 `ZLM1`,
+/// ~10 MB shared across processes, ~1–2 ms load, works on both 32-bit and 64-bit Windows and
+/// in sandboxed AppContainer apps). `ZHUIN_RERANK=0` in the environment keeps it off.
 fn start_rerank(e: &mut ZhuinEngine) {
     if e.rerank_started {
         return;
@@ -127,16 +181,6 @@ fn start_rerank(e: &mut ZhuinEngine) {
                 let _ = slot.set(r);
             }
         });
-    } else {
-        #[cfg(all(feature = "rerank", target_pointer_width = "64"))]
-        if dir.join("rerank.onnx").is_file() {
-            let slot = e.engine.rerank.clone();
-            let _ = std::thread::Builder::new().name("zhuin-rerank".into()).spawn(move || {
-                if let Ok(s) = zhuin_core::rerank::OnnxScorer::load(&dir, 4) {
-                    let _ = slot.set(zhuin_core::rerank::Rerank::new(Box::new(s)));
-                }
-            });
-        }
     }
 }
 
@@ -215,58 +259,43 @@ pub extern "C" fn zhuin_abi_version() -> u32 {
     14
 }
 
-/// The text before the cursor in the document (UTF-8, a few characters are enough): the first
-/// words typed next are converted as its continuation. NULL or "" = start of a sentence.
-///
-/// # Safety
-/// `s` must be valid; `text` NULL or a NUL-terminated string.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_set_context(s: *mut ZhuinSession, text: *const c_char) {
-    guard((), || {
-        let Some(s) = sess(s) else { return };
-        // SAFETY: the engine outlives its sessions (see zhuin_session_new).
-        let Some(e) = (unsafe { s.engine.as_ref() }) else { return };
-        let text = cstr(text).unwrap_or("");
-        s.session.set_context(&e.engine, text);
-    })
-}
+ffi_session_get!(
+    /// The text before the cursor in the document (UTF-8, a few characters are enough): the first
+    /// words typed next are converted as its continuation. NULL or "" = start of a sentence.
+    ///
+    /// # Safety
+    /// `s` must be valid; `text` NULL or a NUL-terminated string.
+    zhuin_session_set_context(text: *const c_char) -> () = ();
+    |s| s.session.set_context(&(*s.engine).engine, cstr(text).unwrap_or(""))
+);
 
-/// Reconversion: put committed `text` (the selection in the document, UTF-8) back into the
-/// composition, unchanged until another candidate is picked. Returns 1 if it did; then the
-/// caller replaces the selection with the composition (preedit).
-///
-/// # Safety
-/// `s` must be valid; `text` NULL or a NUL-terminated string.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_reconvert(s: *mut ZhuinSession, text: *const c_char) -> i32 {
-    guard(0, || {
-        let Some(s) = sess(s) else { return 0 };
+ffi_session_mut!(
+    /// Reconversion: put committed `text` (the selection in the document, UTF-8) back into the
+    /// composition, unchanged until another candidate is picked. Returns 1 if it did; then the
+    /// caller replaces the selection with the composition (preedit).
+    ///
+    /// # Safety
+    /// `s` must be valid; `text` NULL or a NUL-terminated string.
+    zhuin_session_reconvert(text: *const c_char) -> i32 = 0;
+    |s, e| {
         let Some(text) = cstr(text) else { return 0 };
-        // SAFETY: as above.
-        let Some(e) = (unsafe { s.engine.as_mut() }) else { return 0 };
-        let ok = s.session.reconvert(&mut e.engine, text);
-        s.sync();
-        i32::from(ok)
-    })
-}
+        i32::from(s.session.reconvert(&mut e.engine, text))
+    }
+);
 
-/// Compute an on-demand X-Ray diagnostic JSON snapshot (n-gram vs ZLM1 neural rerank,
-/// Rank-1 flip detection, 64-char context, latency, and active feature tags).
-/// Returned pointer is valid until the next call on `s`.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_xray_json(s: *mut ZhuinSession) -> *const c_char {
-    guard(c"".as_ptr(), || {
-        let Some(s) = sess(s) else { return c"".as_ptr() };
-        // SAFETY: the engine outlives its sessions (see zhuin_session_new).
-        let Some(e) = (unsafe { s.engine.as_ref() }) else { return c"".as_ptr() };
-        let json = s.session.inspect_xray_json(&e.engine);
-        s.xray = CString::new(json.replace('\0', "")).unwrap_or_default();
+ffi_session_get!(
+    /// Compute an on-demand X-Ray diagnostic JSON snapshot (n-gram vs ZLM1 neural rerank,
+    /// Rank-1 flip detection, 64-char context, latency, and active feature tags).
+    /// Returned pointer is valid until the next call on `s`.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_xray_json() -> *const c_char = c"".as_ptr();
+    |s| {
+        s.xray = to_cstring(&s.session.inspect_xray_json(&(*s.engine).engine));
         s.xray.as_ptr()
-    })
-}
+    }
+);
 
 /// Switch an option by name: "auto_pair", "simplified", "tai" (台 for 臺), "numbers", "numbers_first", "alnum_first", "assoc", "emoji",
 /// "emoji_unnumbered" (emoji take no select key), "mixed_english", "rerank" (neural reranking of the preedit, see [`start_rerank`]), and the fuzzy sounds "fuzzy_en_eng" (ㄣ/ㄥ), "fuzzy_zh_z" (ㄓ/ㄗ),
@@ -429,11 +458,11 @@ impl ZhuinSession {
             }
         }
         if let Some(n) = self.session.take_notice() {
-            self.notice = CString::new(n.replace('\0', "")).unwrap_or_default();
+            self.notice = to_cstring(&n);
         }
         let clip = self.session.take_clipboard().unwrap_or_default();
         if !clip.is_empty() || !self.clipboard.as_bytes().is_empty() {
-            self.clipboard = CString::new(clip.replace('\0', "")).unwrap_or_default();
+            self.clipboard = to_cstring(&clip);
         }
         // Fast path when completely idle (avoids redundant CString/Vec churn during ApplySettings).
         if !self.session.is_composing() && !self.session.is_choosing() {
@@ -451,12 +480,12 @@ impl ZhuinSession {
             self.infos.clear();
             return;
         }
-        self.preedit = CString::new(self.session.preedit().replace('\0', "")).unwrap_or_default();
+        self.preedit = to_cstring(self.session.preedit());
         let page = self.session.page_candidates();
-        self.cands = page.iter().map(|(_, t)| CString::new(t.replace('\0', "")).unwrap_or_default()).collect();
+        self.cands = page.iter().map(|(_, t)| to_cstring(t)).collect();
         self.labels = page.iter().map(|(k, _)| CString::new(k.to_string()).unwrap_or_default()).collect();
-        self.title = CString::new(self.session.title().replace('\0', "")).unwrap_or_default();
-        self.reading = CString::new(self.session.reading().replace('\0', "")).unwrap_or_default();
+        self.title = to_cstring(&self.session.title());
+        self.reading = to_cstring(&self.session.reading());
         // SAFETY: as above.
         self.infos = match unsafe { self.engine.as_ref() } {
             Some(eng) => self.session.page_info(&eng.engine),
@@ -539,19 +568,31 @@ fn load_quick_text(session: &mut Session, e: &ZhuinEngine) {
     session.set_quick_codes(codes);
 }
 
-/// Re-read `quick_text.tsv` (after it was edited).
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_reload_quick_text(s: *mut ZhuinSession) {
-    guard((), || {
-        if let Some(s) = sess(s) {
-            let e = &*s.engine;
-            load_quick_text(&mut s.session, e);
-            s.sync();
+ffi_session_mut!(
+    /// Re-read `quick_text.tsv` (after it was edited).
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_reload_quick_text() -> () = ();
+    |s, e| load_quick_text(&mut s.session, e)
+);
+
+fn load_and_compact(
+    engine: &mut Engine,
+    path: &std::path::Path,
+    compact: bool,
+    slack: usize,
+    load: impl FnOnce(&mut Engine, BufReader<std::fs::File>) -> std::io::Result<usize>,
+    len: impl FnOnce(&Engine) -> usize,
+    save: impl FnOnce(&Engine, &mut std::io::BufWriter<std::fs::File>) -> std::io::Result<()>,
+) {
+    if let Ok(f) = std::fs::File::open(path) {
+        if let Ok(lines) = load(engine, BufReader::new(f)) {
+            if compact && lines > len(engine) + slack {
+                rewrite_unlocked(path, |w| save(engine, w));
+            }
         }
-    })
+    }
 }
 
 /// Load the learning files next to `user` (user.tsv, picks.tsv, last_choice.tsv). Programs append
@@ -562,29 +603,9 @@ pub unsafe extern "C" fn zhuin_session_reload_quick_text(s: *mut ZhuinSession) {
 fn load_learning(engine: &mut Engine, user: &std::path::Path) {
     let lock = ProcessFileLock::acquire(LOAD_LOCK_MS);
     let compact = lock.is_some();
-    let picks = user.with_file_name("picks.tsv");
-    let last = user.with_file_name("last_choice.tsv");
-    if let Ok(f) = std::fs::File::open(user) {
-        if let Ok(lines) = engine.load_user(BufReader::new(f)) {
-            if compact && lines > engine.user_sequences() + 2000 {
-                rewrite_unlocked(user, |w| engine.save_user(w));
-            }
-        }
-    }
-    if let Ok(f) = std::fs::File::open(&picks) {
-        if let Ok(lines) = engine.load_picks(BufReader::new(f)) {
-            if compact && lines > engine.picks_len() + 1000 {
-                rewrite_unlocked(&picks, |w| engine.save_picks(w));
-            }
-        }
-    }
-    if let Ok(f) = std::fs::File::open(&last) {
-        if let Ok(lines) = engine.load_last_choices(BufReader::new(f)) {
-            if compact && lines > engine.last_choices_len() + 1000 {
-                rewrite_unlocked(&last, |w| engine.save_last_choices(w));
-            }
-        }
-    }
+    load_and_compact(engine, user, compact, 2000, |e, r| e.load_user(r), Engine::user_sequences, |e, w| e.save_user(w));
+    load_and_compact(engine, &user.with_file_name("picks.tsv"), compact, 1000, |e, r| e.load_picks(r), Engine::picks_len, |e, w| e.save_picks(w));
+    load_and_compact(engine, &user.with_file_name("last_choice.tsv"), compact, 1000, |e, r| e.load_last_choices(r), Engine::last_choices_len, |e, w| e.save_last_choices(w));
 }
 
 /// Replace a file through a unique temporary file in the same folder. Call with the
@@ -613,27 +634,20 @@ fn persist(eng: &mut ZhuinEngine) {
     let Some(p) = eng.user_file.clone() else {
         return; // AppContainer or read-only mode: no user file configured.
     };
-    if !lines.is_empty() && eng.retry_user.len() + lines.len() <= MAX_RETRY_BYTES {
-        eng.retry_user.push_str(&lines);
-    }
-    if !picks.is_empty() && eng.retry_picks.len() + picks.len() <= MAX_RETRY_BYTES {
-        eng.retry_picks.push_str(&picks);
-    }
-    if !last.is_empty() && eng.retry_last.len() + last.len() <= MAX_RETRY_BYTES {
-        eng.retry_last.push_str(&last);
+    for (dst, src) in [(&mut eng.retry_user, lines), (&mut eng.retry_picks, picks), (&mut eng.retry_last, last)] {
+        if !src.is_empty() && dst.len() + src.len() <= MAX_RETRY_BYTES {
+            dst.push_str(&src);
+        }
     }
     if eng.retry_user.is_empty() && eng.retry_picks.is_empty() && eng.retry_last.is_empty() {
         return;
     }
     let Some(_lock) = ProcessFileLock::acquire(KEY_LOCK_MS) else { return };
-    if !eng.retry_user.is_empty() && append(&p, &eng.retry_user) {
-        eng.retry_user.clear();
-    }
-    if !eng.retry_picks.is_empty() && append(&p.with_file_name("picks.tsv"), &eng.retry_picks) {
-        eng.retry_picks.clear();
-    }
-    if !eng.retry_last.is_empty() && append(&p.with_file_name("last_choice.tsv"), &eng.retry_last) {
-        eng.retry_last.clear();
+    let (picks_p, last_p) = (p.with_file_name("picks.tsv"), p.with_file_name("last_choice.tsv"));
+    for (path, retry) in [(p, &mut eng.retry_user), (picks_p, &mut eng.retry_picks), (last_p, &mut eng.retry_last)] {
+        if !retry.is_empty() && append(&path, retry) {
+            retry.clear();
+        }
     }
 }
 
@@ -682,18 +696,14 @@ pub unsafe extern "C" fn zhuin_session_free(s: *mut ZhuinSession) {
     })
 }
 
-/// Clear the session's rolling document history and LM context (e.g., on secure/password fields).
-///
-/// # Safety
-/// `s` must be valid or NULL.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_clear_history(s: *mut ZhuinSession) {
-    guard((), || {
-        if let Some(s) = sess(s) {
-            s.session.clear_history();
-        }
-    })
-}
+ffi_session_get!(
+    /// Clear the session's rolling document history and LM context (e.g., on secure/password fields).
+    ///
+    /// # Safety
+    /// `s` must be valid or NULL.
+    zhuin_session_clear_history() -> () = ();
+    |s| s.session.clear_history()
+);
 
 /// Configure the session. `select_keys` (e.g. "123456789" or "asdfghjkl") are the
 /// keys that pick candidates; `per_page` is capped by their number.
@@ -747,37 +757,29 @@ fn to_key(code: u32) -> Option<Key> {
     })
 }
 
-/// Feed a key: a printable ASCII character as on a US keyboard without Shift
-/// (letters lowercase), or a `ZHUIN_KEY_*` code. Returns 1 if the key was
-/// consumed, 0 if the application should handle it (first insert any text
-/// from `zhuin_session_commit`).
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_key(s: *mut ZhuinSession, key: u32, shift: i32) -> i32 {
-    guard(0, || {
-        let Some(s) = sess(s) else { return 0 };
+ffi_session_mut!(
+    /// Feed a key: a printable ASCII character as on a US keyboard without Shift
+    /// (letters lowercase), or a `ZHUIN_KEY_*` code. Returns 1 if the key was
+    /// consumed, 0 if the application should handle it (first insert any text
+    /// from `zhuin_session_commit`).
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_key(key: u32, shift: i32) -> i32 = 0, persist;
+    |s, e| {
         let Some(k) = to_key(key) else { return 0 };
-        let eng = &mut (*s.engine);
-        let handled = s.session.handle_key(&mut eng.engine, k, shift != 0);
-        persist(eng);
-        s.sync();
-        handled as i32
-    })
-}
+        s.session.handle_key(&mut e.engine, k, shift != 0) as i32
+    }
+);
 
-/// Would `zhuin_session_key` consume this key now? (No side effects; for key *tests*.)
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_would_handle(s: *mut ZhuinSession, key: u32, shift: i32) -> i32 {
-    guard(0, || {
-        let Some(s) = sess(s) else { return 0 };
-        to_key(key).map_or(0, |k| s.session.would_handle(k, shift != 0) as i32)
-    })
-}
+ffi_session_get!(
+    /// Would `zhuin_session_key` consume this key now? (No side effects; for key *tests*.)
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_would_handle(key: u32, shift: i32) -> i32 = 0;
+    |s| to_key(key).map_or(0, |k| s.session.would_handle(k, shift != 0) as i32)
+);
 
 /// Learn from the user's choices (1, default) or not (0). Off also ignores what was learned
 /// before (it is kept on disk and used again when turned back on). User words are unaffected.
@@ -844,362 +846,292 @@ pub unsafe extern "C" fn zhuin_session_set_mixed_english(s: *mut ZhuinSession, o
     zhuin_session_set_option(s, c"mixed_english".as_ptr(), on);
 }
 
-/// Full-width (1) or half-width (0, default) Chinese mode.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_set_full_width(s: *mut ZhuinSession, on: i32) {
-    guard((), || {
-        if let Some(s) = sess(s) {
-            let mut o = s.session.options().clone();
-            o.full_width = on != 0;
-            s.session.set_options(o);
-            s.sync();
-        }
-    })
-}
+ffi_session_get!(
+    /// Full-width (1) or half-width (0, default) Chinese mode.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_set_full_width(on: i32) -> () = ();
+    |s| {
+        let mut o = s.session.options().clone();
+        o.full_width = on != 0;
+        s.session.set_options(o);
+        s.sync();
+    }
+);
 
-/// Ctrl(+Shift)+`key` (US layout key without Shift, e.g. ',' or '['): Chinese punctuation.
-/// Returns 1 if consumed. Check with `zhuin_session_would_handle_ctrl` in key *tests*.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_ctrl_key(s: *mut ZhuinSession, key: u32, shift: i32) -> i32 {
-    guard(0, || {
-        let Some(s) = sess(s) else { return 0 };
+ffi_session_mut!(
+    /// Ctrl(+Shift)+`key` (US layout key without Shift, e.g. ',' or '['): Chinese punctuation.
+    /// Returns 1 if consumed. Check with `zhuin_session_would_handle_ctrl` in key *tests*.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_ctrl_key(key: u32, shift: i32) -> i32 = 0, persist;
+    |s, e| {
         let Some(c) = char::from_u32(key).filter(|c| c.is_ascii_graphic()) else { return 0 };
-        let eng = &mut (*s.engine);
-        let handled = s.session.ctrl_key(&mut eng.engine, c, shift != 0);
-        persist(eng);
+        s.session.ctrl_key(&mut e.engine, c, shift != 0) as i32
+    }
+);
+
+ffi_session_mut!(
+    /// Mouse click on row `row` (0-based) of the current page of the candidate list or symbol menu.
+    /// Returns 1 if a list was open. Then fetch `zhuin_session_commit` / preedit as after a key.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_select_row(row: u32) -> i32 = 0, persist;
+    |s, e| s.session.select_row(&mut e.engine, row as usize) as i32
+);
+
+ffi_session_mut!(
+    /// Show the next (`delta` > 0) or previous (`delta` < 0) page of the open list (mouse wheel,
+    /// clickable page arrows). Returns 1 if a list was open.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_turn_page(delta: i32) -> i32 = 0;
+    |s, e| s.session.turn_page(&mut e.engine, delta) as i32
+);
+
+ffi_session_mut!(
+    /// Right-click on row `row` of the candidate list: show that candidate's actions (use, pin as
+    /// a user word, forget what was learned, copy) in the list. Returns 1 if they opened.
+    /// After picking "copy", `zhuin_session_clipboard` holds the text.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_candidate_menu(row: u32) -> i32 = 0;
+    |s, e| s.session.open_candidate_menu(&mut e.engine, row as usize) as i32
+);
+
+ffi_session_get!(
+    /// Kind of candidate `i` on the page (low byte: 0 other, 1 word, 2 single character, 3 emoji,
+    /// 4 English, 5 number) with flags 0x100 (the user's own word) and 0x200 (picked before).
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_candidate_info(i: u32) -> u32 = 0;
+    |s| s.infos.get(i as usize).copied().unwrap_or(0)
+);
+
+ffi_session_get!(
+    /// Bopomofo of the word whose candidates are listed (e.g. "ㄍㄜˋ"), "" for other lists.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_reading() -> *const c_char = std::ptr::null();
+    |s| s.reading.as_ptr()
+);
+
+ffi_session_get!(
+    /// Columns of the expanded candidate grid, 0 for a normal list. Rows are laid out left to
+    /// right, top to bottom; only the highlighted row has select-key labels.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_grid_cols() -> u32 = 0;
+    |s| s.session.grid_cols() as u32
+);
+
+ffi_session_mut!(
+    /// Expand the candidate list into a grid or back (same as Tab). Returns 1 if a list was open.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_toggle_grid() -> i32 = 0;
+    |s, e| s.session.toggle_grid(&mut e.engine) as i32
+);
+
+ffi_session_get!(
+    /// Text the user just asked to copy (UTF-8), or "" — valid until the next session call.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_clipboard() -> *const c_char = std::ptr::null();
+    |s| s.clipboard.as_ptr()
+);
+
+ffi_session_get!(
+    /// Would `zhuin_session_ctrl_key` consume this key? (No side effects.)
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_would_handle_ctrl(key: u32, shift: i32) -> i32 = 0;
+    |s| char::from_u32(key).filter(|c| c.is_ascii_graphic()).map_or(0, |c| s.session.would_handle_ctrl(c, shift != 0) as i32)
+);
+
+ffi_session_get!(
+    /// Title of the open list: the symbol category (e.g. "括號 (2/8)"), "" for ordinary candidates.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_title() -> *const c_char = std::ptr::null();
+    |s| s.title.as_ptr()
+);
+
+ffi_session_mut!(
+    /// Commit everything in the buffer (e.g. on focus loss). Fetch the text with `zhuin_session_commit`.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_flush() -> () = (), persist;
+    |s, e| s.session.flush(&mut e.engine)
+);
+
+ffi_session_get!(
+    /// Discard the buffer without committing.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_reset() -> () = ();
+    |s| {
+        s.session.reset();
         s.sync();
-        handled as i32
-    })
-}
+    }
+);
 
-/// Mouse click on row `row` (0-based) of the current page of the candidate list or symbol menu.
-/// Returns 1 if a list was open. Then fetch `zhuin_session_commit` / preedit as after a key.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_select_row(s: *mut ZhuinSession, row: u32) -> i32 {
-    guard(0, || {
-        let Some(s) = sess(s) else { return 0 };
-        let eng = &mut (*s.engine);
-        let r = s.session.select_row(&mut eng.engine, row as usize);
-        persist(eng);
-        s.sync();
-        r as i32
-    })
-}
-
-/// Show the next (`delta` > 0) or previous (`delta` < 0) page of the open list (mouse wheel,
-/// clickable page arrows). Returns 1 if a list was open.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_turn_page(s: *mut ZhuinSession, delta: i32) -> i32 {
-    guard(0, || {
-        let Some(s) = sess(s) else { return 0 };
-        let eng = &mut (*s.engine);
-        let r = s.session.turn_page(&mut eng.engine, delta);
-        s.sync();
-        r as i32
-    })
-}
-
-/// Right-click on row `row` of the candidate list: show that candidate's actions (use, pin as
-/// a user word, forget what was learned, copy) in the list. Returns 1 if they opened.
-/// After picking "copy", `zhuin_session_clipboard` holds the text.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_candidate_menu(s: *mut ZhuinSession, row: u32) -> i32 {
-    guard(0, || {
-        let Some(s) = sess(s) else { return 0 };
-        let eng = &mut (*s.engine);
-        let r = s.session.open_candidate_menu(&mut eng.engine, row as usize);
-        s.sync();
-        r as i32
-    })
-}
-
-/// Kind of candidate `i` on the page (low byte: 0 other, 1 word, 2 single character, 3 emoji,
-/// 4 English, 5 number) with flags 0x100 (the user's own word) and 0x200 (picked before).
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_candidate_info(s: *mut ZhuinSession, i: u32) -> u32 {
-    guard(0, || sess(s).and_then(|s| s.infos.get(i as usize).copied()).unwrap_or(0))
-}
-
-/// Bopomofo of the word whose candidates are listed (e.g. "ㄍㄜˋ"), "" for other lists.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_reading(s: *mut ZhuinSession) -> *const c_char {
-    guard(std::ptr::null(), || sess(s).map_or(std::ptr::null(), |s| s.reading.as_ptr()))
-}
-
-/// Columns of the expanded candidate grid, 0 for a normal list. Rows are laid out left to
-/// right, top to bottom; only the highlighted row has select-key labels.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_grid_cols(s: *mut ZhuinSession) -> u32 {
-    guard(0, || sess(s).map_or(0, |s| s.session.grid_cols() as u32))
-}
-
-/// Expand the candidate list into a grid or back (same as Tab). Returns 1 if a list was open.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_toggle_grid(s: *mut ZhuinSession) -> i32 {
-    guard(0, || {
-        let Some(s) = sess(s) else { return 0 };
-        let eng = &mut (*s.engine);
-        let r = s.session.toggle_grid(&mut eng.engine);
-        s.sync();
-        r as i32
-    })
-}
-
-/// Text the user just asked to copy (UTF-8), or "" — valid until the next session call.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_clipboard(s: *mut ZhuinSession) -> *const c_char {
-    guard(std::ptr::null(), || sess(s).map_or(std::ptr::null(), |s| s.clipboard.as_ptr()))
-}
-
-/// Would `zhuin_session_ctrl_key` consume this key? (No side effects.)
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_would_handle_ctrl(s: *mut ZhuinSession, key: u32, shift: i32) -> i32 {
-    guard(0, || {
-        let Some(s) = sess(s) else { return 0 };
-        let Some(c) = char::from_u32(key).filter(|c| c.is_ascii_graphic()) else { return 0 };
-        s.session.would_handle_ctrl(c, shift != 0) as i32
-    })
-}
-
-/// Title of the open list: the symbol category (e.g. "括號 (2/8)"), "" for ordinary candidates.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_title(s: *mut ZhuinSession) -> *const c_char {
-    guard(std::ptr::null(), || sess(s).map_or(std::ptr::null(), |s| s.title.as_ptr()))
-}
-
-/// Commit everything in the buffer (e.g. on focus loss). Fetch the text with `zhuin_session_commit`.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_flush(s: *mut ZhuinSession) {
-    guard((), || {
-        let Some(s) = sess(s) else { return };
-        let eng = &mut (*s.engine);
-        s.session.flush(&mut eng.engine);
-        persist(eng);
-        s.sync();
-    })
-}
-
-/// Discard the buffer without committing.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_reset(s: *mut ZhuinSession) {
-    guard((), || {
-        if let Some(s) = sess(s) {
-            s.session.reset();
-            s.sync();
-        }
-    })
-}
-
-/// Text to insert into the application; clears it. Valid until the next call to this function.
-/// Never NULL for a valid session ("" if nothing).
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_commit(s: *mut ZhuinSession) -> *const c_char {
-    guard(std::ptr::null(), || {
-        let Some(s) = sess(s) else { return std::ptr::null() };
-        s.commit = CString::new(s.session.take_commit().replace('\0', "")).unwrap_or_default();
+ffi_session_get!(
+    /// Text to insert into the application; clears it. Valid until the next call to this function.
+    /// Never NULL for a valid session ("" if nothing).
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_commit() -> *const c_char = std::ptr::null();
+    |s| {
+        s.commit = to_cstring(&s.session.take_commit());
         s.commit.as_ptr()
-    })
-}
+    }
+);
 
-/// Where the caret goes with the text just taken from `zhuin_session_commit`: < 0 = that many
-/// UTF-16 units before the end of the inserted text (the composition ended inside a bracket
-/// pair); > 0 = the text is a closing bracket: if the same character follows the caret, move
-/// past it instead of inserting; 0 = after the text. Cleared by the call.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_caret_move(s: *mut ZhuinSession) -> i32 {
-    guard(0, || sess(s).map_or(0, |s| s.session.take_caret_move()))
-}
+ffi_session_get!(
+    /// Where the caret goes with the text just taken from `zhuin_session_commit`: < 0 = that many
+    /// UTF-16 units before the end of the inserted text (the composition ended inside a bracket
+    /// pair); > 0 = the text is a closing bracket: if the same character follows the caret, move
+    /// past it instead of inserting; 0 = after the text. Cleared by the call.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_caret_move() -> i32 = 0;
+    |s| s.session.take_caret_move()
+);
 
-/// The selection (Shift+arrows while composing) in the preedit, UTF-16 units: returns 1 and
-/// sets `start` / `end`, or 0 when nothing is selected.
-///
-/// # Safety
-/// `s` must be valid; `start` / `end` valid pointers or NULL.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_selection(s: *mut ZhuinSession, start: *mut u32, end: *mut u32) -> i32 {
-    guard(0, || {
-        let Some((a, b)) = sess(s).and_then(|s| s.session.selection_utf16()) else { return 0 };
-        if !start.is_null() {
-            *start = a as u32;
-        }
-        if !end.is_null() {
-            *end = b as u32;
-        }
-        1
-    })
-}
+ffi_session_get!(
+    /// The selection (Shift+arrows while composing) in the preedit, UTF-16 units: returns 1 and
+    /// sets `start` / `end`, or 0 when nothing is selected.
+    ///
+    /// # Safety
+    /// `s` must be valid; `start` / `end` valid pointers or NULL.
+    zhuin_session_selection(start: *mut u32, end: *mut u32) -> i32 = 0;
+    |s| write_range(s.session.selection_utf16(), start, end)
+);
 
-/// The word at the cursor (the one the candidate list is open for, or would open for after the
-/// cursor was moved into the composition) in the preedit, UTF-16 units: 1 and start/end, or 0.
-///
-/// # Safety
-/// `s` must be valid; `start` and `end` may be null.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_cursor_word(s: *mut ZhuinSession, start: *mut u32, end: *mut u32) -> i32 {
-    guard(0, || {
-        let Some((a, b)) = sess(s).and_then(|s| s.session.cursor_word_utf16()) else { return 0 };
-        if !start.is_null() {
-            *start = a as u32;
-        }
-        if !end.is_null() {
-            *end = b as u32;
-        }
-        1
-    })
-}
+ffi_session_get!(
+    /// The word at the cursor (the one the candidate list is open for, or would open for after the
+    /// cursor was moved into the composition) in the preedit, UTF-16 units: 1 and start/end, or 0.
+    ///
+    /// # Safety
+    /// `s` must be valid; `start` and `end` may be null.
+    zhuin_session_cursor_word(start: *mut u32, end: *mut u32) -> i32 = 0;
+    |s| write_range(s.session.cursor_word_utf16(), start, end)
+);
 
-/// A short message to show once ("已加入自訂詞彙：…"), "" if none; cleared by the call. Valid
-/// until the next call to this function.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_notice(s: *mut ZhuinSession) -> *const c_char {
-    guard(std::ptr::null(), || {
-        let Some(s) = sess(s) else { return std::ptr::null() };
-        s.reading_notice_swap()
-    })
-}
+ffi_session_get!(
+    /// A short message to show once ("已加入自訂詞彙：…"), "" if none; cleared by the call. Valid
+    /// until the next call to this function.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_notice() -> *const c_char = std::ptr::null();
+    |s| s.reading_notice_swap()
+);
 
-/// 1 while a composition is active.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_composing(s: *mut ZhuinSession) -> i32 {
-    guard(0, || sess(s).map_or(0, |s| s.session.is_composing() as i32))
-}
+ffi_session_get!(
+    /// 1 while a composition is active.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_composing() -> i32 = 0;
+    |s| s.session.is_composing() as i32
+);
 
-/// Preedit text (converted sentence + Bopomofo being typed). Valid until the next key.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_preedit(s: *mut ZhuinSession) -> *const c_char {
-    guard(std::ptr::null(), || sess(s).map_or(std::ptr::null(), |s| s.preedit.as_ptr()))
-}
+ffi_session_get!(
+    /// Preedit text (converted sentence + Bopomofo being typed). Valid until the next key.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_preedit() -> *const c_char = std::ptr::null();
+    |s| s.preedit.as_ptr()
+);
 
-/// Caret position inside the preedit, in UTF-16 code units.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_cursor(s: *mut ZhuinSession) -> u32 {
-    guard(0, || sess(s).map_or(0, |s| s.session.cursor_utf16() as u32))
-}
+ffi_session_get!(
+    /// Caret position inside the preedit, in UTF-16 code units.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_cursor() -> u32 = 0;
+    |s| s.session.cursor_utf16() as u32
+);
 
-/// 1 while the candidate list is open.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_choosing(s: *mut ZhuinSession) -> i32 {
-    guard(0, || sess(s).map_or(0, |s| s.session.is_choosing() as i32))
-}
+ffi_session_get!(
+    /// 1 while the candidate list is open.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_choosing() -> i32 = 0;
+    |s| s.session.is_choosing() as i32
+);
 
-/// Number of candidates on the current page.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_candidate_count(s: *mut ZhuinSession) -> u32 {
-    guard(0, || sess(s).map_or(0, |s| s.cands.len() as u32))
-}
+ffi_session_get!(
+    /// Number of candidates on the current page.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_candidate_count() -> u32 = 0;
+    |s| s.cands.len() as u32
+);
 
-/// Candidate `i` of the current page (UTF-8), or NULL.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_candidate_text(s: *mut ZhuinSession, i: u32) -> *const c_char {
-    guard(std::ptr::null(), || {
-        sess(s).and_then(|s| s.cands.get(i as usize)).map_or(std::ptr::null(), |c| c.as_ptr())
-    })
-}
+ffi_session_get!(
+    /// Candidate `i` of the current page (UTF-8), or NULL.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_candidate_text(i: u32) -> *const c_char = std::ptr::null();
+    |s| s.cands.get(i as usize).map_or(std::ptr::null(), |c| c.as_ptr())
+);
 
-/// Select key label of row `i` (e.g. "1" or "a"), or NULL.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_candidate_label(s: *mut ZhuinSession, i: u32) -> *const c_char {
-    guard(std::ptr::null(), || {
-        sess(s).and_then(|s| s.labels.get(i as usize)).map_or(std::ptr::null(), |c| c.as_ptr())
-    })
-}
+ffi_session_get!(
+    /// Select key label of row `i` (e.g. "1" or "a"), or NULL.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_candidate_label(i: u32) -> *const c_char = std::ptr::null();
+    |s| s.labels.get(i as usize).map_or(std::ptr::null(), |c| c.as_ptr())
+);
 
-/// Highlighted row within the page (`UINT32_MAX` when no row is highlighted, e.g. associated phrases).
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_candidate_selected(s: *mut ZhuinSession) -> u32 {
-    guard(0, || sess(s).map_or(0, |s| s.session.selected() as u32))
-}
+ffi_session_get!(
+    /// Highlighted row within the page (`UINT32_MAX` when no row is highlighted, e.g. associated phrases).
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_candidate_selected() -> u32 = 0;
+    |s| s.session.selected() as u32
+);
 
-/// Current page (0-based) and page count.
-///
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_page(s: *mut ZhuinSession) -> u32 {
-    guard(0, || sess(s).map_or(0, |s| s.session.page() as u32))
-}
+ffi_session_get!(
+    /// Current page (0-based) and page count.
+    ///
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_page() -> u32 = 0;
+    |s| s.session.page() as u32
+);
 
-/// # Safety
-/// `s` must be valid.
-#[no_mangle]
-pub unsafe extern "C" fn zhuin_session_page_count(s: *mut ZhuinSession) -> u32 {
-    guard(0, || sess(s).map_or(0, |s| s.session.page_count() as u32))
-}
+ffi_session_get!(
+    /// # Safety
+    /// `s` must be valid.
+    zhuin_session_page_count() -> u32 = 0;
+    |s| s.session.page_count() as u32
+);
 
 #[cfg(test)]
 mod tests {

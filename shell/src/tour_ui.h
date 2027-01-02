@@ -45,7 +45,6 @@ class TourUI : public ThemedUI {
   void SetSize(float wDip, float hDip);
   bool RefreshTextScale();
   float BodySize() const { return 15.0f * ts_; }
-  void EditColors(COLORREF* bg, COLORREF* text) const;
 
   // Step state & interactive feedback from settings_app.cpp.
   int Step() const { return step_; }
@@ -136,15 +135,14 @@ class TourUI : public ThemedUI {
     std::vector<Item> items;
   };
 
-  struct Palette;
-
   bool CreateFormats();
   void ReleaseFormats();
   void BuildSteps();
   void Layout();
-  Palette Colors() const;
-  float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const;
-  float MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, float width) const;
+  float Measure(const std::wstring& s, IDWriteTextFormat* fmt) const { return ThemedUI::Measure(dwrite_, s, fmt); }
+  float MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, float width) const {
+    return ThemedUI::MeasureWrapped(dwrite_, s, fmt, width, 60.0f);
+  }
   float ItemTextRight(const Item& it) const;
   float ContentHeight() const;
   void ClampScroll();

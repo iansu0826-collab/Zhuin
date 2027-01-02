@@ -25,6 +25,7 @@ USAGE:
   zhuin candidates --model <dir> --keys <dachen keys> [--toneless]   (candidate list for the word at the end; uppercase = Shift+letter)
   zhuin convert --model <dir> (--keys <dachen keys> | --zhuyin <ㄋㄧˇ ㄏㄠˇ>) [--toneless] [--nbest N] [--user <learning file>] [--words <user_words.tsv>]
   zhuin prune   --model <dir> --out <out.bin> [--bigram-min N] [--trigram-min N]   (compact pruned model.bin for WASM/web)
+  zhuin pack-zhn4 --model <dir> --out <out.bin>   (convert ZHN3 model.bin to zero-copy ZHN4 format)
 ";
 
 fn die(msg: &str) -> ! {
@@ -60,25 +61,12 @@ fn req(args: &[String], name: &str) -> String {
 
 fn load_rerank(engine: &zhuin_core::Engine, dir: &Path, args: &[String]) {
     let t = std::time::Instant::now();
-    let (mut r, kind) = if zhuin_core::zlm::ZlmScorer::has_model(dir) {
-        let scorer = zhuin_core::zlm::ZlmScorer::load_dir(dir).unwrap_or_else(|e| die(&format!("rerank (ZLM1): {e}")));
-        let mut r = zhuin_core::rerank::Rerank::new(Box::new(scorer));
-        r.weight = zhuin_core::zlm::ZLM_DEFAULT_WEIGHT;
-        (r, "ZLM1")
-    } else {
-        #[cfg(feature = "rerank")]
-        {
-            let scorer = zhuin_core::rerank::OnnxScorer::load(dir, 4).unwrap_or_else(|e| die(&format!("rerank (ONNX): {e}")));
-            (zhuin_core::rerank::Rerank::new(Box::new(scorer)), "ONNX")
-        }
-        #[cfg(not(feature = "rerank"))]
-        {
-            die(&format!(
-                "no rerank.zlm/best.zlm + vocab.tsv in {} (and ONNX fallback needs `--features rerank`)",
-                dir.display()
-            ));
-        }
-    };
+    if !zhuin_core::zlm::ZlmScorer::has_model(dir) {
+        die(&format!("no rerank.zlm/best.zlm + vocab.tsv in {}", dir.display()));
+    }
+    let scorer = zhuin_core::zlm::ZlmScorer::load_dir(dir).unwrap_or_else(|e| die(&format!("rerank (ZLM1): {e}")));
+    let mut r = zhuin_core::rerank::Rerank::new(Box::new(scorer));
+    r.weight = zhuin_core::zlm::ZLM_DEFAULT_WEIGHT;
     let num = |name: &str| flag(args, name).and_then(|s| s.parse::<usize>().ok());
     r.weight = flag(args, "--rerank-weight").and_then(|s| s.parse().ok()).unwrap_or(r.weight);
     r.nbest = num("--rerank-nbest").unwrap_or(r.nbest);
@@ -90,7 +78,7 @@ fn load_rerank(engine: &zhuin_core::Engine, dir: &Path, args: &[String]) {
         usize::MAX // the limit is for a key at a time, not for a whole sentence at once
     });
     r.refine = num("--rerank-refine").unwrap_or(r.refine);
-    eprintln!("rerank ({kind}): loaded in {:.2}ms (weight {}, {} / {} toneless of {}, then {})", t.elapsed().as_secs_f64() * 1000.0, r.weight, r.nbest, r.nbest_toneless, r.pool, r.refine);
+    eprintln!("rerank (ZLM1): loaded in {:.2}ms (weight {}, {} / {} toneless of {}, then {})", t.elapsed().as_secs_f64() * 1000.0, r.weight, r.nbest, r.nbest_toneless, r.pool, r.refine);
     let _ = engine.rerank.set(r);
 }
 
@@ -296,7 +284,7 @@ fn main() -> std::io::Result<()> {
             if has(rest, "--strict-light") {
                 engine.opts.light_tone_lenient = false; // the setting "light tones with any tone" off
             }
-            // --rerank <dir>: rerank the n-best with rerank.onnx in <dir> (feature `rerank`)
+            // --rerank <dir>: rerank the n-best with ZLM1 in <dir>
             if let Some(dir) = flag(rest, "--rerank") {
                 load_rerank(&engine, Path::new(&dir), rest);
             }
@@ -478,6 +466,21 @@ fn main() -> std::io::Result<()> {
                     println!("{}. {}  ({:.2})", i + 1, c.text, c.score);
                 }
             }
+        }
+        "pack-zhn4" => {
+            let model_dir = req(rest, "--model");
+            let out_path = req(rest, "--out");
+            let (lex, lm) = zhuin_core::model::open_model(&Path::new(&model_dir).join("model.bin"))?;
+            if let Some(p) = Path::new(&out_path).parent() {
+                if !p.as_os_str().is_empty() {
+                    fs::create_dir_all(p)?;
+                }
+            }
+            let mut w = BufWriter::new(File::create(&out_path)?);
+            zhuin_core::model::write_bin(&lex, &lm, &mut w)?;
+            drop(w);
+            let sz = fs::metadata(&out_path)?.len() as f64 / (1024.0 * 1024.0);
+            eprintln!("packed {} -> {} ({:.2} MB, ZHN4 zero-copy lexicon)", model_dir, out_path, sz);
         }
         "prune" => {
             let model_dir = req(rest, "--model");

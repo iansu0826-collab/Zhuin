@@ -207,7 +207,7 @@ pub struct Segment {
     pub syl_ends: Vec<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Candidate {
     pub text: String,
     pub segments: Vec<Segment>,
@@ -396,8 +396,9 @@ fn nodes_by_start(nodes: &[Node], n: usize) -> Vec<Vec<u32>> {
 fn merge_states(hyps: &mut [Hyp], mut list: Vec<u32>, limit: usize, state: impl Fn(&[Hyp], u32) -> (u32, u32)) -> Vec<u32> {
     list.sort_by(|&a, &b| hyps[b as usize].score.total_cmp(&hyps[a as usize].score));
     // state -> (score of its best, last one chained, how many are chained)
-    let mut seen: HashMap<(u32, u32), (f64, u32, usize)> = HashMap::new();
-    let mut out: Vec<u32> = Vec::new();
+    let mut seen: crate::fxhash::FastMap<(u32, u32), (f64, u32, usize)> = crate::fxhash::FastMap::default();
+    seen.reserve(limit);
+    let mut out: Vec<u32> = Vec::with_capacity(limit);
     for h in list {
         let score = hyps[h as usize].score;
         match seen.entry(state(hyps, h)) {
@@ -732,7 +733,10 @@ impl Engine {
             .lines()
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .flat_map(crate::bopomofo::parse_reading);
-        let from_lex = lex.real_entries().flat_map(|e| e.reading.iter().copied()).collect::<Vec<_>>();
+        let from_lex = lex
+            .valid_toneless_syllables()
+            .into_iter()
+            .filter_map(Syllable::try_from_raw);
         for s in builtin.chain(from_lex) {
             let t = s.toneless();
             valid_syl.insert(t.raw());
@@ -1287,12 +1291,12 @@ impl Engine {
     /// The `n_best` best different texts of a finished search whose last position holds `ends`.
     fn candidates(&self, nodes: &[Node], hyps: &[Hyp], ends: &[u32], n_best: usize) -> Vec<Candidate> {
         let mut out: Vec<Candidate> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut seen: crate::fxhash::FastMap<String, ()> = crate::fxhash::FastMap::default();
         let word = |i: u32| nodes[i as usize].text.as_deref().unwrap_or_else(|| self.lex.word_str(nodes[i as usize].word));
         let mut paths = 0;
         k_best(hyps, ends, |path, score| {
             let text: String = path.iter().map(|&i| word(i)).collect();
-            if seen.insert(text.clone()) {
+            if seen.insert(text.clone(), ()).is_none() {
                 let segment = |&i: &u32| {
                     let nd = &nodes[i as usize];
                     Segment {
@@ -1556,7 +1560,7 @@ impl Engine {
                     }
                     let e = self.lex.entry(eid);
                     let mut penalty = if len == 1 && *real_typo && !deliberate { cost + lone_typo } else { *cost };
-                    let ok = (0..len).all(|j| match self.tone_match_at(input, s, e, j, len) {
+                    let ok = (0..len).all(|j| match self.tone_match_at(input, s, &e, j, len) {
                         Some(p) => {
                             penalty += p;
                             true
@@ -1604,7 +1608,8 @@ impl Engine {
         let Some(id) = self.lex.word_id(c.encode_utf8(&mut buf)) else { return false };
         let want = syl.toneless().raw();
         self.lex.word_entry_ids(id).any(|eid| {
-            let r = &self.lex.entry(eid).reading;
+            let e = self.lex.entry(eid);
+            let r = &e.reading;
             r.len() == 1 && r[0].toneless().raw() == want && r[0].tone() == tone
         })
     }
@@ -1664,7 +1669,7 @@ impl Engine {
             let Some(id) = self.lex.exact_word_id(word).filter(|&id| id > UNK && self.lex.has_entries(id)) else {
                 continue;
             };
-            let total = self.lex.word_totals().get(id as usize).copied().unwrap_or(0.0);
+            let total = self.lex.word_total(id);
             // `add` adds to the count of a reading that is there.
             let missing = match self.lex.find_entry(id, &reading) {
                 Some(eid) => {
@@ -2782,7 +2787,7 @@ impl Engine {
                                 continue;
                             }
                             let mut pen = next_cost;
-                            let ok = (0..slen).all(|j| match self.tone_match_at(&next_syls, 0, e, j, slen) {
+                            let ok = (0..slen).all(|j| match self.tone_match_at(&next_syls, 0, &e, j, slen) {
                                 Some(p) => {
                                     pen += p;
                                     true

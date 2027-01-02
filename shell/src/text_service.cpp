@@ -106,6 +106,11 @@ bool IsDefaultDesktop() {
 
 bool KeyDown(int vk) { return (GetKeyState(vk) & 0x8000) != 0; }
 
+bool NoOtherModifierOrButton() {
+  return !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) && !KeyDown(VK_LWIN) && !KeyDown(VK_RWIN) &&
+         !KeyDown(VK_LBUTTON) && !KeyDown(VK_RBUTTON) && !KeyDown(VK_MBUTTON);
+}
+
 const ULONG_PTR kInjectedArrow = 0x5A48494E;  // "ZHIN": our own arrow presses (see PressArrows)
 bool Injected() { return GetMessageExtraInfo() == static_cast<LPARAM>(kInjectedArrow); }
 
@@ -578,9 +583,7 @@ STDMETHODIMP TextService::OnTestKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, B
   if (!*eaten) EndParagraph(wp);  // most programs send no OnKeyDown for a key not eaten here
   // Programs with their own TSF key handling (WPF, XAML, Start search) only pass on keys that
   // were eaten here, so a lone Shift is watched in the test calls too (OnTestKeyUp).
-  shiftAlone_ = (wp == VK_SHIFT && field_ != Field::Secure && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) &&
-                 !KeyDown(VK_LWIN) && !KeyDown(VK_RWIN) && !KeyDown(VK_LBUTTON) && !KeyDown(VK_RBUTTON) &&
-                 !KeyDown(VK_MBUTTON));
+  shiftAlone_ = wp == VK_SHIFT && field_ != Field::Secure && NoOtherModifierOrButton();
   return S_OK;
 }
 
@@ -591,9 +594,7 @@ STDMETHODIMP TextService::OnKeyDown(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL*
     shiftAlone_ = false;
     return S_OK;
   }
-  shiftAlone_ = (wp == VK_SHIFT && field_ != Field::Secure && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) &&
-                 !KeyDown(VK_LWIN) && !KeyDown(VK_RWIN) && !KeyDown(VK_LBUTTON) && !KeyDown(VK_RBUTTON) &&
-                 !KeyDown(VK_MBUTTON));
+  shiftAlone_ = wp == VK_SHIFT && field_ != Field::Secure && NoOtherModifierOrButton();
   if (wp == VK_SHIFT || wp == VK_CONTROL || wp == VK_MENU) return S_OK;
 
   CheckReload();
@@ -702,21 +703,14 @@ STDMETHODIMP TextService::OnPreservedKey(ITfContext* ctx, REFGUID guid, BOOL* ea
   return S_OK;
 }
 
-STDMETHODIMP TextService::OnTestKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
-  if (eaten) *eaten = FALSE;
-  if (wp == VK_SHIFT && shiftAlone_ && field_ != Field::Secure && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) &&
-      !KeyDown(VK_LWIN) && !KeyDown(VK_RWIN) && !KeyDown(VK_LBUTTON) && !KeyDown(VK_RBUTTON) && !KeyDown(VK_MBUTTON)) {
-    shiftAlone_ = false;  // a lone Shift tap toggles Chinese / English (once: OnKeyUp may follow)
-    ToggleChinese();
-  }
-  return S_OK;
+STDMETHODIMP TextService::OnTestKeyUp(ITfContext* ctx, WPARAM wp, LPARAM lp, BOOL* eaten) {
+  return OnKeyUp(ctx, wp, lp, eaten);
 }
 
 STDMETHODIMP TextService::OnKeyUp(ITfContext*, WPARAM wp, LPARAM, BOOL* eaten) {
   if (eaten) *eaten = FALSE;
-  if (wp == VK_SHIFT && shiftAlone_ && field_ != Field::Secure && !KeyDown(VK_CONTROL) && !KeyDown(VK_MENU) &&
-      !KeyDown(VK_LWIN) && !KeyDown(VK_RWIN) && !KeyDown(VK_LBUTTON) && !KeyDown(VK_RBUTTON) && !KeyDown(VK_MBUTTON)) {
-    shiftAlone_ = false;  // a lone Shift tap toggles Chinese / English
+  if (wp == VK_SHIFT && shiftAlone_ && field_ != Field::Secure && NoOtherModifierOrButton()) {
+    shiftAlone_ = false;  // a lone Shift tap toggles Chinese / English (once: OnKeyUp may follow OnTestKeyUp)
     ToggleChinese();
   }
   return S_OK;

@@ -641,11 +641,201 @@ bool g_mica = false;               // the Mica backdrop is on (transparent clien
 HWND g_editWord = nullptr, g_editReading = nullptr, g_editSearch = nullptr;
 HFONT g_editFont = nullptr;
 HBRUSH g_editBrush = nullptr;
-COLORREF g_editBg = 0, g_editText = 0;
+COLORREF g_editBg = 0;
 RECT g_editRect[3] = {};
 
-float Dip(int px) { return px * 96.0f / static_cast<float>(g_dpi); }
-int Px(float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(g_dpi) / 96.0f)); }
+float PxToDip(int px, UINT dpi) { return px * 96.0f / static_cast<float>(dpi); }
+int DipToPx(float dip, UINT dpi) { return static_cast<int>(std::lround(dip * static_cast<float>(dpi) / 96.0f)); }
+float Dip(int px) { return PxToDip(px, g_dpi); }
+int Px(float dip) { return DipToPx(dip, g_dpi); }
+
+void LaunchSelf(const wchar_t* arg) {
+  wchar_t self[MAX_PATH * 2] = {};
+  if (GetModuleFileNameW(nullptr, self, MAX_PATH * 2) == 0) return;
+  std::wstring cmd = std::wstring(L"\"") + self + L"\" " + arg;
+  std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+  buf.push_back(0);
+  STARTUPINFOW si = {sizeof(si)};
+  PROCESS_INFORMATION pi = {};
+  if (CreateProcessW(self, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  }
+}
+
+// The Windows colour dialog, opened with the custom colour; the 16 custom swatches persist
+// while the settings program is open.
+bool PickCustomColor(HWND hwnd, COLORREF initial, COLORREF* out) {
+  static COLORREF custom[16] = {};
+  CHOOSECOLORW cc = {};
+  cc.lStructSize = sizeof(cc);
+  cc.hwndOwner = hwnd;
+  cc.rgbResult = initial;
+  cc.lpCustColors = custom;
+  cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
+  if (!ChooseColorW(&cc)) return false;
+  *out = cc.rgbResult;
+  return true;
+}
+
+template <typename UI, typename SaveFn, typename RedrawFn>
+void ShowChoicePopup(HWND hwnd, UI* ui, UINT dpi, bool* choosingFlag, SaveFn&& save, RedrawFn&& redraw) {
+  const auto options = ui->ChoiceOptions();
+  if (options.empty()) return;
+  HMENU menu = CreatePopupMenu();
+  const int sel = ui->ChoiceSelected();
+  for (size_t i = 0; i < options.size(); ++i)
+    AppendMenuW(menu, MF_STRING | (static_cast<int>(i) == sel ? MF_CHECKED : 0), i + 1, options[i].c_str());
+  const ThemedUI::Rect r = ui->ChoiceRect();
+  POINT pt = {DipToPx(r.left, dpi), DipToPx(r.bottom, dpi) + 2};
+  ClientToScreen(hwnd, &pt);
+  if (choosingFlag) *choosingFlag = true;
+  const int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, hwnd, nullptr);
+  if (choosingFlag) *choosingFlag = false;
+  DestroyMenu(menu);
+  if (cmd > 0) {
+    ui->SetChoice(cmd - 1);
+    save(hwnd);
+  }
+  redraw(hwnd);
+}
+
+template <typename UI>
+void PaintD2D(HWND hwnd, ID2D1HwndRenderTarget*& rt, bool mica, UINT dpi, UI* ui) {
+  PAINTSTRUCT ps;
+  BeginPaint(hwnd, &ps);
+  RECT rc;
+  GetClientRect(hwnd, &rc);
+  if (!rt) {
+    const auto props = D2D1::RenderTargetProperties(
+        D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, mica ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
+        static_cast<float>(dpi), static_cast<float>(dpi));
+    g_d2d->CreateHwndRenderTarget(
+        props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom))),
+        &rt);
+  }
+  if (rt) {
+    // ClearType needs an opaque background; over Mica text is antialiased in greyscale.
+    rt->SetTextAntialiasMode(mica ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
+    rt->BeginDraw();
+    ui->Draw(rt);
+    if (rt->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+      rt->Release();
+      rt = nullptr;
+      InvalidateRect(hwnd, nullptr, FALSE);
+    }
+  }
+  EndPaint(hwnd, &ps);
+}
+
+template <typename UI, typename ResizeFn, typename RedrawFn, typename PerformFn, typename FontFn, typename ThemeFn>
+bool HandleCommonUiMsg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT* out, UI* ui, ID2D1HwndRenderTarget*& rt,
+                       bool mica, UINT& dpi, bool& tracking, HBRUSH& editBrush, COLORREF& editBg, float minW, float minH,
+                       ResizeFn&& resize, RedrawFn&& redraw, PerformFn&& perform, FontFn&& updateFont,
+                       ThemeFn&& applyTheme) {
+  switch (msg) {
+    case WM_CTLCOLOREDIT: {
+      COLORREF bg, text;
+      ui->EditColors(&bg, &text);
+      if (!editBrush || bg != editBg) {
+        if (editBrush) DeleteObject(editBrush);
+        editBrush = CreateSolidBrush(bg);
+        editBg = bg;
+      }
+      HDC dc = reinterpret_cast<HDC>(wp);
+      SetTextColor(dc, text);
+      SetBkColor(dc, bg);
+      *out = reinterpret_cast<LRESULT>(editBrush);
+      return true;
+    }
+    case WM_SIZE:
+      resize(hwnd);
+      *out = 0;
+      return true;
+    case WM_DPICHANGED: {
+      dpi = HIWORD(wp);
+      updateFont();
+      const RECT* r = reinterpret_cast<const RECT*>(lp);
+      SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+      resize(hwnd);
+      *out = 0;
+      return true;
+    }
+    case WM_GETMINMAXINFO: {
+      auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
+      mm->ptMinTrackSize = {DipToPx(minW, dpi), DipToPx(minH, dpi)};
+      *out = 0;
+      return true;
+    }
+    case WM_PAINT:
+      PaintD2D(hwnd, rt, mica, dpi, ui);
+      *out = 0;
+      return true;
+    case WM_ERASEBKGND:
+      *out = 1;
+      return true;
+    case WM_SETTINGCHANGE:
+    case WM_SYSCOLORCHANGE:
+    case 0x0320:  // WM_DWMCOLORIZATIONCOLORCHANGED
+      ui->InvalidateTheme();
+      applyTheme(hwnd);
+      if (ui->RefreshTextScale()) updateFont();
+      redraw(hwnd);
+      *out = 0;
+      return true;
+    case WM_MOUSEMOVE:
+      if (!tracking) {
+        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
+        tracking = TrackMouseEvent(&tme) != FALSE;
+      }
+      if (ui->MouseMove(PxToDip(static_cast<short>(LOWORD(lp)), dpi), PxToDip(static_cast<short>(HIWORD(lp)), dpi)))
+        redraw(hwnd);
+      *out = 0;
+      return true;
+    case WM_MOUSELEAVE:
+      tracking = false;
+      if (ui->MouseLeave()) redraw(hwnd);
+      *out = 0;
+      return true;
+    case WM_LBUTTONDOWN:
+      SetFocus(hwnd);  // leave the edit boxes
+      if (ui->MouseDown(PxToDip(static_cast<short>(LOWORD(lp)), dpi), PxToDip(static_cast<short>(HIWORD(lp)), dpi))) {
+        SetCapture(hwnd);  // a slider: keep following the mouse outside the window
+        redraw(hwnd);
+      }
+      *out = 0;
+      return true;
+    case WM_LBUTTONUP: {
+      if (GetCapture() == hwnd) ReleaseCapture();
+      const auto a = ui->Click(PxToDip(static_cast<short>(LOWORD(lp)), dpi), PxToDip(static_cast<short>(HIWORD(lp)), dpi));
+      perform(hwnd, a);
+      if (IsWindow(hwnd)) redraw(hwnd);
+      *out = 0;
+      return true;
+    }
+    case WM_MOUSEWHEEL:
+      if (ui->Wheel(GET_WHEEL_DELTA_WPARAM(wp))) {
+        POINT pt = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
+        ScreenToClient(hwnd, &pt);
+        ui->MouseMove(PxToDip(pt.x, dpi), PxToDip(pt.y, dpi));
+        redraw(hwnd);
+      }
+      *out = 0;
+      return true;
+    case WM_KEYDOWN:
+      if (wp == VK_ESCAPE) {
+        DestroyWindow(hwnd);
+        *out = 0;
+        return true;
+      }
+      perform(hwnd, ui->Key(wp, GetKeyState(VK_SHIFT) < 0));
+      if (IsWindow(hwnd)) redraw(hwnd);
+      *out = 0;
+      return true;
+  }
+  return false;
+}
 
 UINT WindowDpi(HWND hwnd) {
   using Fn = UINT(WINAPI*)(HWND);
@@ -957,27 +1147,6 @@ void AddWordFromEdits(HWND hwnd) {
   ReloadWordsAndStats();
 }
 
-void ShowChoice(HWND hwnd) {
-  const auto options = g_ui->ChoiceOptions();
-  if (options.empty()) return;
-  HMENU menu = CreatePopupMenu();
-  const int sel = g_ui->ChoiceSelected();
-  for (size_t i = 0; i < options.size(); ++i)
-    AppendMenuW(menu, MF_STRING | (static_cast<int>(i) == sel ? MF_CHECKED : 0), i + 1, options[i].c_str());
-  const SettingsUI::Rect r = g_ui->ChoiceRect();
-  POINT pt = {Px(r.left), Px(r.bottom) + 2};
-  ClientToScreen(hwnd, &pt);
-  g_choosing = true;
-  const int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, hwnd, nullptr);
-  g_choosing = false;
-  DestroyMenu(menu);
-  if (cmd > 0) {
-    g_ui->SetChoice(cmd - 1);
-    Save(hwnd);
-  }
-  Redraw(hwnd);
-}
-
 void Perform(HWND hwnd, SettingsUI::Action a) {
   using A = SettingsUI::Action;
   switch (a) {
@@ -987,19 +1156,11 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
       Save(hwnd);
       break;
     case A::Choose:
-      ShowChoice(hwnd);
+      ShowChoicePopup(hwnd, g_ui, g_dpi, &g_choosing, Save, Redraw);
       break;
     case A::PickColor: {
-      // The Windows colour dialog, opened with the custom colour; the 16 custom swatches persist
-      // while the settings program is open.
-      static COLORREF custom[16] = {};
-      CHOOSECOLORW cc = {};
-      cc.lStructSize = sizeof(cc);
-      cc.hwndOwner = hwnd;
-      cc.rgbResult = g_ui->PickColorCurrent();
-      cc.lpCustColors = custom;
-      cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
-      if (ChooseColorW(&cc)) g_ui->SetPickedColor(cc.rgbResult);
+      COLORREF c = 0;
+      if (PickCustomColor(hwnd, g_ui->PickColorCurrent(), &c)) g_ui->SetPickedColor(c);
       Save(hwnd);  // the custom swatch was chosen either way
       break;
     }
@@ -1038,36 +1199,12 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
     case A::GoWords:
       g_ui->SetPage(g_ui->PageNamed(L"詞彙與學習"));
       break;
-    case A::StartTour: {
-      wchar_t self[MAX_PATH * 2] = {};
-      if (GetModuleFileNameW(nullptr, self, MAX_PATH * 2) > 0) {
-        std::wstring cmd = std::wstring(L"\"") + self + L"\" /tour";
-        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-        buf.push_back(0);
-        STARTUPINFOW si = {sizeof(si)};
-        PROCESS_INFORMATION pi = {};
-        if (CreateProcessW(self, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-          CloseHandle(pi.hThread);
-          CloseHandle(pi.hProcess);
-        }
-      }
+    case A::StartTour:
+      LaunchSelf(L"/tour");
       break;
-    }
-    case A::OpenXRay: {
-      wchar_t self[MAX_PATH * 2] = {};
-      if (GetModuleFileNameW(nullptr, self, MAX_PATH * 2) > 0) {
-        std::wstring cmd = std::wstring(L"\"") + self + L"\" /xray";
-        std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-        buf.push_back(0);
-        STARTUPINFOW si = {sizeof(si)};
-        PROCESS_INFORMATION pi = {};
-        if (CreateProcessW(self, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
-          CloseHandle(pi.hThread);
-          CloseHandle(pi.hProcess);
-        }
-      }
+    case A::OpenXRay:
+      LaunchSelf(L"/xray");
       break;
-    }
     case A::OpenFolder:
       OpenUserDataFolder();
       break;
@@ -1177,35 +1314,6 @@ void Perform(HWND hwnd, SettingsUI::Action a) {
   Redraw(hwnd);
 }
 
-void Paint(HWND hwnd) {
-  PAINTSTRUCT ps;
-  BeginPaint(hwnd, &ps);
-  RECT rc;
-  GetClientRect(hwnd, &rc);
-  if (!g_rt) {
-    const auto props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, g_mica ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
-        static_cast<float>(g_dpi), static_cast<float>(g_dpi));
-    g_d2d->CreateHwndRenderTarget(props,
-                                  D2D1::HwndRenderTargetProperties(
-                                      hwnd, D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom))),
-                                  &g_rt);
-  }
-  if (g_rt) {
-    // ClearType needs an opaque background; over Mica text is antialiased in greyscale.
-    g_rt->SetTextAntialiasMode(g_mica ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
-    g_rt->BeginDraw();
-    g_ui->Draw(g_rt);
-    if (g_rt->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-      g_rt->Release();
-      g_rt = nullptr;
-      InvalidateRect(hwnd, nullptr, FALSE);
-    }
-  }
-  EndPaint(hwnd, &ps);
-}
-
 void Resize(HWND hwnd) {
   RECT rc;
   GetClientRect(hwnd, &rc);
@@ -1233,6 +1341,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     Redraw(hwnd);
     return 0;
   }
+  LRESULT handledOut = 0;
+  if (HandleCommonUiMsg(hwnd, msg, wp, lp, &handledOut, g_ui, g_rt, g_mica, g_dpi, g_tracking, g_editBrush, g_editBg,
+                        720.0f, 480.0f, Resize, Redraw, Perform, UpdateEditFont, [](HWND h) {
+                          ApplyTheme(h);
+                          ApplyBackdrop(h);
+                        }))
+    return handledOut;
   switch (msg) {
     case kMsgAskUpdates:
       if (AskAboutUpdates(hwnd)) GoUpdatePage();
@@ -1257,20 +1372,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       ReloadWordsAndStats();
       SetTimer(hwnd, kUpdateTimer, 700, nullptr);
       return 0;
-    }
-    case WM_CTLCOLOREDIT: {
-      COLORREF bg, text;
-      g_ui->EditColors(&bg, &text);
-      if (!g_editBrush || bg != g_editBg) {
-        if (g_editBrush) DeleteObject(g_editBrush);
-        g_editBrush = CreateSolidBrush(bg);
-        g_editBg = bg;
-      }
-      g_editText = text;
-      HDC dc = reinterpret_cast<HDC>(wp);
-      SetTextColor(dc, text);
-      SetBkColor(dc, bg);
-      return reinterpret_cast<LRESULT>(g_editBrush);
     }
     case WM_COMMAND:
       if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == g_editSearch) {
@@ -1314,36 +1415,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (dirty) Redraw(hwnd);
       }
       break;
-    case WM_SIZE:
-      Resize(hwnd);
-      return 0;
-    case WM_DPICHANGED: {
-      g_dpi = HIWORD(wp);
-      UpdateEditFont();
-      const RECT* r = reinterpret_cast<const RECT*>(lp);
-      SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
-      Resize(hwnd);
-      return 0;
-    }
-    case WM_GETMINMAXINFO: {
-      auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
-      mm->ptMinTrackSize = {Px(720), Px(480)};
-      return 0;
-    }
-    case WM_PAINT:
-      Paint(hwnd);
-      return 0;
-    case WM_ERASEBKGND:
-      return 1;
-    case WM_SETTINGCHANGE:
-    case WM_SYSCOLORCHANGE:
-    case 0x0320:  // WM_DWMCOLORIZATIONCOLORCHANGED
-      g_ui->InvalidateTheme();
-      ApplyTheme(hwnd);
-      ApplyBackdrop(hwnd);
-      if (g_ui->RefreshTextScale()) UpdateEditFont();
-      Redraw(hwnd);
-      return 0;
     case WM_TIMER:
       if (wp == kAnimTimer) {
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1358,47 +1429,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       break;
-    case WM_MOUSEMOVE:
-      if (!g_tracking) {
-        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
-        g_tracking = TrackMouseEvent(&tme) != FALSE;
-      }
-      if (g_ui->MouseMove(Dip(static_cast<short>(LOWORD(lp))), Dip(static_cast<short>(HIWORD(lp))))) Redraw(hwnd);
-      return 0;
-    case WM_MOUSELEAVE:
-      g_tracking = false;
-      if (g_ui->MouseLeave()) Redraw(hwnd);
-      return 0;
-    case WM_LBUTTONDOWN:
-      SetFocus(hwnd);  // leave the edit boxes
-      if (g_ui->MouseDown(Dip(static_cast<short>(LOWORD(lp))), Dip(static_cast<short>(HIWORD(lp))))) {
-        SetCapture(hwnd);  // a slider: keep following the mouse outside the window
-        Redraw(hwnd);
-      }
-      return 0;
-    case WM_LBUTTONUP: {
-      if (GetCapture() == hwnd) ReleaseCapture();
-      const auto a = g_ui->Click(Dip(static_cast<short>(LOWORD(lp))), Dip(static_cast<short>(HIWORD(lp))));
-      Perform(hwnd, a);
-      if (IsWindow(hwnd)) Redraw(hwnd);
-      return 0;
-    }
-    case WM_MOUSEWHEEL:
-      if (g_ui->Wheel(GET_WHEEL_DELTA_WPARAM(wp))) {
-        POINT pt = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
-        ScreenToClient(hwnd, &pt);
-        g_ui->MouseMove(Dip(pt.x), Dip(pt.y));
-        Redraw(hwnd);
-      }
-      return 0;
-    case WM_KEYDOWN:
-      if (wp == VK_ESCAPE) {
-        DestroyWindow(hwnd);
-        return 0;
-      }
-      Perform(hwnd, g_ui->Key(wp, GetKeyState(VK_SHIFT) < 0));
-      if (IsWindow(hwnd)) Redraw(hwnd);
-      return 0;
     case WM_GETDLGCODE:
       return DLGC_WANTALLKEYS;
     case WM_DESTROY:
@@ -1468,8 +1498,8 @@ LRESULT CALLBACK TourKeyboardHook(int code, WPARAM wp, LPARAM lp) {
   return CallNextHookEx(g_tourKbHook, code, wp, lp);
 }
 
-float TourDip(int px) { return px * 96.0f / static_cast<float>(g_tourDpi); }
-int TourPx(float dip) { return static_cast<int>(std::lround(dip * static_cast<float>(g_tourDpi) / 96.0f)); }
+float TourDip(int px) { return PxToDip(px, g_tourDpi); }
+int TourPx(float dip) { return DipToPx(dip, g_tourDpi); }
 
 void TourStylePractice(bool force = false) {
   if (!g_tourEdit || !g_tour) return;
@@ -1538,25 +1568,6 @@ void TourSave(HWND hwnd) {
   TourApplyAppearance(hwnd);
 }
 
-void TourShowChoice(HWND hwnd) {
-  const auto options = g_tour->ChoiceOptions();
-  if (options.empty()) return;
-  HMENU menu = CreatePopupMenu();
-  const int sel = g_tour->ChoiceSelected();
-  for (size_t i = 0; i < options.size(); ++i)
-    AppendMenuW(menu, MF_STRING | (static_cast<int>(i) == sel ? MF_CHECKED : 0), i + 1, options[i].c_str());
-  const TourUI::Rect r = g_tour->ChoiceRect();
-  POINT pt = {TourPx(r.left), TourPx(r.bottom) + 2};
-  ClientToScreen(hwnd, &pt);
-  const int cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN, pt.x, pt.y, hwnd, nullptr);
-  DestroyMenu(menu);
-  if (cmd > 0) {
-    g_tour->SetChoice(cmd - 1);
-    TourSave(hwnd);
-  }
-  TourRedraw(hwnd);
-}
-
 void TourPerform(HWND hwnd, TourUI::Action a) {
   using A = TourUI::Action;
   switch (a) {
@@ -1566,17 +1577,11 @@ void TourPerform(HWND hwnd, TourUI::Action a) {
       TourSave(hwnd);
       break;
     case A::Choose:
-      TourShowChoice(hwnd);
+      ShowChoicePopup(hwnd, g_tour, g_tourDpi, nullptr, TourSave, TourRedraw);
       break;
     case A::PickColor: {
-      static COLORREF custom[16] = {};
-      CHOOSECOLORW cc = {};
-      cc.lStructSize = sizeof(cc);
-      cc.hwndOwner = hwnd;
-      cc.rgbResult = g_tour->PickColorCurrent();
-      cc.lpCustColors = custom;
-      cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
-      if (ChooseColorW(&cc)) g_tour->SetPickedColor(cc.rgbResult);
+      COLORREF c = 0;
+      if (PickCustomColor(hwnd, g_tour->PickColorCurrent(), &c)) g_tour->SetPickedColor(c);
       TourSave(hwnd);
       break;
     }
@@ -1688,33 +1693,6 @@ LRESULT CALLBACK TourPracticeSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UI
   return DefSubclassProc(h, msg, wp, lp);
 }
 
-void TourPaint(HWND hwnd) {
-  PAINTSTRUCT ps;
-  BeginPaint(hwnd, &ps);
-  RECT rc;
-  GetClientRect(hwnd, &rc);
-  if (!g_tourRt) {
-    const auto props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, g_tourMica ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE),
-        static_cast<float>(g_tourDpi), static_cast<float>(g_tourDpi));
-    g_d2d->CreateHwndRenderTarget(
-        props, D2D1::HwndRenderTargetProperties(hwnd, D2D1::SizeU(static_cast<UINT32>(rc.right), static_cast<UINT32>(rc.bottom))),
-        &g_tourRt);
-  }
-  if (g_tourRt) {
-    g_tourRt->SetTextAntialiasMode(g_tourMica ? D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE : D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
-    g_tourRt->BeginDraw();
-    g_tour->Draw(g_tourRt);
-    if (g_tourRt->EndDraw() == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
-      g_tourRt->Release();
-      g_tourRt = nullptr;
-      InvalidateRect(hwnd, nullptr, FALSE);
-    }
-  }
-  EndPaint(hwnd, &ps);
-}
-
 void TourResize(HWND hwnd) {
   RECT rc;
   GetClientRect(hwnd, &rc);
@@ -1733,6 +1711,11 @@ void TourResize(HWND hwnd) {
 }
 
 LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+  LRESULT handledOut = 0;
+  if (HandleCommonUiMsg(hwnd, msg, wp, lp, &handledOut, g_tour, g_tourRt, g_tourMica, g_tourDpi, g_tourTracking,
+                        g_tourEditBrush, g_tourEditBg, 840.0f, 560.0f, TourResize, TourRedraw, TourPerform,
+                        [] { TourStylePractice(); }, TourApplyAppearance))
+    return handledOut;
   switch (msg) {
     case WM_CREATE: {
       g_tourDpi = WindowDpi(hwnd);
@@ -1764,19 +1747,6 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
       if (g_tour->OnCombo(static_cast<TourUI::Combo>(wp))) TourRedraw(hwnd);
       return 0;
     }
-    case WM_CTLCOLOREDIT: {
-      COLORREF bg, fg;
-      g_tour->EditColors(&bg, &fg);
-      if (!g_tourEditBrush || bg != g_tourEditBg) {
-        if (g_tourEditBrush) DeleteObject(g_tourEditBrush);
-        g_tourEditBrush = CreateSolidBrush(bg);
-        g_tourEditBg = bg;
-      }
-      HDC dc = reinterpret_cast<HDC>(wp);
-      SetTextColor(dc, fg);
-      SetBkColor(dc, bg);
-      return reinterpret_cast<LRESULT>(g_tourEditBrush);
-    }
     case WM_COMMAND:
       if (HIWORD(wp) == EN_CHANGE && reinterpret_cast<HWND>(lp) == g_tourEdit) {
         const int len = GetWindowTextLengthW(g_tourEdit);
@@ -1806,35 +1776,6 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         TourRedraw(hwnd);
       }
       break;
-    case WM_SIZE:
-      TourResize(hwnd);
-      return 0;
-    case WM_DPICHANGED: {
-      g_tourDpi = HIWORD(wp);
-      TourStylePractice();
-      const RECT* r = reinterpret_cast<const RECT*>(lp);
-      SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
-      TourResize(hwnd);
-      return 0;
-    }
-    case WM_GETMINMAXINFO: {
-      auto* mm = reinterpret_cast<MINMAXINFO*>(lp);
-      mm->ptMinTrackSize = {TourPx(840), TourPx(560)};
-      return 0;
-    }
-    case WM_PAINT:
-      TourPaint(hwnd);
-      return 0;
-    case WM_ERASEBKGND:
-      return 1;
-    case WM_SETTINGCHANGE:
-    case WM_SYSCOLORCHANGE:
-    case 0x0320:  // WM_DWMCOLORIZATIONCOLORCHANGED
-      g_tour->InvalidateTheme();
-      TourApplyAppearance(hwnd);
-      if (g_tour->RefreshTextScale()) TourStylePractice();
-      TourRedraw(hwnd);
-      return 0;
     case WM_TIMER:
       if (wp == kTourAnimTimer) {
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1848,48 +1789,6 @@ LRESULT CALLBACK TourWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
       }
       break;
-    case WM_MOUSEMOVE:
-      if (!g_tourTracking) {
-        TRACKMOUSEEVENT tme = {sizeof(tme), TME_LEAVE, hwnd, 0};
-        g_tourTracking = TrackMouseEvent(&tme) != FALSE;
-      }
-      if (g_tour->MouseMove(TourDip(static_cast<short>(LOWORD(lp))), TourDip(static_cast<short>(HIWORD(lp)))))
-        TourRedraw(hwnd);
-      return 0;
-    case WM_MOUSELEAVE:
-      g_tourTracking = false;
-      if (g_tour->MouseLeave()) TourRedraw(hwnd);
-      return 0;
-    case WM_LBUTTONDOWN:
-      SetFocus(hwnd);
-      if (g_tour->MouseDown(TourDip(static_cast<short>(LOWORD(lp))), TourDip(static_cast<short>(HIWORD(lp))))) {
-        SetCapture(hwnd);
-        TourRedraw(hwnd);
-      }
-      return 0;
-    case WM_LBUTTONUP: {
-      if (GetCapture() == hwnd) ReleaseCapture();
-      const auto a = g_tour->Click(TourDip(static_cast<short>(LOWORD(lp))), TourDip(static_cast<short>(HIWORD(lp))));
-      TourPerform(hwnd, a);
-      if (IsWindow(hwnd)) TourRedraw(hwnd);
-      return 0;
-    }
-    case WM_MOUSEWHEEL:
-      if (g_tour->Wheel(GET_WHEEL_DELTA_WPARAM(wp))) {
-        POINT pt = {static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
-        ScreenToClient(hwnd, &pt);
-        g_tour->MouseMove(TourDip(pt.x), TourDip(pt.y));
-        TourRedraw(hwnd);
-      }
-      return 0;
-    case WM_KEYDOWN:
-      if (wp == VK_ESCAPE) {
-        DestroyWindow(hwnd);
-        return 0;
-      }
-      TourPerform(hwnd, g_tour->Key(wp, GetKeyState(VK_SHIFT) < 0));
-      if (IsWindow(hwnd)) TourRedraw(hwnd);
-      return 0;
     case WM_SYSKEYDOWN:
       if (wp == VK_LEFT || wp == VK_RIGHT) {
         TourPerform(hwnd, g_tour->Key(wp, GetKeyState(VK_SHIFT) < 0));

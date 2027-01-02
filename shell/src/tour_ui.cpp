@@ -17,24 +17,7 @@ constexpr float kHeroTitleSize = 22, kBrandSize = 16, kBodySize = 14.5f, kSmallS
 constexpr float kKeySize = 12.0f, kIconSize = 16, kIconBigSize = 22;
 constexpr float kRadius = 10, kCardRadius = 8, kToggleW = 40, kToggleH = 20;
 constexpr double kStepMs = 240, kRailMs = 200, kToggleMs = 160, kBadgeMs = 300;
-
-D2D1_COLOR_F Color(COLORREF c, float a = 1.0f) {
-  return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, a);
-}
-
-D2D1_RECT_F R(const TourUI::Rect& r) { return D2D1::RectF(r.left, r.top, r.right, r.bottom); }
-
 }  // namespace
-
-struct TourUI::Palette {
-  COLORREF bg, railBg, card, cardBorder, text, sub, accent, onAccent;
-  COLORREF control, controlBorder, hover;
-  COLORREF success, successBg, warn, warnBg;
-  COLORREF keyBg, keyBorder, keyShadow;
-  float bgA, railA, cardA, cardBorderA, controlA, controlBorderA;
-  float hoverAlpha, selectAlpha;
-  bool dark, highContrast;
-};
 
 TourUI::TourUI() : sample_(std::make_unique<CandidateWindow>()) { s_ = LoadSettings(); }
 
@@ -60,18 +43,7 @@ void TourUI::ReleaseFormats() {
 }
 
 bool TourUI::Init() {
-  using DWCreate = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
-  auto create = reinterpret_cast<DWCreate>(reinterpret_cast<void*>(GetProcAddress(SystemLib(L"dwrite.dll"), "DWriteCreateFactory")));
-  if (!create || FAILED(create(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwrite_))))
-    return false;
-  iconFont_ = L"Segoe MDL2 Assets";
-  IDWriteFontCollection* fonts = nullptr;
-  if (SUCCEEDED(dwrite_->GetSystemFontCollection(&fonts, FALSE))) {
-    UINT32 index = 0;
-    BOOL exists = FALSE;
-    if (SUCCEEDED(fonts->FindFamilyName(L"Segoe Fluent Icons", &index, &exists)) && exists) iconFont_ = L"Segoe Fluent Icons";
-    fonts->Release();
-  }
+  if (!InitDWrite(&dwrite_, &iconFont_)) return false;
   ts_ = WindowsTextScale(175.0f);
   if (!CreateFormats()) return false;
   BuildSteps();
@@ -283,101 +255,6 @@ float TourUI::RailHighlightTop() const {
   const float target = railTop_ + railItemH_ * static_cast<float>(step_);
   const float e = EaseOut(Progress(railStart_, kRailMs));
   return railFrom_ + (target - railFrom_) * e;
-}
-
-TourUI::Palette TourUI::Colors() const {
-  EnsureSystemTheme();
-  const COLORREF white = RGB(255, 255, 255), black = RGB(0, 0, 0);
-  auto onAccent = [&](COLORREF a) {
-    const float l = 0.299f * GetRValue(a) + 0.587f * GetGValue(a) + 0.114f * GetBValue(a);
-    return l > 150 ? black : white;
-  };
-  if (s_.theme == 0 && sysHighContrast_) {
-    const COLORREF win = GetSysColor(COLOR_WINDOW), text = GetSysColor(COLOR_WINDOWTEXT), hl = GetSysColor(COLOR_HIGHLIGHT);
-    return {win, win, win, text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT),
-            win, text, hl, hl, win, hl, win, win, text, text,
-            1, 1, 1, 1, 1, 1, 0.3f, 0.5f, false, true};
-  }
-  const COLORREF chosen = EffectiveAccent();
-  CandidateWindow::PresetColors pr;
-  if (CandidateWindow::Preset(EffectivePalette(), &pr)) {
-    COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : pr.accent, EffectiveShade());
-    if (pr.dark && chosen != CLR_INVALID) accent = MixColor(accent, white, 0.30f);
-    const COLORREF card = pr.dark ? MixColor(pr.bg, white, 0.055f) : MixColor(pr.bg, white, 0.62f);
-    const COLORREF rail = pr.dark ? MixColor(pr.bg, black, 0.16f) : MixColor(pr.bg, pr.text, 0.045f);
-    return {MixColor(pr.bg, pr.text, pr.dark ? 0.0f : 0.02f),
-            rail,
-            card,
-            MixColor(pr.bg, pr.text, pr.dark ? 0.15f : 0.11f),
-            pr.text,
-            pr.label,
-            accent,
-            onAccent(accent),
-            pr.dark ? MixColor(pr.bg, white, 0.10f) : MixColor(pr.bg, white, 0.82f),
-            MixColor(pr.bg, pr.text, pr.dark ? 0.24f : 0.20f),
-            pr.text,
-            pr.dark ? RGB(108, 203, 95) : RGB(15, 123, 15),
-            pr.dark ? RGB(28, 56, 30) : RGB(223, 246, 221),
-            pr.dark ? RGB(252, 225, 0) : RGB(157, 93, 0),
-            pr.dark ? RGB(67, 53, 25) : RGB(255, 244, 206),
-            pr.dark ? MixColor(pr.bg, white, 0.12f) : white,
-            MixColor(pr.bg, pr.text, pr.dark ? 0.26f : 0.22f),
-            MixColor(pr.bg, pr.text, pr.dark ? 0.36f : 0.30f),
-            1, 1, 1, 1, 1, 1, pr.dark ? 0.06f : 0.045f, pr.dark ? 0.11f : 0.08f, pr.dark, false};
-  }
-  const COLORREF system = sysAccent_;
-  const COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : system, EffectiveShade());
-  if (Dark()) {
-    const COLORREF a = MixColor(accent, white, 0.32f);
-    Palette p = {RGB(28, 28, 30),  RGB(22, 22, 24),   RGB(42, 42, 45),   RGB(60, 60, 65),
-                 white,            RGB(194, 194, 200), a,                onAccent(a),
-                 RGB(54, 54, 58),  RGB(78, 78, 84),   white,
-                 RGB(108, 203, 95), RGB(30, 58, 32),  RGB(252, 211, 77), RGB(68, 52, 22),
-                 RGB(58, 58, 63),  RGB(86, 86, 94),   RGB(18, 18, 20),
-                 1, 1, 1, 1, 1, 1, 0.06f, 0.09f, true, false};
-    if (mica_) {
-      p.bgA = 0.0f;
-      p.railBg = black, p.railA = 0.18f;
-      p.card = white, p.cardA = 0.055f;
-      p.cardBorder = white, p.cardBorderA = 0.09f;
-      p.control = white, p.controlA = 0.07f;
-      p.controlBorder = white, p.controlBorderA = 0.12f;
-    }
-    return p;
-  }
-  Palette p = {RGB(245, 246, 249), RGB(237, 239, 244), RGB(255, 255, 255), RGB(226, 229, 235),
-               RGB(26, 28, 32),    RGB(94, 100, 110),  accent,             onAccent(accent),
-               RGB(252, 252, 253), RGB(204, 208, 216), black,
-               RGB(15, 123, 15),   RGB(223, 246, 221), RGB(157, 93, 0),    RGB(255, 244, 206),
-               RGB(252, 252, 254), RGB(204, 209, 218), RGB(178, 185, 196),
-               1, 1, 1, 1, 1, 1, 0.045f, 0.07f, false, false};
-  if (mica_) {
-    p.bgA = 0.0f;
-    p.railBg = black, p.railA = 0.032f;
-    p.card = white, p.cardA = 0.74f;
-    p.cardBorder = black, p.cardBorderA = 0.075f;
-    p.control = white, p.controlA = 0.78f;
-    p.controlBorder = black, p.controlBorderA = 0.13f;
-  }
-  return p;
-}
-
-void TourUI::EditColors(COLORREF* bg, COLORREF* text) const {
-  EnsureSystemTheme();
-  if (s_.theme == 0 && sysHighContrast_) {
-    *bg = GetSysColor(COLOR_WINDOW);
-    *text = GetSysColor(COLOR_WINDOWTEXT);
-  } else if (UsesPreset()) {
-    const Palette p = Colors();
-    *bg = p.control;
-    *text = p.text;
-  } else if (Dark()) {
-    *bg = RGB(45, 45, 45);
-    *text = RGB(255, 255, 255);
-  } else {
-    *bg = RGB(253, 253, 253);
-    *text = RGB(27, 27, 27);
-  }
 }
 
 void TourUI::BuildSteps() {
@@ -686,29 +563,6 @@ void TourUI::BuildSteps() {
 }
 
 float TourUI::GoalChipWidth(const std::wstring& label) const { return Measure(L"✓ " + label, smallBoldFmt_) + 24.0f; }
-
-float TourUI::Measure(const std::wstring& s, IDWriteTextFormat* fmt) const {
-  IDWriteTextLayout* layout = nullptr;
-  float w = 0;
-  if (dwrite_ && SUCCEEDED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, 4096, 256, &layout))) {
-    DWRITE_TEXT_METRICS m = {};
-    if (SUCCEEDED(layout->GetMetrics(&m))) w = m.widthIncludingTrailingWhitespace;
-    layout->Release();
-  }
-  return w;
-}
-
-float TourUI::MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, float width) const {
-  IDWriteTextLayout* layout = nullptr;
-  float h = 0;
-  if (dwrite_ &&
-      SUCCEEDED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, std::max(width, 60.0f), 10000, &layout))) {
-    DWRITE_TEXT_METRICS m = {};
-    if (SUCCEEDED(layout->GetMetrics(&m))) h = m.height;
-    layout->Release();
-  }
-  return std::ceil(h);
-}
 
 float TourUI::ItemTextRight(const Item& it) const {
   switch (it.kind) {
@@ -1403,37 +1257,7 @@ void TourUI::Draw(ID2D1RenderTarget* rt) {
       }
       case ItemKind::Swatches: {
         const int sel = it.get ? it.get(s_) : -1;
-        const float d = k.bottom - k.top, gap = 8.0f;
-        for (size_t j = 0; j < it.swatches.size(); ++j) {
-          const int code = it.swatches[j];
-          const float cx = k.left + (d + gap) * static_cast<float>(j) + d / 2.0f, cy = (k.top + k.bottom) / 2.0f;
-          const COLORREF sc = SwatchColor(it.customGet, code);
-          const bool chosen = static_cast<int>(j) == sel, over = hot && hoverSwatch_ == static_cast<int>(j);
-          const float r0 = d / 2.0f - (chosen ? 2.8f : over ? 0.4f : 1.4f);
-          brush->SetColor(Color(sc));
-          rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r0, r0), brush);
-          brush->SetColor(Color(p.text, 0.16f));
-          rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r0, r0), brush, 1.0f);
-          const float l = 0.299f * GetRValue(sc) + 0.587f * GetGValue(sc) + 0.114f * GetBValue(sc);
-          const COLORREF mark = l > 150 ? RGB(0, 0, 0) : RGB(255, 255, 255);
-          if (code == kSwatchCustom) {
-            brush->SetColor(Color(mark, 0.9f));
-            rt->DrawLine(D2D1::Point2F(cx - 4, cy), D2D1::Point2F(cx + 4, cy), brush, 1.6f);
-            rt->DrawLine(D2D1::Point2F(cx, cy - 4), D2D1::Point2F(cx, cy + 4), brush, 1.6f);
-          } else if (code == kSwatchWindows) {
-            brush->SetColor(Color(mark, 0.85f));
-            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.4f, 2.4f), brush);
-          }
-          if (chosen) {
-            brush->SetColor(Color(p.text));
-            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), d / 2.0f + 0.5f, d / 2.0f + 0.5f), brush, 2.0f);
-          }
-        }
-        if (sel >= 0 && sel < static_cast<int>(it.swatches.size())) {
-          smallFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-          text(SwatchName(it.swatches[sel]), smallFmt_, {k.left - 120.0f, k.top - 4.0f, k.left - 10.0f, k.bottom + 4.0f}, p.sub);
-          smallFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        }
+        DrawSwatches(rt, brush, iconSmallFmt_, smallFmt_, p, k, it.swatches, sel, hot, hoverSwatch_, it.customGet, 120.0f);
         break;
       }
       case ItemKind::Button: {
@@ -1711,26 +1535,11 @@ TourUI::Action TourUI::Key(WPARAM vk, bool /*shift*/) {
   return Action::None;
 }
 
-std::vector<std::wstring> TourUI::ChoiceOptions() const {
-  const auto& items = steps_[step_].items;
-  return choiceItem_ >= 0 && choiceItem_ < static_cast<int>(items.size()) ? items[choiceItem_].options
-                                                                          : std::vector<std::wstring>();
-}
+std::vector<std::wstring> TourUI::ChoiceOptions() const { return ChoiceOptionsOf(steps_[step_].items, choiceItem_); }
 
-int TourUI::ChoiceSelected() const {
-  const auto& items = steps_[step_].items;
-  return choiceItem_ >= 0 && choiceItem_ < static_cast<int>(items.size()) && items[choiceItem_].get
-             ? items[choiceItem_].get(s_)
-             : -1;
-}
+int TourUI::ChoiceSelected() const { return ChoiceSelectedOf(steps_[step_].items, choiceItem_); }
 
-TourUI::Rect TourUI::ChoiceRect() const {
-  if (choiceItem_ < 0 || choiceItem_ >= static_cast<int>(steps_[step_].items.size())) return {};
-  Rect r = steps_[step_].items[choiceItem_].control;
-  r.top -= scroll_;
-  r.bottom -= scroll_;
-  return r;
-}
+TourUI::Rect TourUI::ChoiceRect() const { return ChoiceRectOf(steps_[step_].items, choiceItem_, scroll_); }
 
 void TourUI::SetChoice(int index) {
   auto& items = steps_[step_].items;
@@ -1742,17 +1551,10 @@ void TourUI::SetChoice(int index) {
   ClampScroll();
 }
 
-COLORREF TourUI::PickColorCurrent() const {
-  const auto& items = steps_[step_].items;
-  if (pickItem_ < 0 || pickItem_ >= static_cast<int>(items.size()) || !items[pickItem_].customGet)
-    return RGB(0, 103, 192);
-  return items[pickItem_].customGet(s_);
-}
+COLORREF TourUI::PickColorCurrent() const { return PickColorCurrentOf(steps_[step_].items, pickItem_); }
 
 void TourUI::SetPickedColor(COLORREF c) {
-  auto& items = steps_[step_].items;
-  if (pickItem_ < 0 || pickItem_ >= static_cast<int>(items.size()) || !items[pickItem_].customSet) return;
-  items[pickItem_].customSet(s_, c & 0xFFFFFF);
+  if (!SetPickedColorOf(steps_[step_].items, pickItem_, c)) return;
   MarkCompleted(step_);
   Layout();
 }

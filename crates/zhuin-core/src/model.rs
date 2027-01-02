@@ -23,38 +23,17 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-const MAGIC: &[u8; 4] = b"ZHN3";
+const MAGIC_V3: &[u8; 4] = b"ZHN3";
+const MAGIC_V4: &[u8; 4] = b"ZHN4";
 
 fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
-fn lexicon_bytes(lex: &Lexicon) -> io::Result<Vec<u8>> {
-    let mut b = Vec::new();
-    b.extend_from_slice(&(lex.num_words() as u32).to_le_bytes());
-    for i in 0..lex.num_words() {
-        let s = lex.word_str(i as u32).as_bytes();
-        let len = u32::try_from(s.len()).map_err(|_| bad("word string too long"))?;
-        b.extend_from_slice(&len.to_le_bytes());
-        b.extend_from_slice(s);
-    }
-    b.extend_from_slice(&(lex.num_entries() as u32).to_le_bytes());
-    for e in lex.real_entries() {
-        let n_syl = u8::try_from(e.reading.len()).map_err(|_| bad("reading exceeds 255 syllables"))?;
-        b.extend_from_slice(&e.word.to_le_bytes());
-        b.extend_from_slice(&e.count.to_le_bytes());
-        b.push(n_syl);
-        for s in &e.reading {
-            b.extend_from_slice(&s.raw().to_le_bytes());
-        }
-    }
-    Ok(b)
-}
-
-/// Write a model file. Only the stored LM is written (not user overlay).
+/// Write a model file (`ZHN4` zero-copy `ZLX1` lexicon + `ZHL5` LM). Only the stored LM is written.
 pub fn write_bin<W: Write>(lex: &Lexicon, lm: &Lm, mut w: W) -> io::Result<()> {
-    let lb = lexicon_bytes(lex)?;
-    w.write_all(MAGIC)?;
+    let lb = lex.to_zlx1_bytes()?;
+    w.write_all(MAGIC_V4)?;
     w.write_all(&(lb.len() as u64).to_le_bytes())?;
     w.write_all(&lb)?;
     let used = 12 + lb.len();
@@ -129,16 +108,21 @@ fn read_lexicon(mut r: &[u8]) -> io::Result<Lexicon> {
 fn open_backing(backing: Backing) -> io::Result<(Lexicon, Lm)> {
     let backing = Arc::new(backing);
     let all = backing.bytes();
-    if all.len() < 12 || &all[0..4] != MAGIC {
+    if all.len() < 12 || (&all[0..4] != MAGIC_V4 && &all[0..4] != MAGIC_V3) {
         return Err(bad("not a zhuin model.bin (rebuild with `zhuin train`)"));
     }
+    let is_v4 = &all[0..4] == MAGIC_V4;
     let lex_len_u64 = u64::from_le_bytes(all[4..12].try_into().unwrap());
     let lex_len = usize::try_from(lex_len_u64).map_err(|_| bad("lexicon too large"))?;
     let lex_end = 12usize.checked_add(lex_len).ok_or_else(|| bad("lexicon length overflow"))?;
     if lex_end > all.len() {
         return Err(bad("truncated model"));
     }
-    let lex = read_lexicon(&all[12..lex_end])?;
+    let lex = if is_v4 {
+        Lexicon::open_zlx1(backing.clone(), 12, lex_len)?
+    } else {
+        read_lexicon(&all[12..lex_end])?
+    };
     let pad = (8 - lex_end % 8) % 8;
     let start = lex_end.checked_add(pad).ok_or_else(|| bad("model offset overflow"))?;
     let len = all.len().saturating_sub(start);

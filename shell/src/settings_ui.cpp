@@ -23,23 +23,8 @@ constexpr float kCardGap = 10;   // between groups of cards (cards inside a grou
 constexpr float kRadius = 8;     // cards and groups
 constexpr float kToggleW = 40, kToggleH = 20;
 
-D2D1_COLOR_F Color(COLORREF c, float a = 1.0f) {
-  return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, a);
-}
-
-D2D1_RECT_F R(const SettingsUI::Rect& r) { return D2D1::RectF(r.left, r.top, r.right, r.bottom); }
-
 constexpr double kPageMs = 230, kNavMs = 200, kToggleMs = 160;
 }  // namespace
-
-// Colours with their alpha: on Mica the background is transparent and cards are translucent
-// (the Windows 11 card / control fill tokens); otherwise everything is opaque.
-struct SettingsUI::Palette {
-  COLORREF bg, card, cardBorder, text, sub, accent, onAccent, control, controlBorder, danger, hover;
-  float bgA, cardA, cardBorderA, controlA, controlBorderA;
-  float hoverAlpha, selectAlpha;
-  bool highContrast;
-};
 
 SettingsUI::SettingsUI() : sample_(std::make_unique<CandidateWindow>()) { s_ = LoadSettings(); }
 
@@ -61,19 +46,7 @@ void SettingsUI::ReleaseFormats() {
 }
 
 bool SettingsUI::Init() {
-  using DWCreate = HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**);
-  auto create = reinterpret_cast<DWCreate>(reinterpret_cast<void*>(GetProcAddress(SystemLib(L"dwrite.dll"), "DWriteCreateFactory")));
-  if (!create || FAILED(create(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwrite_))))
-    return false;
-  // Icons: Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets (Windows 10); same code points.
-  iconFont_ = L"Segoe MDL2 Assets";
-  IDWriteFontCollection* fonts = nullptr;
-  if (SUCCEEDED(dwrite_->GetSystemFontCollection(&fonts, FALSE))) {
-    UINT32 index = 0;
-    BOOL exists = FALSE;
-    if (SUCCEEDED(fonts->FindFamilyName(L"Segoe Fluent Icons", &index, &exists)) && exists) iconFont_ = L"Segoe Fluent Icons";
-    fonts->Release();
-  }
+  if (!InitDWrite(&dwrite_, &iconFont_)) return false;
   ts_ = WindowsTextScale();
   if (!CreateFormats()) return false;
   BuildPages();
@@ -113,29 +86,13 @@ bool SettingsUI::CreateFormats() {
                                             (kSmallSize + 1) * ts_ * 1.25f));
 }
 
-float SettingsUI::MeasureWrapped(const std::wstring& s, IDWriteTextFormat* fmt, float width) const {
-  IDWriteTextLayout* layout = nullptr;
-  float h = 0;
-  if (dwrite_ && SUCCEEDED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, std::max(width, 50.0f), 10000,
-                                                     &layout))) {
-    DWRITE_TEXT_METRICS m = {};
-    if (SUCCEEDED(layout->GetMetrics(&m))) h = m.height;
-    layout->Release();
-  }
-  return std::ceil(h);
-}
-
 int SettingsUI::PageNamed(const wchar_t* name) const {
   for (int i = 0; i < PageCount(); ++i)
     if (pages_[i].name == name) return i;
   return 0;
 }
 
-int SettingsUI::HelpPage() const {
-  for (int i = 0; i < PageCount(); ++i)
-    if (pages_[i].name == L"說明") return i;
-  return 0;
-}
+int SettingsUI::HelpPage() const { return PageNamed(L"說明"); }
 
 void SettingsUI::SetSearch(const std::wstring& query) {
   if (query == search_) return;
@@ -260,17 +217,10 @@ SettingsUI::Action SettingsUI::PickSwatch(int index, int swatch) {
   return again ? Action::None : Action::Changed;
 }
 
-COLORREF SettingsUI::PickColorCurrent() const {
-  const auto& items = pages_[page_].items;
-  if (pickItem_ < 0 || pickItem_ >= static_cast<int>(items.size()) || !items[pickItem_].customGet) return RGB(0, 103, 192);
-  return items[pickItem_].customGet(s_);
-}
+COLORREF SettingsUI::PickColorCurrent() const { return PickColorCurrentOf(pages_[page_].items, pickItem_); }
 
 void SettingsUI::SetPickedColor(COLORREF c) {
-  auto& items = pages_[page_].items;
-  if (pickItem_ < 0 || pickItem_ >= static_cast<int>(items.size()) || !items[pickItem_].customSet) return;
-  items[pickItem_].customSet(s_, c & 0xFFFFFF);
-  Layout();
+  if (SetPickedColorOf(pages_[page_].items, pickItem_, c)) Layout();
 }
 
 bool SettingsUI::Animating() const {
@@ -281,88 +231,6 @@ float SettingsUI::NavHighlightTop() const {
   const float target = navTop_ + navItemH_ * static_cast<float>(page_);
   const float e = EaseOut(Progress(navStart_, kNavMs));
   return navFrom_ + (target - navFrom_) * e;
-}
-
-SettingsUI::Palette SettingsUI::Colors() const {
-  EnsureSystemTheme();
-  if (s_.theme == 0 && sysHighContrast_) {
-    const COLORREF win = GetSysColor(COLOR_WINDOW), text = GetSysColor(COLOR_WINDOWTEXT), hl = GetSysColor(COLOR_HIGHLIGHT);
-    return {win, win, text, text, text, hl, GetSysColor(COLOR_HIGHLIGHTTEXT), win, text, text, hl,
-            1, 1, 1, 1, 1, 0.3f, 0.5f, true};
-  }
-  const COLORREF white = RGB(255, 255, 255), black = RGB(0, 0, 0);
-  const COLORREF chosen = EffectiveAccent();
-  // Text on the accent: black or white, whichever reads better.
-  auto onAccent = [&](COLORREF a) {
-    const float l = 0.299f * GetRValue(a) + 0.587f * GetGValue(a) + 0.114f * GetBValue(a);
-    return l > 150 ? black : white;
-  };
-  CandidateWindow::PresetColors pr;
-  if (CandidateWindow::Preset(EffectivePalette(), &pr)) {  // a fixed palette, always opaque
-    COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : pr.accent, EffectiveShade());
-    if (pr.dark && chosen != CLR_INVALID) accent = MixColor(accent, white, 0.3f);
-    const COLORREF card = pr.dark ? MixColor(pr.bg, white, 0.05f) : MixColor(pr.bg, white, 0.55f);
-    return {MixColor(pr.bg, pr.text, pr.dark ? 0.0f : 0.025f),
-            card,
-            MixColor(pr.bg, pr.text, pr.dark ? 0.14f : 0.10f),
-            pr.text,
-            pr.label,
-            accent,
-            onAccent(accent),
-            pr.dark ? MixColor(pr.bg, white, 0.09f) : MixColor(pr.bg, white, 0.75f),
-            MixColor(pr.bg, pr.text, pr.dark ? 0.22f : 0.18f),
-            pr.dark ? RGB(255, 153, 164) : RGB(196, 43, 28),
-            pr.text,
-            1, 1, 1, 1, 1, pr.dark ? 0.06f : 0.045f, pr.dark ? 0.10f : 0.07f, false};
-  }
-  const COLORREF system = sysAccent_;
-  const COLORREF accent = ShadeColor(chosen != CLR_INVALID ? chosen : system, EffectiveShade());
-  if (Dark()) {
-    const COLORREF a = MixColor(accent, white, 0.35f);
-    Palette p = {RGB(32, 32, 32),   RGB(43, 43, 43),   RGB(29, 29, 29), white,
-                 RGB(200, 200, 200), a,                onAccent(a),
-                 RGB(55, 55, 55),   RGB(70, 70, 70),   RGB(255, 153, 164), white,
-                 1, 1, 1, 1, 1, 0.05f, 0.08f, false};
-    if (mica_) {  // Windows 11 dark tokens over the backdrop
-      p.bgA = 0;
-      p.card = white, p.cardA = 0.05f;
-      p.cardBorder = black, p.cardBorderA = 0.10f;
-      p.control = white, p.controlA = 0.06f;
-      p.controlBorder = white, p.controlBorderA = 0.09f;
-    }
-    return p;
-  }
-  Palette p = {RGB(243, 243, 243), RGB(251, 251, 251), RGB(229, 229, 229), RGB(27, 27, 27),
-               RGB(96, 96, 96),    accent,             onAccent(accent),
-               RGB(254, 254, 254), RGB(208, 208, 208), RGB(196, 43, 28),   black,
-               1, 1, 1, 1, 1, 0.04f, 0.06f, false};
-  if (mica_) {  // Windows 11 light tokens over the backdrop
-    p.bgA = 0;
-    p.card = white, p.cardA = 0.70f;
-    p.cardBorder = black, p.cardBorderA = 0.06f;
-    p.control = white, p.controlA = 0.70f;
-    p.controlBorder = black, p.controlBorderA = 0.12f;
-  }
-  return p;
-}
-
-void SettingsUI::EditColors(COLORREF* bg, COLORREF* text) const {
-  EnsureSystemTheme();
-  // Edit boxes are opaque child windows: the colour of a control over the window background.
-  if (s_.theme == 0 && sysHighContrast_) {
-    *bg = GetSysColor(COLOR_WINDOW);
-    *text = GetSysColor(COLOR_WINDOWTEXT);
-  } else if (UsesPreset()) {
-    const Palette p = Colors();
-    *bg = p.control;
-    *text = p.text;
-  } else if (Dark()) {
-    *bg = RGB(45, 45, 45);
-    *text = RGB(255, 255, 255);
-  } else {
-    *bg = RGB(253, 253, 253);
-    *text = RGB(27, 27, 27);
-  }
 }
 
 namespace {
@@ -737,30 +605,7 @@ void SettingsUI::BuildPages() {
         info(L"還有問題？", L"按 F1 搜尋說明，例如：全形、模糊音、刪除詞、emoji")}});
 
   // Help: every topic by category, or the search results.
-  std::vector<Item> help;
-  help.push_back(Item{Kind::Search});
-  auto topic = [](const HelpTopic& t, bool withCategory) {
-    Item it{Kind::Help};
-    it.title = t.title;
-    it.desc = t.body;
-    if (withCategory) it.tag = t.category;
-    return it;
-  };
-  const auto& topics = HelpTopics();
-  if (search_.find_first_not_of(L" \x3000") == std::wstring::npos) {
-    for (const std::wstring& cat : HelpCategories()) {
-      help.push_back(header(cat));
-      for (const HelpTopic& t : topics)
-        if (cat == t.category) help.push_back(topic(t, false));
-    }
-  } else {
-    const std::vector<int> found = SearchHelp(search_);
-    help.push_back(header(L"搜尋結果（" + std::to_wstring(found.size()) + L" 項）"));
-    if (found.empty())
-      help.push_back(info(L"找不到符合的說明", L"換個說法試試，例如：全形、希臘字母、刪除詞、emoji、數字、聯想"));
-    for (int i : found) help.push_back(topic(topics[i], true));
-  }
-  pages_.push_back({L"\xE897", L"說明", std::move(help)});
+  pages_.push_back({L"\xE897", L"說明", HelpItems()});
 
   pages_.push_back({L"\xE895", L"軟體更新", UpdateItems()});
 
@@ -801,12 +646,7 @@ void SettingsUI::BuildPages() {
   if (page_ >= PageCount()) page_ = 0;
 }
 
-void SettingsUI::RebuildHelpPage() {
-  const int hp = HelpPage();
-  if (hp < 0 || hp >= PageCount() || pages_[hp].name != L"說明") {
-    BuildPages();
-    return;
-  }
+std::vector<SettingsUI::Item> SettingsUI::HelpItems() const {
   auto header = [](const std::wstring& t) {
     Item it{Kind::Header};
     it.title = t;
@@ -841,18 +681,16 @@ void SettingsUI::RebuildHelpPage() {
       help.push_back(info(L"找不到符合的說明", L"換個說法試試，例如：全形、希臘字母、刪除詞、emoji、數字、聯想"));
     for (int i : found) help.push_back(topic(topics[i], true));
   }
-  pages_[hp].items = std::move(help);
+  return help;
 }
 
-float SettingsUI::Measure(const std::wstring& s, IDWriteTextFormat* fmt) const {
-  IDWriteTextLayout* layout = nullptr;
-  float w = 0;
-  if (dwrite_ && SUCCEEDED(dwrite_->CreateTextLayout(s.c_str(), static_cast<UINT32>(s.size()), fmt, 4096, 256, &layout))) {
-    DWRITE_TEXT_METRICS m = {};
-    if (SUCCEEDED(layout->GetMetrics(&m))) w = m.widthIncludingTrailingWhitespace;
-    layout->Release();
+void SettingsUI::RebuildHelpPage() {
+  const int hp = HelpPage();
+  if (hp < 0 || hp >= PageCount() || pages_[hp].name != L"說明") {
+    BuildPages();
+    return;
   }
-  return w;
+  pages_[hp].items = HelpItems();
 }
 
 bool SettingsUI::Grouped(const Item& it) {
@@ -1215,40 +1053,7 @@ void SettingsUI::Draw(ID2D1RenderTarget* rt) {
       }
       case Kind::Swatches: {
         const int sel = it.get ? it.get(s_) : -1;
-        const float d = k.bottom - k.top, gap = 8;
-        for (size_t j = 0; j < it.swatches.size(); ++j) {
-          const int code = it.swatches[j];
-          const float cx = k.left + (d + gap) * static_cast<float>(j) + d / 2, cy = (k.top + k.bottom) / 2;
-          const COLORREF sc = SwatchColor(it.customGet, code);
-          const bool chosen = static_cast<int>(j) == sel, over = hot && hoverSwatch_ == static_cast<int>(j);
-          const float r0 = d / 2 - (chosen ? 3.0f : over ? 0.5f : 1.5f);
-          brush->SetColor(Color(sc));
-          rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r0, r0), brush);
-          brush->SetColor(Color(p.text, 0.15f));
-          rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), r0, r0), brush, 1.0f);
-          const float l = 0.299f * GetRValue(sc) + 0.587f * GetGValue(sc) + 0.114f * GetBValue(sc);
-          const COLORREF mark = l > 150 ? RGB(0, 0, 0) : RGB(255, 255, 255);
-          if (code == kSwatchCustom) {  // a plus: pick any colour
-            brush->SetColor(Color(mark, 0.9f));
-            rt->DrawLine(D2D1::Point2F(cx - 4, cy), D2D1::Point2F(cx + 4, cy), brush, 1.6f);
-            rt->DrawLine(D2D1::Point2F(cx, cy - 4), D2D1::Point2F(cx, cy + 4), brush, 1.6f);
-          } else if (code == kSwatchSame) {  // the candidate window's colour: a link
-            text(L"\xE71B", iconSmallFmt_, {cx - d / 2, cy - d / 2, cx + d / 2, cy + d / 2}, mark);
-          } else if (code == kSwatchWindows) {  // Windows' own accent: a small dot
-            brush->SetColor(Color(mark, 0.85f));
-            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.5f, 2.5f), brush);
-          }
-          if (chosen) {  // a ring around the chosen colour
-            brush->SetColor(Color(p.text));
-            rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), d / 2 + 0.5f, d / 2 + 0.5f), brush, 2.0f);
-          }
-        }
-        // the chosen colour's name, before the swatches
-        if (sel >= 0 && sel < static_cast<int>(it.swatches.size())) {
-          smallFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
-          text(SwatchName(it.swatches[sel]), smallFmt_, {k.left - 160 * ts_, k.top - 6, k.left - 12, k.bottom + 6}, p.sub);
-          smallFmt_->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        }
+        DrawSwatches(rt, brush, iconSmallFmt_, smallFmt_, p, k, it.swatches, sel, hot, hoverSwatch_, it.customGet, 160 * ts_);
         break;
       }
       case Kind::Choice: {
@@ -1443,23 +1248,11 @@ SettingsUI::Action SettingsUI::Activate(int index) {
   }
 }
 
-std::vector<std::wstring> SettingsUI::ChoiceOptions() const {
-  const auto& items = pages_[page_].items;
-  return choiceItem_ >= 0 ? items[choiceItem_].options : std::vector<std::wstring>();
-}
+std::vector<std::wstring> SettingsUI::ChoiceOptions() const { return ChoiceOptionsOf(pages_[page_].items, choiceItem_); }
 
-int SettingsUI::ChoiceSelected() const {
-  const auto& items = pages_[page_].items;
-  return choiceItem_ >= 0 && items[choiceItem_].get ? items[choiceItem_].get(s_) : -1;
-}
+int SettingsUI::ChoiceSelected() const { return ChoiceSelectedOf(pages_[page_].items, choiceItem_); }
 
-SettingsUI::Rect SettingsUI::ChoiceRect() const {
-  if (choiceItem_ < 0) return {};
-  Rect r = pages_[page_].items[choiceItem_].control;
-  r.top -= scroll_;
-  r.bottom -= scroll_;
-  return r;
-}
+SettingsUI::Rect SettingsUI::ChoiceRect() const { return ChoiceRectOf(pages_[page_].items, choiceItem_, scroll_); }
 
 void SettingsUI::SetChoice(int index) {
   auto& items = pages_[page_].items;

@@ -10,13 +10,14 @@ Run from the repository root. Needs Rust (MSVC), CMake with Visual Studio, and t
 param([Parameter(Mandatory)] [string] $Model, [Parameter(Mandatory)] [string] $Version, [Parameter(Mandatory)] [string] $Out)
 $ErrorActionPreference = 'Stop'
 function Run($exe) { & $exe @args; if ($LASTEXITCODE -ne 0) { throw "$exe $args failed ($LASTEXITCODE)" } }
+$env:CARGO_BUILD_JOBS = '12'
 Run rustup target add i686-pc-windows-msvc x86_64-pc-windows-msvc
-Run cargo build --release -p zhuin-ffi --features rerank --target x86_64-pc-windows-msvc
-Run cargo build --release -p zhuin-ffi --features rerank --target i686-pc-windows-msvc
+Run cargo build --release -j 12 -p zhuin-ffi --target x86_64-pc-windows-msvc
+Run cargo build --release -j 12 -p zhuin-ffi --target i686-pc-windows-msvc
 Run cmake -S shell -B build/x64 -A x64
-Run cmake --build build/x64 --config Release
+Run cmake --build build/x64 --config Release -j 12
 Run cmake -S shell -B build/x86 -A Win32
-Run cmake --build build/x86 --config Release
+Run cmake --build build/x86 --config Release -j 12
 $dist = 'build/release-dist'
 Remove-Item $dist -Recurse -Force -ErrorAction SilentlyContinue
 # The online updater must know a public key and pass its tests, or installed copies could never be updated.
